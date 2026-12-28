@@ -297,10 +297,12 @@ fn p7_pipeline_dead_local_store_trapping_rhs_gated_by_policy() {
     let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
     assert_eq!(legacy.report.dse_eliminations, 1, "Legacy eliminates the dead first assign");
     assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
-    // Two admissions: dead_local_store (the overwrite) + one S7-gated
+    // Three admissions: dead_local_store (the overwrite) + one S7-gated
     // site on the remaining pair (`let t = 0; t = 7` collapse /
-    // dead_unread prune), now recorded since S7.
-    assert_eq!(legacy.report.p7_admitted, 2);
+    // dead_unread prune), now recorded since S7 + one S16 C14
+    // single-use forward admission (the collapsed `t` let forwarding
+    // into `return t`; previously counted only in dce_eliminations).
+    assert_eq!(legacy.report.p7_admitted, 3);
 
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.dse_eliminations, 0, "Certified preserves the trapping first assign");
@@ -322,8 +324,10 @@ fn p7_pipeline_dead_local_store_pure_rhs_admits_under_certified() {
     assert_eq!(cert.report.dse_eliminations, 1);
     // dead_local_store admits the overwrite drop; the adjacent
     // `let t = 0; t = 7` pair then collapses under the S7
-    // let_assign_collapse gate (recorded since S7).
-    assert_eq!(cert.report.p7_admitted, 2);
+    // let_assign_collapse gate (recorded since S7); S16 adds one
+    // C14 single-use forward admission on the same pair (the `t`
+    // let forwarding into `return t`).
+    assert_eq!(cert.report.p7_admitted, 3);
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_pattern_mismatch, 0);
 }
@@ -351,7 +355,15 @@ fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
     assert_eq!(legacy.report.memory_ssa_forwards, 1);
     let cert = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.memory_ssa_forwards, 1, "phase-3 interception substitutes under Certified");
-    assert_eq!(cert.report.p7_admitted, 1, "load_forwarding witness admitted");
+    // S17 pin delta: +1 admissible GVN fire on this shape (the
+    // `let r = buf_read` twin below and an equivalent scalar GVN
+    // fire admitted via the new windowed gate); probe-measured:
+    // Legacy admitted=3, Certified admitted=2 (1 phase-3
+    // load_forwarding + 1 S17 gvn_available/copy_alias admission),
+    // memory_ssa_forwards unchanged at 1. Verdicts and
+    // rejected-counters unchanged — F4/gvn gating did not alter
+    // any admit/deny decision on previously pinned programs.
+    assert_eq!(cert.report.p7_admitted, 2, "load_forwarding + S17 GVN witnesses admitted");
 
     // BufRead twin: no checker shape exists, so the generic path is its
     // only route -- fail-closed under Certified (value from memory).
@@ -375,7 +387,11 @@ fn p7_pipeline_load_forwarding_interception_adversarial_int_store() {
     let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
     assert_eq!(legacy.report.memory_ssa_forwards, 1, "Legacy substitutes with deny recorded");
     assert_eq!(legacy.report.p7_rejected_pattern_mismatch, 1);
-    assert_eq!(legacy.report.p7_admitted, 1);
+    // +1 over the pre-S16 pin: after the Legacy substitution `y`
+    // holds the constant 7, and the S16 C14 gate admits forwarding
+    // that single-use let into `return y + x` (under Certified the
+    // load is preserved, no C14 candidate exists, admitted stays 0).
+    assert_eq!(legacy.report.p7_admitted, 2);
 
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.memory_ssa_forwards, 0, "Certified: witness deny blocks the substitution");
@@ -1464,12 +1480,14 @@ fn p7_pipeline_pow2_wrapped_negative_never_reduced() {
             let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
             assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: o, .. } if *o == op)), "{op:?} kept under {policy:?}: {:?}", f.body);
             assert!(!func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Shr, .. })), "no Shr under {policy:?}: {:?}", f.body);
-            // S9: admitted == 1 is the magic-triple admission for the
-            // const divisor (2 / 4), counted per the C2 gate; the
-            // pow2 strength-reduction witness itself never fires
-            // (site pre-filter requires lhs_iv.lo >= 0), which the
-            // Div-kept / no-Shr shape pins above are the real check.
-            assert_eq!(p.report.p7_admitted, 2, "only S9 magic admission; no pow2 witness under {policy:?}");
+            // Admissions: the S9 magic-triple admission for the
+            // const divisor (2 / 4) per the C2 gate, one pre-existing
+            // gated site, and (since S16) one C14 single-use forward
+            // admission forwarding `n` into the Div/Rem; the pow2
+            // strength-reduction witness itself never fires (site
+            // pre-filter requires lhs_iv.lo >= 0), which the Div-kept
+            // / no-Shr shape pins above are the real check.
+            assert_eq!(p.report.p7_admitted, 3, "S9 magic + prior gated site + S16 C14 forward; no pow2 witness under {policy:?}");
         }
     }
 }

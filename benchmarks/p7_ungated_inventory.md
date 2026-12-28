@@ -429,3 +429,195 @@ stage-2 deferred), with the CfgGraph inlining residual above
 carried explicitly (without the caveat the count is 9).
 Facilities: F2, F3, F5 built; F4-lite built (C9), full F4
 witness form unbuilt.
+
+Addendum S16 (F4-lite built + C14 single-use forwarding):
+
+F4-lite is built in src/trust.rs: `WindowFrame` (a view over a
+statement slice) exposing the interference scans the windowed
+checkers share -- slot writes (Let/Assign targets + ForRange
+iter slots), mem-base writes (IndexAssign/FieldAssign bases +
+SimdVecLoop dst), call kills -- at any nesting depth. The
+load_forwarding stmt_interferes scanner is reimplemented over
+WindowFrame::interferes. The extraction is mechanical:
+verdicts on the corpus are unchanged (p7_witness 23 +
+expansion 23 + integration 82 green; every rejected/forward
+counter identical to pre-S16). One honest widening: the
+full F4-lite flavour counts FieldAssign bases, SimdVecLoop dst
+and ForRange iter-slot rebinds as interference where the old
+scanner ignored them -- unreachable on well-typed windows (an
+array base slot cannot be a struct FieldAssign base), and the
+iter-slot case was a latent unsound accept. Consumers C8/C11/
+C16 ride this facility next; full F4 witness form remains
+unbuilt.
+
+C14 is closed: `forward_single_use_lets` (src/ssa_opt.rs) now
+gates every forward through the `single_use_forward` stmt rule
+(src/trust.rs) before any mutation (deny keeps the Let; site
+rollback semantics unchanged). The checker recounts the window
+itself (exactly one read of the forwarded slot, in the use
+stmt, nested reads and implicit slot reads included; the slot
+never rewritten in the window), re-derives init deps and
+checks them against F4-lite interference over the between
+window (slot writes; mem-base writes against load bases; Call
+kill-all when init contains loads) and against execution-order
+pre-read interference inside the use stmt (an If-branch dep
+write before the read denies; a read in the cond or in the
+other branch admits). Init eligibility mirrors the site
+(pure-scalar forwardable, no self-read) after the interference
+rules, so forged load-carrying inits report DroppedEffect on
+the mem/kill rules. The checker substitutes init itself
+(complete cf_subst_complete) and compares structurally with
+the site stmt -- forged after-shapes deny. Loop-nested uses
+deny (pinned semantics: the site's nonloop substitution
+refuses loopish shapes at every level; a loop-invariance proof
+is never attempted). All obligations are deterministic:
+hard-deny at any policy via admit_single_use_forward (counters
+post-admission; the site's dce_eliminations likewise).
+Tests: tests/single_use_forward_tests.rs (19: §C14 adversarial
+set -- IndexAssign base-write, Call kill, loop-use pin, nested
+recounts -- plus forged-witness shapes and site-level pins).
+Pins: 4 exact-p7_admitted asserts in p7_integration_tests move
+by +1 each (one C14 admission per program, previously counted
+only in dce_eliminations; measured deltas, rejected counters
+unchanged; each explained at the assert). Compile-time wall
+median 16.26s -> 15.39s (within baseline run-to-run spread;
+no measurable cost).
+
+Class-C remainder after S16: C3 popcnt, C8 GVN scalar steps,
+C10 array-reduction canonicalize, C11 CFG branch-temp fold,
+C12 block merge, C13 branch-chain load hoist, C16 len
+rematerialization -- 7 items (C1, C2, C4, C5, C6-stage-1, C7,
+C9, C14 closed; C15 closed inside B3; C6 stage-2 deferred),
+with the S15 CfgGraph inlining residual carried explicitly
+exactly as recorded in the S15 addendum (without the caveat
+the count is 8). Facilities: F2, F3, F5 built; F4-lite built
+(C14 consumer landed; C8/C11/C16 next), full F4 witness form
+unbuilt.
+
+Addendum S17 (C8 GVN scalar steps gated; F4 second consumer):
+
+Both scalar GVN steps in `rewrite_expr_gvn_mem` (src/ssa_opt.rs)
+are now gated: copy-alias (1b, `Var(slot)` -> `Var(src)`) via
+the `copy_alias` stmt rule and available-expression (2, key
+expr -> `Var(avail)`) via `gvn_available`, admitted through
+`admit_gvn_window` (src/trust.rs) -- hard deny at any policy,
+all obligations deterministic. The witness is the windowed
+stmt form [def, between..., use] (after = before with the use
+stmt's single recorded occurrence substituted); the checker
+replays it by position and never reads the site's u32 version
+counters: any write to a stable slot (avail + free slots of
+the key; {slot, src} for copy-alias) between def and use, or
+anywhere in the use stmt, denies; for load-bearing keys
+(index/buf reads inside the key) mem-base writes to the read
+bases and any Call in the between window deny (kill-all), as
+does a mem-base write inside the use stmt. The key's
+producible shape is re-derived independently (mirror of
+`value_key`: literal/Var keys and Call/effectful subexprs
+deny -- the site records those on other branches or not at
+all), key equality is modulo commutativity, and the replaced
+occurrence is located by exhaustive single-substitution
+search (occurrence identity is re-derived, never taken from
+site traversal bookkeeping). Type mirrors consult
+`func.locals`: copy-alias requires equal scalar types
+(Int/BitInt/Bool/Enum/Float/F32); gvn_available requires the
+avail slot non-Array/Struct/Str/Slice. Wiring records the
+post-rewrite def statement as provenance in both tables and
+consults before mutating, with the current block slice as
+window, a pre-rewrite snapshot of the use stmt, and the
+child-ordinal path of the occurrence; deny leaves the
+expression intact and uncounted (ssa_gvn_eliminations counts
+post-admission only). Fail-closed boundaries, recorded:
+cross-block defs find no provenance in the current block
+slice and deny (phase-3 precedent); CfgGraph terms are
+rewritten with no gate context and their fires deny -- the
+S15 CfgGraph inlining caveat below is unchanged and separate.
+Residual carried from S16: intra-expression call ordering
+inside the use stmt is not analysed (unreachable for the
+scalar-stable set; a Call there matters only to
+load-bearing keys). Tests: tests/gvn_scalar_tests.rs (33:
+clean accepts incl. commuted use, load-bearing clean window
+and call-between for scalar keys; stale-version denies
+incl. If/While-hidden writes and use-stmt writes; the three
+load-base kills IndexAssign/FieldAssign/Call; forged
+witnesses -- after-expr mismatch, altered def, missing
+occurrence, non-producible keys; type-mirror denies;
+repeated dep writes deny by position replay, the synthetic
+wrap-boundary case; admit counting; site-level fires and
+stale-value output pins). One pre-existing unit test needed
+its func_view to carry the body's locals (the checker
+type-mirror now consults them). Pins: 1 exact-p7_admitted
+assert in p7_integration_tests moves +1 (one S17 admission
+on the straight-line load-forward program; probe-measured,
+explained at the assert; rejected counters unchanged).
+Compile-time wall median 16.31s -> 16.61s (+1.9%, within the
+baseline run-to-run spread 15.35-16.96s; below the 10%
+escalation threshold for this hot path).
+
+Class-C remainder after S17: C3 popcnt, C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge, C13
+branch-chain load hoist, C16 len rematerialization -- 6 items
+(C1, C2, C4, C5, C6-stage-1, C7, C8, C9, C14 closed; C15
+closed inside B3; C6 stage-2 deferred), with the S15
+CfgGraph inlining residual carried explicitly exactly as
+recorded in the S15 addendum (without the caveat the count
+is 7). Facilities: F2, F3, F5 built; F4-lite built (C14 and
+C8 consumers landed; C11/C16 next), full F4 witness form
+unbuilt.
+
+Addendum S19 (C3 Kernighan popcnt collapse gated):
+
+The While-arm collapse in src/superopt.rs
+(`try_collapse_kernighan_popcnt`) now gates through the
+`kernighan_popcnt` stmt rule (src/trust.rs) via
+`admit_kernighan_popcnt` -- hard deny at any policy, all
+obligations deterministic. The checker re-derives the whole
+loop shape itself: before = [While{cond, body}], after = the
+site's exact [Assign{c, c+Popcnt(x)}, Assign{x, 0}]; cond is
+`x != 0` / `0 != x` on a Var slot; body is exactly two plain
+Assigns (either order -- the site is order-insensitive and
+so is the checker; duplicate roles deny), one writing x in a
+mirrored clear-lowest-bit form, one writing a distinct
+slot c in a mirrored increment-by-one form; cond and body
+subexpressions are droppable by form (Var/Int leaves through
+Add/Sub/BitAnd/Ne/Lea/Blsr only -- a load or BitNot subexpr
+denies DroppedTrap before form matching). One correction to
+design §C3's shorthand, established by probing the live
+site: the helper `is_clear_lowest_bit_of` accepts more than
+the two named forms -- `Blsr(Var(x))` top-level (reachable
+because superopt_expr's gated blsr rewrite processes the
+body before the collapse attempt; probe: source
+`x & (x - 1)` collapses with hardware_idioms=2, blsr +
+collapse), the Add(x, -1) spelling of the sub1 operand, and
+both BitAnd operand orders. The checker mirrors the helper
+exactly, arm for arm (S15/S17 doctrine: mirror the site
+registration, never a paraphrase); §C3 status note updated
+accordingly. Proof obligation discharged structurally: each
+iteration clears exactly one set bit, so the loop runs
+popcount(x) times and ends with c increased by popcount(x)
+and x = 0. On deny the While falls through untouched; the
+site counters (hardware_idioms_synthesized,
+loops_collapsed_o1, estimated_cycles_saved) count
+post-admission only. Tests: tests/kernighan_popcnt_tests.rs
+(18: full positive matrix -- 6 clear forms x 3 increment
+forms x both body orders x both cond orders = 72 combos;
+body-len/c==x/duplicate/non-Assign-target denies; wrong-bit
+clear forms; cond forgeries; droppable denies; forged
+after-shapes; admit counting; site-level edge executions
+x=0, 13, -1 (64 bits), i64::MIN pattern, single high bit,
+reversed body order). Zero pin moves: no existing program
+with a collapsing Kernighan loop carried exact
+p7_admitted/hardware-idiom pins (probe deltas are exactly
++1 admission per collapse). Compile-time wall median
+15.10s -> 15.33s (+1.5%, within baseline spread
+14.76-16.34s; pattern site is cold).
+
+Class-C remainder after S19: C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge,
+C13 branch-chain load hoist, C16 len rematerialization --
+5 items (C1, C2, C3, C4, C5, C6-stage-1, C7, C8, C9, C14
+closed; C15 closed inside B3; C6 stage-2 deferred), with
+the S15 CfgGraph inlining residual carried explicitly
+exactly as recorded in the S15 addendum (without the
+caveat the count is 6). Facilities: F2, F3, F5 built;
+F4-lite built (C14/C8 consumers; C11/C16 next), full F4
+witness form unbuilt.

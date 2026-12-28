@@ -150,18 +150,21 @@ fn fat_ptr_make_rejects_non_int_operands() {
 }
 
 #[test]
-fn fat_members_are_not_cross_target_gaps() {
-    // All three members have AArch64 and RISC-V lowering arms, so the member gate must
-    // not report the named "is not implemented" E0902. Other gates may still apply.
+fn fat_members_are_rejected_on_cross_targets() {
+    // Not in the verifier's `page_sir_supported` admission list: AArch64 and RISC-V reject
+    // every Fat member with E0902 (the codegen arms are unreachable). FatPtrMake takes int
+    // literals and has no fat-typed locals, so the member gate reports it by name. The
+    // readers take a slice parameter, which the page-subset gate may report first, so their
+    // pin is the code E0902 only.
     for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
-        for (name, func) in FAT {
-            let p = match func {
-                StdFn::FatPtrMake => program(vec![], func, vec![SirExpr::Int(1), SirExpr::Int(2)]),
-                _ => good_reader(func),
-            };
-            if let Err(e) = verify_target(&p, target) {
-                assert!(!e.title.contains("is not implemented"), "{name} on {target:?}: {}", e.title);
-            }
+        let e = verify_target(&program(vec![], StdFn::FatPtrMake, vec![SirExpr::Int(1), SirExpr::Int(2)]), target)
+            .expect_err(&format!("FatPtrMake must be rejected on {target:?}"));
+        assert_eq!(e.code, "E0902", "{target:?}: {}", e.title);
+        assert!(e.title.contains("is not implemented"), "{target:?}: {}", e.title);
+        for func in [StdFn::FatPtrRawPtr, StdFn::FatPtrRawLen] {
+            let e = verify_target(&good_reader(func), target)
+                .expect_err(&format!("{func:?} must be rejected on {target:?}"));
+            assert_eq!(e.code, "E0902", "{func:?} on {target:?}: {}", e.title);
         }
     }
 }

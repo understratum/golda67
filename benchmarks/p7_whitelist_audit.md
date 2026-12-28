@@ -484,3 +484,98 @@ codegen evaluates Call args right-to-left while
 trust::eval_expr is left-to-right (pre-existing backend
 property, observed not changed); compile-time wall median
 14.67s -> 15.06s (+2.7%), battery green with zero pin updates.
+
+Addendum S16 (F4-lite + C14 single-use forwarding): the new
+`single_use_forward` stmt rule (src/trust.rs) admits
+forward_single_use_lets substitutions (src/ssa_opt.rs) only
+when the checker re-derives the whole window: pure-scalar
+init eligibility (site mirror, evaluated after interference
+so effect-class violations report first), independent recount
+(exactly one read of the forwarded slot, located in the use
+stmt, nested/implicit reads counted; the slot unwritten
+throughout the window), F4-lite WindowFrame interference over
+the between window (slot writes vs init deps, mem-base writes
+vs init load bases, Call kill-all when init loads) and
+execution-order pre-read interference inside the use stmt
+(If-branch sensitive), loopish/shared-address use denials
+mirroring the site's nonloop subst shapes, and structural
+equality between the site stmt and the checker's own complete
+substitution (cf_subst_complete). Obligations are
+deterministic: hard-deny at any policy via
+admit_single_use_forward; p7_admitted and the site's
+dce_eliminations count post-admission. F4-lite itself
+(WindowFrame slot/mem/call scans, load_forwarding
+stmt_interferes reimplemented over it) is verdict-identical
+on the corpus -- rejected and forward counters unchanged in
+every suite; the full flavour's FieldAssign/iter-slot/SimdVec
+interference widening is unreachable on well-typed windows.
+Residuals (recorded): loop-nested uses deny by pinned
+semantics (no loop-invariance proof attempted -- mirrors the
+site); intra-expr call ordering before the read is not
+analysed (unreachable interference for pure-scalar inits:
+scalar deps are unwritable by calls and load-carrying inits
+deny on eligibility). Pins: 4 exact p7_admitted asserts in
+p7_integration_tests +1 each (one C14 admission per program;
+measured, explained at each assert); compile-time wall median
+16.26s -> 15.39s (within baseline spread). Consumers C8/C11/
+C16 ride WindowFrame next.
+
+Addendum S17 (C8 GVN scalar steps): the `copy_alias` and
+`gvn_available` stmt rules (src/trust.rs) admit the two GVN
+scalar steps of rewrite_expr_gvn_mem (src/ssa_opt.rs) only
+when the checker re-derives the whole window by position:
+def shape (Var copy for copy-alias; Let/Assign with a
+producible key for gvn_available -- literal/Var keys deny,
+Call/effectful subexprs deny), type mirrors from
+func.locals (equal scalar types for copy-alias; avail not
+Array/Struct/Str/Slice), occurrence location by exhaustive
+single-substitution search with key equality modulo
+commutativity, and F4-lite interference over the window:
+stable-slot writes (avail + key free slots; {slot, src})
+anywhere between def and use or in the use stmt deny; for
+load-bearing keys, mem-base writes to read bases
+(IndexAssign/FieldAssign/SimdVecLoop) and Call kill-all in
+the between window deny, as does a mem-base write in the
+use stmt. No site version counter is ever read -- position
+replay is wrap-immune by construction (pinned by the
+synthetic repeated-writes case). Obligations are
+deterministic: hard-deny at any policy via admit_gvn_window;
+p7_admitted and the site's ssa_gvn_eliminations count
+post-admission only (deny leaves the expression intact).
+Residuals (recorded): cross-block defs deny fail-closed
+(provenance not found in the current block slice -- phase-3
+precedent); CfgGraph terms carry no gate context (fires
+deny); intra-expr call ordering inside the use stmt is not
+analysed (S16 residual, unreachable for the scalar-stable
+set). Pins: 1 exact p7_admitted assert +1 in
+p7_integration_tests (probe-measured, explained at the
+assert); compile-time wall median 16.31s -> 16.61s (+1.9%,
+within baseline spread, under the 10% hot-path threshold).
+Consumers C11/C16 ride WindowFrame next; full F4 witness
+form remains unbuilt.
+
+Addendum S19 (C3 Kernighan popcnt): the `kernighan_popcnt`
+stmt rule (src/trust.rs) admits the superopt While-arm
+collapse only when the checker re-derives the full loop:
+cond `x != 0`/`0 != x` on a Var slot; body exactly two
+plain Assigns (either order, duplicate roles deny) -- one
+x-write in a mirrored clear-lowest-bit form, one distinct
+slot-c write in a mirrored increment-by-one form; cond/body
+subexpressions droppable by form (loads/BitNot deny
+DroppedTrap before form matching); after exactly
+[Assign{c, c+Popcnt(x)}, Assign{x, 0}] (interval annotations
+on the site-constructed Add are output, not re-derived).
+The clear-form mirror follows the site helper arm for arm
+-- Blsr(Var(x)) top-level (reachable: the gated blsr expr
+rewrite runs on the body first), Sub/Add(-1)/Lea sub1
+spellings, both BitAnd orders -- correcting design §C3's
+two-form shorthand by probe evidence. Obligations are
+deterministic: hard-deny at any policy via
+admit_kernighan_popcnt; p7_admitted and the site's
+hardware_idioms/loops_collapsed counters count
+post-admission only; on deny the While is untouched.
+Residuals: none new (exact-shape rule; no interval or
+frame obligations beyond the window). Pins: zero moves
+(probe-measured +1 admission per collapse, no exact-pin
+program carries a collapsing loop). Compile-time wall
+median 15.10s -> 15.33s (+1.5%, within baseline spread).

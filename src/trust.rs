@@ -4112,7 +4112,8 @@ pub struct StmtWitness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
-    LetAssignCollapse, DeadUnreadStore, InlineExpansion }
+    LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
+    CopyAlias, GvnAvailable, KernighanPopcnt }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4125,6 +4126,10 @@ impl StmtRule {
             "let_assign_collapse" => Self::LetAssignCollapse,
             "dead_unread_store" => Self::DeadUnreadStore,
             "inline_expansion" => Self::InlineExpansion,
+            "single_use_forward" => Self::SingleUseForward,
+            "copy_alias" => Self::CopyAlias,
+            "gvn_available" => Self::GvnAvailable,
+            "kernighan_popcnt" => Self::KernighanPopcnt,
             _ => return None,
         })
     }
@@ -4160,26 +4165,141 @@ fn contains_call_stmt(s: &SirStmt) -> bool {
     }
 }
 
+/// F4-lite window frame (S16): a reusable view over a statement
+/// slice exposing the interference scans the windowed checkers
+/// share — slot writes, memory-base writes, call kills — at ANY
+/// nesting depth (If/While/ForRange/Switch/CfgGraph bodies
+/// included; a purely top-level scan would miss conditional
+/// writes in the window). Extracted from the load_forwarding
+/// scanners; consumers add their own predicates over these sets.
+/// Slot writes = Let/Assign targets plus ForRange iter slots.
+/// Memory-base writes = IndexAssign/FieldAssign bases plus
+/// SimdVecLoop dst slots (writes through a base slot).
+struct WindowFrame<'a> {
+    stmts: &'a [SirStmt],
+}
+
+impl<'a> WindowFrame<'a> {
+    fn new(stmts: &'a [SirStmt]) -> Self {
+        Self { stmts }
+    }
+
+    /// Any call (user or std) anywhere inside the window,
+    /// recursively (contains_call_stmt walks exprs and bodies).
+    fn has_call(&self) -> bool {
+        self.stmts.iter().any(contains_call_stmt)
+    }
+
+    fn slot_writes(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        collect_window_slot_writes(self.stmts, &mut out);
+        out
+    }
+
+    fn mem_base_writes(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        collect_window_mem_base_writes(self.stmts, &mut out);
+        out
+    }
+
+    /// load_forwarding compatibility predicate over this frame:
+    /// any call, any store into `base`, any (re)bind of `base` or
+    /// `vs`. (Full F4-lite flavour: FieldAssign bases, SimdVecLoop
+    /// dst and ForRange iter slots count as interference here too,
+    /// where the pre-F4-lite stmt_interferes ignored them; on
+    /// well-typed windows the verdicts coincide — the array base
+    /// slot load_forwarding forwards from cannot be a struct
+    /// FieldAssign base, and an iter-slot rebind of the forwarded
+    /// value slot was a latent unsound accept.)
+    fn interferes(&self, base: usize, vs: usize) -> bool {
+        if self.has_call() {
+            return true;
+        }
+        let slots = self.slot_writes();
+        slots.contains(&vs)
+            || slots.contains(&base)
+            || self.mem_base_writes().contains(&base)
+    }
+}
+
+fn collect_window_slot_writes(
+    stmts: &[SirStmt],
+    out: &mut std::collections::HashSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => {
+                out.insert(*slot);
+            }
+            SirStmt::ForRange { iter_slot, body, .. } => {
+                out.insert(*iter_slot);
+                collect_window_slot_writes(body, out);
+            }
+            SirStmt::If { then_body, else_body, .. } => {
+                collect_window_slot_writes(then_body, out);
+                collect_window_slot_writes(else_body, out);
+            }
+            SirStmt::While { body, .. } => collect_window_slot_writes(body, out),
+            SirStmt::Switch { cases, default_body, .. } => {
+                for (_, cb) in cases {
+                    collect_window_slot_writes(cb, out);
+                }
+                collect_window_slot_writes(default_body, out);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_window_slot_writes(&b.stmts, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_window_mem_base_writes(
+    stmts: &[SirStmt],
+    out: &mut std::collections::HashSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            SirStmt::IndexAssign { base_slot, .. }
+            | SirStmt::FieldAssign { base_slot, .. } => {
+                out.insert(*base_slot);
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                out.insert(*dst_slot);
+            }
+            SirStmt::If { then_body, else_body, .. } => {
+                collect_window_mem_base_writes(then_body, out);
+                collect_window_mem_base_writes(else_body, out);
+            }
+            SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => {
+                collect_window_mem_base_writes(body, out);
+            }
+            SirStmt::Switch { cases, default_body, .. } => {
+                for (_, cb) in cases {
+                    collect_window_mem_base_writes(cb, out);
+                }
+                collect_window_mem_base_writes(default_body, out);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_window_mem_base_writes(&b.stmts, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Interference scan for load_forwarding: any call anywhere inside the
 /// statement (contains_call_stmt recurses), any store into the forwarded
 /// array, and any (re)bind of the base or value slot — at ANY nesting
 /// depth (If/While/ForRange/Switch/CfgGraph bodies included). A purely
 /// top-level scan would miss conditional writes in the window.
+/// Implemented over the F4-lite WindowFrame (S16).
 fn stmt_interferes(s: &SirStmt, base: usize, vs: usize) -> bool {
-    if contains_call_stmt(s) { return true; }
-    match s {
-        SirStmt::IndexAssign { base_slot, .. } => *base_slot == base,
-        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot == vs || *slot == base,
-        SirStmt::If { then_body, else_body, .. } =>
-            then_body.iter().chain(else_body.iter()).any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } =>
-            body.iter().any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::Switch { cases, default_body, .. } =>
-            cases.iter().flat_map(|(_, b)| b.iter()).chain(default_body.iter()).any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::CfgGraph { blocks, .. } =>
-            blocks.iter().flat_map(|b| b.stmts.iter()).any(|x| stmt_interferes(x, base, vs)),
-        _ => false,
-    }
+    WindowFrame::new(std::slice::from_ref(s)).interferes(base, vs)
 }
 
 pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
@@ -4194,6 +4314,10 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::LetAssignCollapse => check_let_assign_collapse(w, func),
         StmtRule::DeadUnreadStore => check_dead_unread_store(w, func),
         StmtRule::InlineExpansion => check_inline_expansion(w, func),
+        StmtRule::SingleUseForward => check_single_use_forward(w),
+        StmtRule::CopyAlias => check_copy_alias(w, func),
+        StmtRule::GvnAvailable => check_gvn_available(w, func),
+        StmtRule::KernighanPopcnt => check_kernighan_popcnt(w),
     }
 }
 
@@ -5472,6 +5596,1042 @@ fn check_dead_local(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     match droppable(init) {
         Ok(()) => WV::Accept,
         Err(d) => deny(d),
+    }
+}
+
+// --- S16/C14: single-use let forwarding (F4-lite consumer) ---
+
+/// Checker-side mirror of the site's pure-scalar forwardable
+/// eligibility (ssa_opt is_pure_scalar_forwardable): literals,
+/// Var, unary/pure-binary spines, Lea, Select, Fma. No loads, no
+/// calls — the init shape the interference argument below is
+/// stated over (scalar deps only; heap/call interference rules
+/// are implemented regardless, so a forged load-carrying init
+/// denies on interference grounds too, never on trust).
+fn cf14_pure_scalar_forwardable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Abs(a) => cf14_pure_scalar_forwardable(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs) => {
+            cf14_pure_scalar_forwardable(lhs) && cf14_pure_scalar_forwardable(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf14_pure_scalar_forwardable(b))
+                && cf14_pure_scalar_forwardable(index)
+        }
+        SirExpr::Select { cond, then_val, else_val } | SirExpr::Fma { a: cond, b: then_val, c: else_val } => {
+            cf14_pure_scalar_forwardable(cond)
+                && cf14_pure_scalar_forwardable(then_val)
+                && cf14_pure_scalar_forwardable(else_val)
+        }
+        _ => false,
+    }
+}
+
+/// Checker-side read recount for slot `target`: Var reads plus
+/// implicit slot reads (Index/SafeGetOr/FieldLoad bases,
+/// RuntimeDivMagic mul/shift slots), through every expr child —
+/// the same counting discipline the site applies
+/// (ssa_opt count_slot_reads_*), recomputed independently.
+fn cf14_count_reads_expr(e: &SirExpr, target: usize) -> usize {
+    let implicit = match e {
+        SirExpr::Var(slot)
+        | SirExpr::Index { base_slot: slot, .. }
+        | SirExpr::SafeGetOr { base_slot: slot, .. }
+        | SirExpr::FieldLoad { base_slot: slot, .. } => usize::from(*slot == target),
+        SirExpr::RuntimeDivMagic { mul_slot, shift_slot, .. } => {
+            usize::from(*mul_slot == target) + usize::from(*shift_slot == target)
+        }
+        _ => 0,
+    };
+    implicit
+        + crate::sir_verify::expr_children(e)
+            .map(|child| cf14_count_reads_expr(child, target))
+            .sum::<usize>()
+}
+
+fn cf14_count_reads_stmt(s: &SirStmt, target: usize) -> usize {
+    match s {
+        SirStmt::Let { init, .. }
+        | SirStmt::Assign { val: init, .. }
+        | SirStmt::Expr(init)
+        | SirStmt::Return(Some(init)) => cf14_count_reads_expr(init, target),
+        SirStmt::IndexAssign { base_slot, idx, val } => {
+            usize::from(*base_slot == target)
+                + cf14_count_reads_expr(idx, target)
+                + cf14_count_reads_expr(val, target)
+        }
+        SirStmt::FieldAssign { base_slot, val, .. } => {
+            usize::from(*base_slot == target) + cf14_count_reads_expr(val, target)
+        }
+        SirStmt::If { cond, then_body, else_body } => {
+            cf14_count_reads_expr(cond, target)
+                + then_body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>()
+                + else_body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::While { cond, body } => {
+            cf14_count_reads_expr(cond, target)
+                + body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::ForRange { start, end, body, .. } => {
+            cf14_count_reads_expr(start, target)
+                + cf14_count_reads_expr(end, target)
+                + body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            cf14_count_reads_expr(scrut, target)
+                + cases
+                    .iter()
+                    .flat_map(|(_, cb)| cb.iter())
+                    .map(|x| cf14_count_reads_stmt(x, target))
+                    .sum::<usize>()
+                + default_body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::TailCallSelf { args } => {
+            args.iter().map(|a| cf14_count_reads_expr(a, target)).sum()
+        }
+        SirStmt::SimdVecLoop { kind, dst_slot, src_a, src_b, .. } => {
+            usize::from(*dst_slot == target)
+                + usize::from(*src_a == target)
+                + src_b.map_or(0, |b| usize::from(b == target))
+                + kind.dyn_len_slot().map_or(0, |l| usize::from(l == target))
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            usize::from(*base_slot == target) + cf14_count_reads_expr(idx, target)
+        }
+        SirStmt::CfgGraph { blocks, .. } => blocks
+            .iter()
+            .map(|b| {
+                b.stmts.iter().map(|st| cf14_count_reads_stmt(st, target)).sum::<usize>()
+                    + match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => cf14_count_reads_expr(cond, target),
+                        SirCfgTerm::Return(Some(e)) => cf14_count_reads_expr(e, target),
+                        _ => 0,
+                    }
+            })
+            .sum(),
+        SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => 0,
+    }
+}
+
+/// Load bases read by `e` (Index/SafeGetOr/FieldLoad base slots),
+/// for the mem-write interference rule.
+fn cf14_load_bases(e: &SirExpr, out: &mut std::collections::HashSet<usize>) {
+    match e {
+        SirExpr::Index { base_slot, .. }
+        | SirExpr::SafeGetOr { base_slot, .. }
+        | SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        _ => {}
+    }
+    for child in crate::sir_verify::expr_children(e) {
+        cf14_load_bases(child, out);
+    }
+}
+
+/// Loop-bearing statement anywhere in the tree (ForRange / While /
+/// Switch / CfgGraph): the site's nonloop substitution refuses
+/// these at every nesting level, and the checker mirrors that —
+/// a use under a loop latch is only sound with a loop-invariance
+/// proof the site never attempts, so it denies (pinned semantics).
+fn cf14_contains_loopish(s: &SirStmt) -> bool {
+    match s {
+        SirStmt::ForRange { .. } | SirStmt::While { .. } | SirStmt::Switch { .. } | SirStmt::CfgGraph { .. } => true,
+        SirStmt::If { then_body, else_body, .. } => {
+            then_body.iter().chain(else_body.iter()).any(cf14_contains_loopish)
+        }
+        _ => false,
+    }
+}
+
+/// Mirror of the site subst guard: no expr inside the use stmt
+/// may take a shared address.
+fn cf14_stmt_takes_shared_address(s: &SirStmt) -> bool {
+    let has = |e: &SirExpr| crate::sir_verify::takes_shared_address(e);
+    match s {
+        SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => has(init),
+        SirStmt::Return(Some(e)) => has(e),
+        SirStmt::IndexAssign { idx, val, .. } => has(idx) || has(val),
+        SirStmt::FieldAssign { val, .. } => has(val),
+        SirStmt::If { cond, then_body, else_body } => {
+            has(cond)
+                || then_body.iter().any(cf14_stmt_takes_shared_address)
+                || else_body.iter().any(cf14_stmt_takes_shared_address)
+        }
+        SirStmt::While { cond, body } => has(cond) || body.iter().any(cf14_stmt_takes_shared_address),
+        SirStmt::ForRange { start, end, body, .. } => {
+            has(start) || has(end) || body.iter().any(cf14_stmt_takes_shared_address)
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            has(scrut)
+                || cases.iter().flat_map(|(_, b)| b.iter()).chain(default_body.iter()).any(cf14_stmt_takes_shared_address)
+        }
+        SirStmt::TailCallSelf { args } => args.iter().any(has),
+        SirStmt::Prefetch { idx, .. } => has(idx),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            b.stmts.iter().any(cf14_stmt_takes_shared_address)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => has(cond),
+                    SirCfgTerm::Return(Some(e)) => has(e),
+                    _ => false,
+                }
+        }),
+        _ => false,
+    }
+}
+
+/// Interference accumulated inside the use statement *before* the
+/// single read executes, in execution order: statements preceding
+/// the read-bearing statement (full scans), and within an If, the
+/// branch that actually contains the read (the other branch and
+/// the cond's own writes never precede it; a read in the cond
+/// precedes all branch writes). Expression roots (Let/Assign/
+/// Expr/Return/IndexAssign/TailCallSelf) write only after their
+/// exprs evaluate, so a read inside them sees only `acc`.
+/// Intra-expr ordering (a Call earlier in the same expr) cannot
+/// touch scalar deps, and load-carrying inits are eligibility-
+/// denied before this scan matters.
+#[derive(Default)]
+struct Cf14Prefix {
+    slots: std::collections::HashSet<usize>,
+    mems: std::collections::HashSet<usize>,
+    call: bool,
+}
+
+/// Ok(true) = read found (acc holds pre-read interference);
+/// Ok(false) = no read in this sequence; Err(()) = read sits in a
+/// statement kind the substitution mirror refuses.
+fn cf14_prefix_before_read(
+    stmts: &[SirStmt],
+    target: usize,
+    acc: &mut Cf14Prefix,
+) -> Result<bool, ()> {
+    for s in stmts {
+        if cf14_count_reads_stmt(s, target) == 0 {
+            let frame = WindowFrame::new(std::slice::from_ref(s));
+            acc.slots.extend(frame.slot_writes());
+            acc.mems.extend(frame.mem_base_writes());
+            acc.call = acc.call || frame.has_call();
+            continue;
+        }
+        match s {
+            SirStmt::If { cond, then_body, else_body } => {
+                if cf14_count_reads_expr(cond, target) > 0 {
+                    if contains_call(cond) {
+                        acc.call = true;
+                    }
+                    return Ok(true);
+                }
+                if then_body.iter().map(|x| cf14_count_reads_stmt(x, target)).sum::<usize>() > 0 {
+                    return cf14_prefix_before_read(then_body, target, acc);
+                }
+                return cf14_prefix_before_read(else_body, target, acc);
+            }
+            SirStmt::Let { .. }
+            | SirStmt::Assign { .. }
+            | SirStmt::Expr(_)
+            | SirStmt::Return(_)
+            | SirStmt::IndexAssign { .. }
+            | SirStmt::TailCallSelf { .. } => return Ok(true),
+            _ => return Err(()),
+        }
+    }
+    Ok(false)
+}
+
+/// Checker-side statement substitution mirroring the site's
+/// subst_slot_in_stmt_nonloop accepted shapes, but with the
+/// complete expression substitution (cf_subst_complete): Var
+/// reads of `target` are rewritten everywhere; a slot-typed
+/// field naming `target` (base_slot, ArrayLit slot, magic slots)
+/// fails the substitution. None = deny.
+fn cf14_subst_stmt(
+    s: &SirStmt,
+    target: usize,
+    repl: &SirExpr,
+) -> Option<SirStmt> {
+    let mut map = std::collections::HashMap::new();
+    map.insert(target, repl.clone());
+    let sub = |e: &SirExpr| cf_subst_complete(e, &map);
+    match s {
+        SirStmt::Let { slot, init } => Some(SirStmt::Let { slot: *slot, init: sub(init)? }),
+        SirStmt::Assign { slot, val } => Some(SirStmt::Assign { slot: *slot, val: sub(val)? }),
+        SirStmt::Expr(e) => Some(SirStmt::Expr(sub(e)?)),
+        SirStmt::Return(Some(e)) => Some(SirStmt::Return(Some(sub(e)?))),
+        SirStmt::IndexAssign { base_slot, idx, val } if *base_slot != target => {
+            Some(SirStmt::IndexAssign { base_slot: *base_slot, idx: sub(idx)?, val: sub(val)? })
+        }
+        SirStmt::If { cond, then_body, else_body } => {
+            let cond = sub(cond)?;
+            let subst_body = |body: &[SirStmt]| -> Option<Vec<SirStmt>> {
+                body.iter().map(|x| cf14_subst_stmt(x, target, repl)).collect()
+            };
+            Some(SirStmt::If {
+                cond,
+                then_body: subst_body(then_body)?,
+                else_body: subst_body(else_body)?,
+            })
+        }
+        SirStmt::TailCallSelf { args } => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(sub(a)?);
+            }
+            Some(SirStmt::TailCallSelf { args: out })
+        }
+        _ => None,
+    }
+}
+
+/// `single_use_forward` (C14): window `[Let{s,init}, between...,
+/// use]`; after drops the Let and substitutes init at the single
+/// read. The checker recounts everything: init is pure-scalar
+/// forwardable and does not read s; s is read exactly once in the
+/// window (in the use stmt) and written nowhere after the Let;
+/// deps(init) are untouched by interference in `between` and by
+/// pre-read interference inside the use stmt (slot writes,
+/// mem-base writes to load bases, call kill when init loads);
+/// the use stmt carries no loopish nesting and no shared-address
+/// exprs; and the site's substituted stmt equals the checker's
+/// own complete substitution. All obligations are deterministic,
+/// hence hard-deny at any policy (S13-S15 precedent).
+fn check_single_use_forward(w: &StmtWitness) -> WitnessVerdict {
+    let n = w.before.len();
+    if n < 2 || w.after.len() != n - 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::Let { slot: s, init } = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    let (s, init) = (*s, init);
+    let mut deps = std::collections::HashSet::new();
+    collect_expr_var_reads(init, &mut deps);
+    let mut load_bases = std::collections::HashSet::new();
+    cf14_load_bases(init, &mut load_bases);
+    let init_has_loads = !load_bases.is_empty();
+    // after = before[1..use] unchanged + substituted use stmt.
+    if w.after[..n - 2] != w.before[1..n - 1] {
+        return deny(WD::PatternMismatch);
+    }
+    let use_stmt = &w.before[n - 1];
+    if cf14_contains_loopish(use_stmt) || cf14_stmt_takes_shared_address(use_stmt) {
+        return deny(WD::PatternMismatch);
+    }
+    // Recount: exactly one read of s, in the use stmt; none between.
+    let between_reads: usize = w.before[1..n - 1]
+        .iter()
+        .map(|x| cf14_count_reads_stmt(x, s))
+        .sum();
+    if between_reads != 0 || cf14_count_reads_stmt(use_stmt, s) != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    // s is never rewritten after its Let (whole window incl. use).
+    if WindowFrame::new(&w.before[1..]).slot_writes().contains(&s) {
+        return deny(WD::DroppedEffect);
+    }
+    // Interference over the between-window.
+    let between = WindowFrame::new(&w.before[1..n - 1]);
+    if !between.slot_writes().is_disjoint(&deps)
+        || !between.mem_base_writes().is_disjoint(&load_bases)
+        || (init_has_loads && between.has_call())
+    {
+        return deny(WD::DroppedEffect);
+    }
+    // Pre-read interference inside the use stmt, execution order.
+    let mut prefix = Cf14Prefix::default();
+    let found = match cf14_prefix_before_read(std::slice::from_ref(use_stmt), s, &mut prefix) {
+        Ok(found) => found,
+        Err(()) => return deny(WD::PatternMismatch),
+    };
+    if !found {
+        return deny(WD::PatternMismatch);
+    }
+    if !prefix.slots.is_disjoint(&deps)
+        || !prefix.mems.is_disjoint(&load_bases)
+        || (init_has_loads && prefix.call)
+    {
+        return deny(WD::DroppedEffect);
+    }
+    // Eligibility mirror (the site's pure-scalar init shape and
+    // no-self-read condition), evaluated after the interference
+    // rules so effect-class violations report as DroppedEffect
+    // even on forged load-carrying inits; either way it denies.
+    if !cf14_pure_scalar_forwardable(init) || deps.contains(&s) {
+        return deny(WD::PatternMismatch);
+    }
+    // The checker performs the substitution itself and compares.
+    let Some(substituted) = cf14_subst_stmt(use_stmt, s, init) else {
+        return deny(WD::PatternMismatch);
+    };
+    if substituted != w.after[n - 2] {
+        return deny(WD::PatternMismatch);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `single_use_forward`: every obligation is
+/// deterministic, so structural deny is hard at ANY policy
+/// (S13-S15 precedent; no admit-with-record). Accept increments
+/// `p7_admitted` (admit_stmt_witness pattern); deny records the
+/// rejected class and moves no admission counter. The site
+/// counts its own dce_eliminations post-admission only.
+pub fn admit_single_use_forward(
+    w: &StmtWitness,
+    func: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S17/C8: GVN scalar steps (copy-alias 1b + available-expr 2) ---
+
+/// Checker-side mirror of the site's `value_key` producible forms
+/// (ssa_opt SsaMemState::value_key), stated structurally — the
+/// checker re-derives key eligibility itself rather than trusting
+/// the site predicate: literals, Var, Unary, Binary except
+/// And/Or/Div/Rem, AndNot/Blsr/Blsi/Popcnt, Lea, Index loads and
+/// BufRead stdcall loads. Anything with a Call or effectful
+/// subexpr is unproducible here and denies. (Version/const
+/// resolution is the site's bookkeeping; the checker works on
+/// positions in the window, never on u32 version counters.)
+fn cf_gvn_key_producible(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. } => cf_gvn_key_producible(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::And | BinOp::Or | BinOp::Div | BinOp::Rem)
+                && cf_gvn_key_producible(lhs)
+                && cf_gvn_key_producible(rhs)
+        }
+        SirExpr::AndNot(a, b) => cf_gvn_key_producible(a) && cf_gvn_key_producible(b),
+        SirExpr::Blsr(a) | SirExpr::Blsi(a) | SirExpr::Popcnt(a) => cf_gvn_key_producible(a),
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf_gvn_key_producible(b)) && cf_gvn_key_producible(index)
+        }
+        SirExpr::Index { idx, .. } => cf_gvn_key_producible(idx),
+        SirExpr::StdCall { func: StdFn::BufRead, args } if args.len() == 2 => {
+            matches!(args[0], SirExpr::Var(_)) && cf_gvn_key_producible(&args[1])
+        }
+        _ => false,
+    }
+}
+
+/// Key equality modulo commutativity (the site canonicalizes
+/// commutative operands in ValueKey; the checker accepts either
+/// operand order at Add/Mul/BitAnd/BitOr/BitXor/Eq/Ne nodes —
+/// a superset of the site's matching, used only to locate the
+/// occurrence the site replaced). Interval annotations and
+/// Index elem_size are key-irrelevant, as at the site.
+fn cf_gvn_key_eq(a: &SirExpr, b: &SirExpr) -> bool {
+    match (a, b) {
+        (SirExpr::Binary { op: o1, lhs: l1, rhs: r1, .. }, SirExpr::Binary { op: o2, lhs: l2, rhs: r2, .. }) => {
+            o1 == o2
+                && ((cf_gvn_key_eq(l1, l2) && cf_gvn_key_eq(r1, r2))
+                    || (matches!(o1, BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Eq | BinOp::Ne)
+                        && cf_gvn_key_eq(l1, r2)
+                        && cf_gvn_key_eq(r1, l2)))
+        }
+        (SirExpr::Unary { op: o1, expr: x1 }, SirExpr::Unary { op: o2, expr: x2 }) => {
+            o1 == o2 && cf_gvn_key_eq(x1, x2)
+        }
+        (SirExpr::AndNot(x1, y1), SirExpr::AndNot(x2, y2)) => cf_gvn_key_eq(x1, x2) && cf_gvn_key_eq(y1, y2),
+        (SirExpr::Blsr(x1), SirExpr::Blsr(x2)) | (SirExpr::Blsi(x1), SirExpr::Blsi(x2))
+        | (SirExpr::Popcnt(x1), SirExpr::Popcnt(x2)) => cf_gvn_key_eq(x1, x2),
+        (SirExpr::Lea { base: b1, index: i1, scale: s1, disp: d1 }, SirExpr::Lea { base: b2, index: i2, scale: s2, disp: d2 }) => {
+            s1 == s2 && d1 == d2
+                && match (b1, b2) {
+                    (None, None) => true,
+                    (Some(x1), Some(x2)) => cf_gvn_key_eq(x1, x2),
+                    _ => false,
+                }
+                && cf_gvn_key_eq(i1, i2)
+        }
+        (SirExpr::Index { base_slot: b1, idx: i1, .. }, SirExpr::Index { base_slot: b2, idx: i2, .. }) => {
+            b1 == b2 && cf_gvn_key_eq(i1, i2)
+        }
+        (
+            SirExpr::StdCall { func: f1, args: a1 },
+            SirExpr::StdCall { func: f2, args: a2 },
+        ) => {
+            f1 == f2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2.iter()).all(|(x, y)| cf_gvn_key_eq(x, y))
+        }
+        _ => expr_eq(a, b),
+    }
+}
+
+/// Load bases read by a key expr: Index/SafeGetOr/FieldLoad base
+/// slots plus BufRead's buffer var.
+fn cf_gvn_load_bases(e: &SirExpr, out: &mut std::collections::HashSet<usize>) {
+    match e {
+        SirExpr::Index { base_slot, .. }
+        | SirExpr::SafeGetOr { base_slot, .. }
+        | SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirExpr::StdCall { func: StdFn::BufRead, args } if args.len() == 2 => {
+            if let SirExpr::Var(b) = &args[0] {
+                out.insert(*b);
+            }
+        }
+        _ => {}
+    }
+    for child in crate::sir_verify::expr_children(e) {
+        cf_gvn_load_bases(child, out);
+    }
+}
+
+/// Clone-transform replacing the `n`-th expr node (pre-order)
+/// matching `pred` with `repl`. Descends exactly the expr kinds
+/// the site's bottom-up rewrite descends; exotic subtrees the
+/// site never rewrites inside are cloned verbatim.
+fn cf_gvn_replace_nth_expr(
+    e: &SirExpr,
+    pred: &dyn Fn(&SirExpr) -> bool,
+    repl: &SirExpr,
+    n: usize,
+    counter: &mut usize,
+) -> SirExpr {
+    if pred(e) {
+        let hit = *counter == n;
+        *counter += 1;
+        if hit {
+            return repl.clone();
+        }
+    }
+    macro_rules! rec {
+        ($x:expr) => {
+            cf_gvn_replace_nth_expr($x, pred, repl, n, counter)
+        };
+    }
+    macro_rules! recb {
+        ($x:expr) => {
+            Box::new(cf_gvn_replace_nth_expr($x, pred, repl, n, counter))
+        };
+    }
+    match e {
+        SirExpr::Unary { op, expr } => SirExpr::Unary { op: *op, expr: recb!(expr) },
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => SirExpr::Binary {
+            op: *op,
+            lhs: recb!(lhs),
+            rhs: recb!(rhs),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        },
+        SirExpr::FloatBin { op, lhs, rhs, fast_math } => SirExpr::FloatBin {
+            op: *op,
+            lhs: recb!(lhs),
+            rhs: recb!(rhs),
+            fast_math: *fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma { a: recb!(a), b: recb!(b), c: recb!(c) },
+        SirExpr::Popcnt(x) => SirExpr::Popcnt(recb!(x)),
+        SirExpr::Tzcnt(x) => SirExpr::Tzcnt(recb!(x)),
+        SirExpr::Lzcnt(x) => SirExpr::Lzcnt(recb!(x)),
+        SirExpr::Bswap(x) => SirExpr::Bswap(recb!(x)),
+        SirExpr::Blsr(x) => SirExpr::Blsr(recb!(x)),
+        SirExpr::Blsi(x) => SirExpr::Blsi(recb!(x)),
+        SirExpr::Abs(x) => SirExpr::Abs(recb!(x)),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(recb!(a), recb!(b)),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(recb!(a), recb!(b)),
+        SirExpr::Min(a, b) => SirExpr::Min(recb!(a), recb!(b)),
+        SirExpr::Max(a, b) => SirExpr::Max(recb!(a), recb!(b)),
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(recb!(a), recb!(b), recb!(c)),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(recb!(a), recb!(b)),
+        SirExpr::Select { cond, then_val, else_val } => SirExpr::Select {
+            cond: recb!(cond),
+            then_val: recb!(then_val),
+            else_val: recb!(else_val),
+        },
+        SirExpr::Lea { base, index, scale, disp } => SirExpr::Lea {
+            base: base.as_ref().map(|b| recb!(b)),
+            index: recb!(index),
+            scale: *scale,
+            disp: *disp,
+        },
+        SirExpr::Index { base_slot, idx, elem_size } => SirExpr::Index {
+            base_slot: *base_slot,
+            idx: recb!(idx),
+            elem_size: *elem_size,
+        },
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name: func_name.clone(),
+            args: args.iter().map(|x| rec!(x)).collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func: *func,
+            args: args.iter().map(|x| rec!(x)).collect(),
+        },
+        _ => e.clone(),
+    }
+}
+
+fn cf_gvn_replace_nth_stmt(
+    s: &SirStmt,
+    pred: &dyn Fn(&SirExpr) -> bool,
+    repl: &SirExpr,
+    n: usize,
+    counter: &mut usize,
+) -> SirStmt {
+    macro_rules! rec {
+        ($x:expr) => {
+            cf_gvn_replace_nth_expr($x, pred, repl, n, counter)
+        };
+    }
+    macro_rules! recs {
+        ($body:expr) => {
+            $body
+                .iter()
+                .map(|x| cf_gvn_replace_nth_stmt(x, pred, repl, n, counter))
+                .collect::<Vec<SirStmt>>()
+        };
+    }
+    match s {
+        SirStmt::Let { slot, init } => SirStmt::Let { slot: *slot, init: rec!(init) },
+        SirStmt::Assign { slot, val } => SirStmt::Assign { slot: *slot, val: rec!(val) },
+        SirStmt::Expr(e) => SirStmt::Expr(rec!(e)),
+        SirStmt::Return(Some(e)) => SirStmt::Return(Some(rec!(e))),
+        SirStmt::IndexAssign { base_slot, idx, val } => SirStmt::IndexAssign {
+            base_slot: *base_slot,
+            idx: rec!(idx),
+            val: rec!(val),
+        },
+        SirStmt::FieldAssign { base_slot, offset_slots, val } => SirStmt::FieldAssign {
+            base_slot: *base_slot,
+            offset_slots: *offset_slots,
+            val: rec!(val),
+        },
+        SirStmt::If { cond, then_body, else_body } => SirStmt::If {
+            cond: rec!(cond),
+            then_body: recs!(then_body),
+            else_body: recs!(else_body),
+        },
+        SirStmt::While { cond, body } => SirStmt::While { cond: rec!(cond), body: recs!(body) },
+        SirStmt::ForRange { iter_slot, start, end, body, is_parallel } => SirStmt::ForRange {
+            iter_slot: *iter_slot,
+            start: rec!(start),
+            end: rec!(end),
+            body: recs!(body),
+            is_parallel: *is_parallel,
+        },
+        SirStmt::Switch { scrut, cases, default_body } => SirStmt::Switch {
+            scrut: rec!(scrut),
+            cases: cases
+                .iter()
+                .map(|(v, b)| (v.clone(), recs!(b)))
+                .collect(),
+            default_body: recs!(default_body),
+        },
+        SirStmt::TailCallSelf { args } => SirStmt::TailCallSelf {
+            args: args.iter().map(|x| rec!(x)).collect(),
+        },
+        SirStmt::CfgGraph { entry, blocks } => SirStmt::CfgGraph {
+            entry: *entry,
+            blocks: blocks
+                .iter()
+                .map(|b| crate::ast::SirCfgBlock {
+                    id: b.id,
+                    stmts: recs!(&b.stmts),
+                    term: match &b.term {
+                        SirCfgTerm::Branch { cond, then_bb, else_bb } => SirCfgTerm::Branch {
+                            cond: rec!(cond),
+                            then_bb: *then_bb,
+                            else_bb: *else_bb,
+                        },
+                        SirCfgTerm::Return(Some(e)) => SirCfgTerm::Return(Some(rec!(e))),
+                        other => other.clone(),
+                    },
+                })
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// True iff replacing exactly one occurrence (matching `pred`) in
+/// `use_stmt` with `repl` yields `after_use` — the checker tries
+/// every occurrence, so occurrence identity is re-derived, never
+/// taken from the site's traversal bookkeeping.
+fn cf_gvn_subst_matches(
+    use_stmt: &SirStmt,
+    pred: &dyn Fn(&SirExpr) -> bool,
+    repl: &SirExpr,
+    after_use: &SirStmt,
+) -> bool {
+    let mut counter = 0usize;
+    let _ = cf_gvn_replace_nth_stmt(use_stmt, pred, repl, usize::MAX, &mut counter);
+    (0..counter).any(|n| {
+        let mut c = 0usize;
+        cf_gvn_replace_nth_stmt(use_stmt, pred, repl, n, &mut c) == *after_use
+    })
+}
+
+/// Position-based version replay over the window: the stable set
+/// (avail slot + every free slot of the key, or {slot, src} for
+/// copy-alias) must see no slot writes between def and use, and
+/// none anywhere in the use stmt; for load-bearing keys, no
+/// mem-base writes to the read bases in either region and no
+/// Call in the between window (kill-all). Loop bodies inside the
+/// window kill whatever they write (WindowFrame recurses).
+/// Intra-expr call ordering inside the use stmt is not analysed
+/// (S16 residual: unreachable for the scalar-stable set; a Call
+/// there matters only to load-bearing keys — recorded residual).
+fn cf_gvn_interference(
+    between: &[SirStmt],
+    use_stmt: &SirStmt,
+    stable: &std::collections::HashSet<usize>,
+    load_bases: &std::collections::HashSet<usize>,
+) -> Result<(), WitnessDeny> {
+    let frame = WindowFrame::new(between);
+    if !frame.slot_writes().is_disjoint(stable) {
+        return Err(WD::DroppedEffect);
+    }
+    if !load_bases.is_empty() && (frame.has_call() || !frame.mem_base_writes().is_disjoint(load_bases)) {
+        return Err(WD::DroppedEffect);
+    }
+    let use_frame = WindowFrame::new(std::slice::from_ref(use_stmt));
+    if !use_frame.slot_writes().is_disjoint(stable) {
+        return Err(WD::DroppedEffect);
+    }
+    if !load_bases.is_empty() && !use_frame.mem_base_writes().is_disjoint(load_bases) {
+        return Err(WD::DroppedEffect);
+    }
+    Ok(())
+}
+
+/// Window shape shared by both GVN scalar steps: before =
+/// [def, between..., use], after = before with the use stmt's
+/// single recorded occurrence substituted (def stays).
+fn cf_gvn_window_parts(w: &StmtWitness) -> Option<(usize, &SirStmt, &SirStmt)> {
+    let n = w.before.len();
+    if n < 2 || w.after.len() != n || w.after[..n - 1] != w.before[..n - 1] {
+        return None;
+    }
+    Some((n, &w.before[n - 1], &w.after[n - 1]))
+}
+
+/// `copy_alias` (C8 step 1b): `let slot = Var(src)` recorded;
+/// a later `Var(slot)` occurrence replaced by `Var(src)` while
+/// both slots are version-stable (position-replayed) across the
+/// window. The type-equality/scalar condition the site records
+/// under is re-derived from `func.locals`.
+fn check_copy_alias(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    let Some((n, use_stmt, after_use)) = cf_gvn_window_parts(w) else {
+        return deny(WD::PatternMismatch);
+    };
+    let SirStmt::Let { slot, init } = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    let SirExpr::Var(src) = init else {
+        return deny(WD::PatternMismatch);
+    };
+    let (slot, src) = (*slot, *src);
+    if slot == src {
+        return deny(WD::PatternMismatch);
+    }
+    let scalar_ty = |t: &Type| {
+        matches!(t, Type::Int(_) | Type::BitInt { .. } | Type::Bool | Type::Enum(_) | Type::Float(_) | Type::F32)
+    };
+    match (func.locals.get(slot), func.locals.get(src)) {
+        (Some(l_slot), Some(l_src)) if l_slot.ty == l_src.ty && scalar_ty(&l_slot.ty) => {}
+        _ => return deny(WD::OperandType),
+    }
+    let pred = |e: &SirExpr| matches!(e, SirExpr::Var(s) if *s == slot);
+    if !cf_gvn_subst_matches(use_stmt, &pred, &SirExpr::Var(src), after_use) {
+        return deny(WD::PatternMismatch);
+    }
+    let mut stable = std::collections::HashSet::new();
+    stable.insert(slot);
+    stable.insert(src);
+    if let Err(d) = cf_gvn_interference(&w.before[1..n - 1], use_stmt, &stable, &std::collections::HashSet::new()) {
+        return deny(d);
+    }
+    WV::Accept
+}
+
+/// `gvn_available` (C8 step 2): a Let/Assign def of `avail` with
+/// key expr K recorded; a later occurrence of K (modulo
+/// commutativity) replaced by `Var(avail)` while avail and every
+/// free slot of K are version-stable across the window and, for
+/// load-bearing K, the read bases see no mem writes or calls.
+fn check_gvn_available(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    let Some((n, use_stmt, after_use)) = cf_gvn_window_parts(w) else {
+        return deny(WD::PatternMismatch);
+    };
+    let (avail, key) = match &w.before[0] {
+        SirStmt::Let { slot, init } => (*slot, init),
+        SirStmt::Assign { slot, val } => (*slot, val),
+        _ => return deny(WD::PatternMismatch),
+    };
+    // Site recording shape: literal/Var defs take the const/copy
+    // branches, never gvn_available; the key must be a producible
+    // pure form (no Call/effectful subexprs) re-derived here.
+    if matches!(key, SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::Var(_))
+        || !cf_gvn_key_producible(key)
+    {
+        return deny(WD::PatternMismatch);
+    }
+    match func.locals.get(avail) {
+        Some(l) if !matches!(l.ty, Type::Array(..) | Type::Struct(_) | Type::Str | Type::Slice { .. }) => {}
+        _ => return deny(WD::OperandType),
+    }
+    let pred = |e: &SirExpr| cf_gvn_key_eq(e, key);
+    if !cf_gvn_subst_matches(use_stmt, &pred, &SirExpr::Var(avail), after_use) {
+        return deny(WD::PatternMismatch);
+    }
+    let mut stable = std::collections::HashSet::new();
+    collect_expr_var_reads(key, &mut stable);
+    stable.insert(avail);
+    let mut load_bases = std::collections::HashSet::new();
+    cf_gvn_load_bases(key, &mut load_bases);
+    if let Err(d) = cf_gvn_interference(&w.before[1..n - 1], use_stmt, &stable, &load_bases) {
+        return deny(d);
+    }
+    WV::Accept
+}
+
+/// Admission gate for the GVN scalar-step rules: every obligation
+/// is deterministic (position replay over the window), so deny
+/// is hard at ANY policy (no admit-with-record). Accept
+/// increments `p7_admitted` (admit_stmt_witness pattern); deny
+/// records the rejected class. The site counts its own
+/// ssa_gvn_eliminations post-admission only.
+pub fn admit_gvn_window(
+    w: &StmtWitness,
+    func: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S19/C3: Kernighan popcnt collapse ---
+
+/// Checker-side mirror of the site's clear-lowest-set-bit forms
+/// (`is_clear_lowest_bit_of` in superopt.rs), re-derived
+/// independently: `Blsr(Var(x))`, or `Var(x) & sub1` (either
+/// operand order) with sub1 ∈ {`Var(x) - 1` (Binary Sub),
+/// `Var(x) + -1` (Binary Add), Lea(None, Var(x), scale 1,
+/// disp -1)}. The Blsr arm is reachable at the site because
+/// superopt_expr's blsr rewrite runs on the body before the
+/// collapse attempt; the checker mirrors the helper exactly,
+/// including the Add(-1) subform (design §C3's "two forms"
+/// shorthand predates/omits these arms).
+fn cf_kernighan_clear_lowest_bit(e: &SirExpr, slot: usize) -> bool {
+    if let SirExpr::Blsr(inner) = e {
+        return matches!(inner.as_ref(), SirExpr::Var(s) if *s == slot);
+    }
+    let SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. } = e else {
+        return false;
+    };
+    let sub1 = |ex: &SirExpr| -> bool {
+        match ex {
+            SirExpr::Binary { op: BinOp::Sub, lhs: l, rhs: r, .. } => {
+                matches!(l.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(r.as_ref(), SirExpr::Int(1))
+            }
+            SirExpr::Binary { op: BinOp::Add, lhs: l, rhs: r, .. } => {
+                matches!(l.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(r.as_ref(), SirExpr::Int(-1))
+            }
+            SirExpr::Lea { base: None, index, scale: 1, disp: -1 } => {
+                matches!(index.as_ref(), SirExpr::Var(s) if *s == slot)
+            }
+            _ => false,
+        }
+    };
+    (matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) && sub1(rhs))
+        || (matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) && sub1(lhs))
+}
+
+/// Checker-side mirror of the site's increment-by-one forms
+/// (`is_increment_by_one` in superopt.rs): `Var(c) + 1` (either
+/// operand order, Binary Add) or Lea(None, Var(c), scale 1,
+/// disp +1).
+fn cf_kernighan_increment_by_one(e: &SirExpr, slot: usize) -> bool {
+    match e {
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            (matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot)
+                && matches!(rhs.as_ref(), SirExpr::Int(1)))
+                || (matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(lhs.as_ref(), SirExpr::Int(1)))
+        }
+        SirExpr::Lea { base: None, index, scale: 1, disp: 1 } => {
+            matches!(index.as_ref(), SirExpr::Var(s) if *s == slot)
+        }
+        _ => false,
+    }
+}
+
+/// Droppable-by-form assert (design §C3): every subexpression of
+/// the loop (cond and both body values) is built only from
+/// Var/Int leaves through Add/Sub/BitAnd/Ne/Lea/Blsr nodes --
+/// no calls, loads, stores or trapping ops can hide inside an
+/// otherwise form-matching body.
+fn cf_kernighan_droppable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Var(_) | SirExpr::Int(_) => true,
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::Ne)
+                && cf_kernighan_droppable(lhs)
+                && cf_kernighan_droppable(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf_kernighan_droppable(b))
+                && cf_kernighan_droppable(index)
+        }
+        SirExpr::Blsr(inner) => cf_kernighan_droppable(inner),
+        _ => false,
+    }
+}
+
+/// `kernighan_popcnt` (C3): `while x != 0 { x = clear-lowest-bit(x);
+/// c = c + 1 }` (either body order) ==> `[Assign{c, c+Popcnt(x)},
+/// Assign{x, 0}]`. The checker re-derives the whole loop shape:
+/// cond is `x != 0` / `0 != x` on a Var slot; body is exactly two
+/// plain Assigns -- one writing x in a mirrored clear form, one
+/// writing a distinct slot c in a mirrored increment form (the
+/// site is order-insensitive and so is the checker; duplicate
+/// roles deny); cond/body subexpressions droppable by form;
+/// after is exactly the site's two assigns (intervals are
+/// site-constructed annotations, not re-derived). Proof (design
+/// §C3): each iteration clears exactly one set bit, so the loop
+/// runs popcount(x) times, c ends at c+popcount(x) and x at 0.
+fn check_kernighan_popcnt(w: &StmtWitness) -> WitnessVerdict {
+    if w.before.len() != 1 || w.after.len() != 2 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::While { cond, body } = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    if body.len() != 2 {
+        return deny(WD::PatternMismatch);
+    }
+    let x_slot = match cond {
+        SirExpr::Binary { op: BinOp::Ne, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
+            (SirExpr::Var(s), SirExpr::Int(0)) | (SirExpr::Int(0), SirExpr::Var(s)) => *s,
+            _ => return deny(WD::PatternMismatch),
+        },
+        _ => return deny(WD::PatternMismatch),
+    };
+    if !cf_kernighan_droppable(cond) {
+        return deny(WD::DroppedTrap);
+    }
+    let (mut clear_seen, mut c_slot) = (false, None::<usize>);
+    for st in body {
+        let SirStmt::Assign { slot, val } = st else {
+            return deny(WD::PatternMismatch);
+        };
+        if !cf_kernighan_droppable(val) {
+            return deny(WD::DroppedTrap);
+        }
+        if *slot == x_slot && cf_kernighan_clear_lowest_bit(val, x_slot) {
+            if clear_seen {
+                return deny(WD::PatternMismatch);
+            }
+            clear_seen = true;
+        } else if *slot != x_slot && cf_kernighan_increment_by_one(val, *slot) {
+            if c_slot.is_some() {
+                return deny(WD::PatternMismatch);
+            }
+            c_slot = Some(*slot);
+        } else {
+            return deny(WD::PatternMismatch);
+        }
+    }
+    let Some(c_slot) = c_slot else {
+        return deny(WD::PatternMismatch);
+    };
+    if !clear_seen || c_slot == x_slot {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::Assign { slot: c_after, val: c_val } = &w.after[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    let SirStmt::Assign { slot: x_after, val: x_val } = &w.after[1] else {
+        return deny(WD::PatternMismatch);
+    };
+    // Interval annotations on the site's constructed Add are
+    // analysis output, not shape (cf_gvn_key_eq precedent).
+    let after_ok = *c_after == c_slot
+        && *x_after == x_slot
+        && matches!(x_val, SirExpr::Int(0))
+        && matches!(c_val, SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == c_slot)
+                && matches!(rhs.as_ref(), SirExpr::Popcnt(inner) if matches!(inner.as_ref(), SirExpr::Var(s) if *s == x_slot)));
+    if !after_ok {
+        return deny(WD::PatternMismatch);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `kernighan_popcnt`: every obligation is
+/// deterministic (exact loop shape re-derived), so deny is hard
+/// at ANY policy (admit_gvn_window pattern; no admit-with-record).
+/// The site counts its hardware_idioms/loops_collapsed counters
+/// post-admission only and leaves the While untouched on deny.
+pub fn admit_kernighan_popcnt(
+    w: &StmtWitness,
+    func: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
     }
 }
 

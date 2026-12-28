@@ -40,12 +40,17 @@ struct SsaMemState {
     scalar_ver: HashMap<usize, u32>,
     /// Current MemorySSA `MemoryDef` version per `noalias` memory object (`base_slot`)
     mem_ver: HashMap<usize, u32>,
-    /// Value numbering table: maps canonical `ValueKey` -> `(SirExpr, defining_slot_and_ver)`
-    gvn_available: HashMap<ValueKey, (usize, u32)>,
+    /// Value numbering table: maps canonical `ValueKey` ->
+    /// `(defining_slot, ver, provenance)` where provenance is the
+    /// (post-rewrite) defining statement — the S17 gvn_available
+    /// witness gate locates it in the current block slice to
+    /// build the window (phase-3 load_forwarding precedent).
+    gvn_available: HashMap<ValueKey, (usize, u32, SirStmt)>,
     /// Known scalar constants at current SSA version
     const_val: HashMap<(usize, u32), SirExpr>,
-    /// SSA scalar copy-propagation table: `(slot, ver) -> (src_slot, src_ver)`
-    copy_alias: HashMap<(usize, u32), (usize, u32)>,
+    /// SSA scalar copy-propagation table:
+    /// `(slot, ver) -> (src_slot, src_ver, provenance-defining-let)`
+    copy_alias: HashMap<(usize, u32), (usize, u32, SirStmt)>,
     /// MemorySSA Store-to-Load table:
     /// `(base_slot, mem_ver, idx_key) -> (stored pure SirExpr, provenance)`
     /// where provenance is the (post-rewrite) store statement that
@@ -734,6 +739,7 @@ fn run_gvn_memssa_block(
     // admit_stmt_witness. Legacy keeps the generic behavior.
     let sf_ok = !report.p7_policy.is_certified();
     let mut stmt_idx = 0;
+    let mut gvn_path: Vec<usize> = Vec::new();
     while stmt_idx < stmts.len() {
         let cur = stmt_idx;
         stmt_idx += 1;
@@ -742,7 +748,22 @@ fn run_gvn_memssa_block(
         // this same block slice. Built before the &mut borrow; the
         // admit decision runs inside the Let/Assign arms.
         let intercept = load_forward_candidate(&stmts[..=cur], state);
-        let stmt = &mut stmts[cur];
+        // S17/C8: split the block slice so the gate can hold an
+        // immutable window view while the current statement is
+        // borrowed mutably. The snapshot (pre-rewrite use stmt for
+        // witnesses) is cloned only when a GVN table could fire.
+        let (win, tail) = stmts.split_at_mut(cur);
+        let mut gate = GvnGate {
+            window: win,
+            snapshot: if state.copy_alias.is_empty() && state.gvn_available.is_empty() {
+                None
+            } else {
+                Some(tail[0].clone())
+            },
+            root: 0,
+            func_view,
+        };
+        let stmt = &mut tail[0];
         match stmt {
             SirStmt::Let { slot, init } => {
                 // Phase-3 interception: admitted -> substitute here and
@@ -759,7 +780,7 @@ fn run_gvn_memssa_block(
                     }
                 }
                 if !intercepted {
-                    rewrite_expr_gvn_mem(init, state, sf_ok, report, func_view);
+                    rewrite_expr_gvn_mem(init, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 }
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(init, locals.len(), &mut expr_mems);
@@ -783,9 +804,14 @@ fn run_gvn_memssa_block(
                                 | Type::F32
                         )
                     {
-                        state
-                            .copy_alias
-                            .insert((*slot, new_ver), (*src, state.ver(*src)));
+                        state.copy_alias.insert(
+                            (*slot, new_ver),
+                            (
+                                *src,
+                                state.ver(*src),
+                                SirStmt::Let { slot: *slot, init: init.clone() },
+                            ),
+                        );
                     }
                 } else if let Some(k) = vk {
                     // Record non-trivial available expression for GVN!
@@ -795,7 +821,10 @@ fn run_gvn_memssa_block(
                             Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
                         )
                     {
-                        state.gvn_available.insert(k, (*slot, new_ver));
+                        state.gvn_available.insert(
+                            k,
+                            (*slot, new_ver, SirStmt::Let { slot: *slot, init: init.clone() }),
+                        );
                     }
                 }
             }
@@ -810,7 +839,7 @@ fn run_gvn_memssa_block(
                     }
                 }
                 if !intercepted {
-                    rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view);
+                    rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 }
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(val, locals.len(), &mut expr_mems);
@@ -828,7 +857,10 @@ fn run_gvn_memssa_block(
                             Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
                         )
                     {
-                        state.gvn_available.insert(k, (*slot, new_ver));
+                        state.gvn_available.insert(
+                            k,
+                            (*slot, new_ver, SirStmt::Assign { slot: *slot, val: val.clone() }),
+                        );
                     }
                 }
             }
@@ -837,8 +869,9 @@ fn run_gvn_memssa_block(
                 idx,
                 val,
             } => {
-                rewrite_expr_gvn_mem(idx, state, sf_ok, report, func_view);
-                rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(idx, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
+                gate.root = 1;
+                rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let new_mver = state.bump_mem(*base_slot);
                 if is_cheap_forwardable(val) {
                     if let Some(ik) = state.value_key(idx) {
@@ -857,8 +890,9 @@ fn run_gvn_memssa_block(
                 func: StdFn::BufWrite,
                 args,
             }) if args.len() == 3 => {
-                for a in args.iter_mut() {
-                    rewrite_expr_gvn_mem(a, state, sf_ok, report, func_view);
+                for (ai, a) in args.iter_mut().enumerate() {
+                    gate.root = ai;
+                    rewrite_expr_gvn_mem(a, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 }
                 if let SirExpr::Var(buf_slot) = &args[0] {
                     let bslot = *buf_slot;
@@ -877,11 +911,11 @@ fn run_gvn_memssa_block(
                 }
             }
             SirStmt::FieldAssign { base_slot, val, .. } => {
-                rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(val, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 state.bump_mem(*base_slot);
             }
             SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
-                rewrite_expr_gvn_mem(e, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(e, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(e, locals.len(), &mut expr_mems);
                 for m in expr_mems {
@@ -893,7 +927,7 @@ fn run_gvn_memssa_block(
                 then_body,
                 else_body,
             } => {
-                rewrite_expr_gvn_mem(cond, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(cond, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let mut then_st = state.clone();
                 let mut else_st = state.clone();
                 run_gvn_memssa_block(then_body, locals, func_view, &mut then_st, report);
@@ -916,8 +950,9 @@ fn run_gvn_memssa_block(
                 end,
                 body, ..
             } => {
-                rewrite_expr_gvn_mem(start, state, sf_ok, report, func_view);
-                rewrite_expr_gvn_mem(end, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(start, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
+                gate.root = 1;
+                rewrite_expr_gvn_mem(end, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let mut mutated_scalars = HashSet::new();
                 let mut mutated_mems = HashSet::new();
                 mutated_scalars.insert(*iter_slot);
@@ -947,7 +982,7 @@ fn run_gvn_memssa_block(
                 for &m in &mutated_mems {
                     state.bump_mem(m);
                 }
-                rewrite_expr_gvn_mem(cond, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(cond, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let mut loop_state = state.clone();
                 run_gvn_memssa_block(body, locals, func_view, &mut loop_state, report);
                 for s in mutated_scalars {
@@ -962,7 +997,7 @@ fn run_gvn_memssa_block(
                 cases,
                 default_body,
             } => {
-                rewrite_expr_gvn_mem(scrut, state, sf_ok, report, func_view);
+                rewrite_expr_gvn_mem(scrut, state, sf_ok, report, func_view, &mut Some(&mut gate), &mut gvn_path);
                 let mut mutated_scalars = HashSet::new();
                 let mut mutated_mems = HashSet::new();
                 for (_, cb) in cases.iter_mut() {
@@ -1000,10 +1035,12 @@ fn run_gvn_memssa_block(
                     run_gvn_memssa_block(&mut b.stmts, locals, func_view, &mut blk_st, report);
                     match &mut b.term {
                         SirCfgTerm::Branch { cond, .. } => {
-                            rewrite_expr_gvn_mem(cond, &blk_st, sf_ok, report, func_view);
+                            // S17: no gate context for CfgGraph terms
+                            // in this slice (fires deny fail-closed).
+                            rewrite_expr_gvn_mem(cond, &blk_st, sf_ok, report, func_view, &mut None, &mut gvn_path);
                         }
                         SirCfgTerm::Return(Some(e)) => {
-                            rewrite_expr_gvn_mem(e, &blk_st, sf_ok, report, func_view);
+                            rewrite_expr_gvn_mem(e, &blk_st, sf_ok, report, func_view, &mut None, &mut gvn_path);
                         }
                         _ => {}
                     }
@@ -1346,7 +1383,163 @@ fn hoist_cfg_branch_chain_loads(
     }
 }
 
-fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_ok: bool, report: &mut SuperoptReport, func_view: &SirFunc) {
+/// S17/C8 gate context for the copy_alias / gvn_available fires
+/// inside rewrite_expr_gvn_mem: the current block slice (window
+/// provenance is searched block-locally, phase-3 precedent —
+/// cross-block defs find no provenance and the fire denies
+/// fail-closed), a pre-rewrite snapshot of the current statement
+/// (the witness use stmt), and the index of the expr root being
+/// rewritten within that statement.
+struct GvnGate<'a> {
+    window: &'a [SirStmt],
+    snapshot: Option<SirStmt>,
+    root: usize,
+    func_view: &'a SirFunc,
+}
+
+fn gvn_gate_consult(
+    gate: &GvnGate,
+    rule: &str,
+    prov: &SirStmt,
+    repl: &SirExpr,
+    path: &[usize],
+    report: &mut SuperoptReport,
+) -> bool {
+    let Some(snapshot) = &gate.snapshot else {
+        return false;
+    };
+    let win = gate.window;
+    let Some(j) = win.iter().position(|s| s == prov) else {
+        return false;
+    };
+    let mut before: Vec<SirStmt> = win[j..].to_vec();
+    before.push(snapshot.clone());
+    let mut after = before.clone();
+    let applied = match after.last_mut() {
+        Some(last) => gvn_replace_in_stmt(last, gate.root, path, repl),
+        None => false,
+    };
+    if !applied {
+        return false;
+    }
+    let witness = crate::trust::StmtWitness {
+        rule: rule.to_string(),
+        before,
+        after,
+        callee: None,
+    };
+    crate::trust::admit_gvn_window(&witness, gate.func_view, report)
+}
+
+/// Apply a replacement at `path` inside the snapshot statement's
+/// expr root `root` (0 = the arm's first rewritten expr, 1 = the
+/// second for IndexAssign/ForRange, arg index for BufWrite).
+/// Descent mirrors rewrite_expr_gvn_mem's traversal ordinals
+/// exactly (the path arithmetic is site-internal bookkeeping;
+/// the checker re-derives the occurrence by exhaustive search).
+fn gvn_replace_in_stmt(stmt: &mut SirStmt, root: usize, path: &[usize], repl: &SirExpr) -> bool {
+    let target: Option<&mut SirExpr> = match stmt {
+        SirStmt::Let { init, .. } if root == 0 => Some(init),
+        SirStmt::Assign { val, .. } if root == 0 => Some(val),
+        SirStmt::Expr(SirExpr::StdCall { func: StdFn::BufWrite, args }) => args.get_mut(root),
+        SirStmt::Expr(e) if root == 0 => Some(e),
+        SirStmt::Return(Some(e)) if root == 0 => Some(e),
+        SirStmt::IndexAssign { idx, val, .. } => match root {
+            0 => Some(idx),
+            1 => Some(val),
+            _ => None,
+        },
+        SirStmt::FieldAssign { val, .. } if root == 0 => Some(val),
+        SirStmt::If { cond, .. } if root == 0 => Some(cond),
+        SirStmt::While { cond, .. } if root == 0 => Some(cond),
+        SirStmt::ForRange { start, end, .. } => match root {
+            0 => Some(start),
+            1 => Some(end),
+            _ => None,
+        },
+        SirStmt::Switch { scrut, .. } if root == 0 => Some(scrut),
+        _ => None,
+    };
+    match target {
+        Some(e) => gvn_replace_in_expr(e, path, repl),
+        None => false,
+    }
+}
+
+fn gvn_replace_in_expr(e: &mut SirExpr, path: &[usize], repl: &SirExpr) -> bool {
+    if path.is_empty() {
+        *e = repl.clone();
+        return true;
+    }
+    let step = path[0];
+    let rest = &path[1..];
+    match e {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => {
+            if step == 0 {
+                gvn_replace_in_expr(a, rest, repl)
+            } else {
+                false
+            }
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs) => match step {
+            0 => gvn_replace_in_expr(lhs, rest, repl),
+            1 => gvn_replace_in_expr(rhs, rest, repl),
+            _ => false,
+        },
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c) | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            match step {
+                0 => gvn_replace_in_expr(a, rest, repl),
+                1 => gvn_replace_in_expr(b, rest, repl),
+                2 => gvn_replace_in_expr(c, rest, repl),
+                _ => false,
+            }
+        }
+        SirExpr::Lea { base, index, .. } => {
+            let index_ord = usize::from(base.is_some());
+            match (step, base) {
+                (0, Some(b)) => gvn_replace_in_expr(b, rest, repl),
+                (s, _) if s == index_ord => gvn_replace_in_expr(index, rest, repl),
+                _ => false,
+            }
+        }
+        SirExpr::Index { idx, .. } => {
+            if step == 0 {
+                gvn_replace_in_expr(idx, rest, repl)
+            } else {
+                false
+            }
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => match args.get_mut(step) {
+            Some(a) => gvn_replace_in_expr(a, rest, repl),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_expr_gvn_mem(
+    expr: &mut SirExpr,
+    state: &SsaMemState,
+    store_forward_ok: bool,
+    report: &mut SuperoptReport,
+    func_view: &SirFunc,
+    gate: &mut Option<&mut GvnGate<'_>>,
+    path: &mut Vec<usize>,
+) {
     // An address operand denotes storage identity, not its current value.
     if matches!(expr,SirExpr::StdCall {func:StdFn::SharedBorrow,..}){return;}
     // Bottom-up rewrite children first
@@ -1358,7 +1551,11 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
         | SirExpr::Bswap(a)
         | SirExpr::Blsr(a)
         | SirExpr::Blsi(a)
-        | SirExpr::Abs(a) => rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view),
+        | SirExpr::Abs(a) => {
+            path.push(0);
+            rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
+        }
         SirExpr::Binary { lhs, rhs, .. }
         | SirExpr::FloatBin { lhs, rhs, .. }
         | SirExpr::Rotl(lhs, rhs)
@@ -1366,8 +1563,12 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
         | SirExpr::AndNot(lhs, rhs)
         | SirExpr::Min(lhs, rhs)
         | SirExpr::Max(lhs, rhs) => {
-            rewrite_expr_gvn_mem(lhs, state, store_forward_ok, report, func_view);
-            rewrite_expr_gvn_mem(rhs, state, store_forward_ok, report, func_view);
+            path.push(0);
+            rewrite_expr_gvn_mem(lhs, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
+            path.push(1);
+            rewrite_expr_gvn_mem(rhs, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
         }
         SirExpr::Fma { a, b, c }
         | SirExpr::Clamp(a, b, c)
@@ -1376,20 +1577,37 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
             then_val: b,
             else_val: c,
         } => {
-            rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view);
-            rewrite_expr_gvn_mem(b, state, store_forward_ok, report, func_view);
-            rewrite_expr_gvn_mem(c, state, store_forward_ok, report, func_view);
+            path.push(0);
+            rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
+            path.push(1);
+            rewrite_expr_gvn_mem(b, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
+            path.push(2);
+            rewrite_expr_gvn_mem(c, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
         }
         SirExpr::Lea { base, index, .. } => {
+            let index_ord = usize::from(base.is_some());
             if let Some(b) = base {
-                rewrite_expr_gvn_mem(b, state, store_forward_ok, report, func_view);
+                path.push(0);
+                rewrite_expr_gvn_mem(b, state, store_forward_ok, report, func_view, gate, path);
+                path.pop();
             }
-            rewrite_expr_gvn_mem(index, state, store_forward_ok, report, func_view);
+            path.push(index_ord);
+            rewrite_expr_gvn_mem(index, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
         }
-        SirExpr::Index { idx, .. } => rewrite_expr_gvn_mem(idx, state, store_forward_ok, report, func_view),
+        SirExpr::Index { idx, .. } => {
+            path.push(0);
+            rewrite_expr_gvn_mem(idx, state, store_forward_ok, report, func_view, gate, path);
+            path.pop();
+        }
         SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
-            for a in args {
-                rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view);
+            for (i, a) in args.iter_mut().enumerate() {
+                path.push(i);
+                rewrite_expr_gvn_mem(a, state, store_forward_ok, report, func_view, gate, path);
+                path.pop();
             }
         }
         _ => {}
@@ -1525,13 +1743,22 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
     }
 
     // 1b. SSA Scalar Copy-Propagation (`let x = src` -> replace `Var(x)` with `Var(src)` when `src` still has `src_ver`)!
+    // S17/C8 gate: the single_use/copy_alias windowed checker
+    // re-derives version stability by position; deny (or no gate
+    // context — CfgGraph terms, unit tests) leaves the Var intact.
     if let SirExpr::Var(s) = expr {
         let cur_v = state.ver(*s);
-        if let Some(&(src_slot, src_ver)) = state.copy_alias.get(&(*s, cur_v)) {
+        if let Some(&(src_slot, src_ver, ref prov)) = state.copy_alias.get(&(*s, cur_v)) {
             if state.ver(src_slot) == src_ver {
-                *expr = SirExpr::Var(src_slot);
-                report.ssa_gvn_eliminations += 1;
-                report.estimated_cycles_saved += 2;
+                let admitted = match gate {
+                    Some(g) => gvn_gate_consult(*g, "copy_alias", prov, &SirExpr::Var(src_slot), path, report),
+                    None => false,
+                };
+                if admitted {
+                    *expr = SirExpr::Var(src_slot);
+                    report.ssa_gvn_eliminations += 1;
+                    report.estimated_cycles_saved += 2;
+                }
                 return;
             }
         }
@@ -1543,11 +1770,19 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
         SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_)
     ) {
         if let Some(vk) = state.value_key(expr) {
-            if let Some(&(avail_slot, avail_ver)) = state.gvn_available.get(&vk) {
+            if let Some(&(avail_slot, avail_ver, ref prov)) = state.gvn_available.get(&vk) {
                 if state.ver(avail_slot) == avail_ver {
-                    *expr = SirExpr::Var(avail_slot);
-                    report.ssa_gvn_eliminations += 1;
-                    report.estimated_cycles_saved += 4;
+                    // S17/C8 gate (see 1b): checker replays the
+                    // window by position; deny leaves expr intact.
+                    let admitted = match gate {
+                        Some(g) => gvn_gate_consult(*g, "gvn_available", prov, &SirExpr::Var(avail_slot), path, report),
+                        None => false,
+                    };
+                    if admitted {
+                        *expr = SirExpr::Var(avail_slot);
+                        report.ssa_gvn_eliminations += 1;
+                        report.estimated_cycles_saved += 4;
+                    }
                 }
             }
         }
@@ -2323,7 +2558,7 @@ fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_view: &S
             other => out.push(other),
         }
     }
-    forward_single_use_lets(out, report)
+    forward_single_use_lets(out, report, func_view)
 }
 
 fn is_pure_scalar_forwardable(e: &SirExpr) -> bool {
@@ -2590,7 +2825,11 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
     }
 }
 
-fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+fn forward_single_use_lets(
+    mut stmts: Vec<SirStmt>,
+    report: &mut SuperoptReport,
+    func_view: &SirFunc,
+) -> Vec<SirStmt> {
     let mut i = 0;
     while i < stmts.len() {
         let candidate = match &stmts[i] {
@@ -2627,10 +2866,29 @@ fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport)
                         let target_idx = i + 1 + rel_use;
                         let mut trial = stmts[target_idx].clone();
                         if subst_slot_in_stmt_nonloop(&mut trial, slot, &init)&&count_slot_reads_stmt(&trial,slot)==0 {
-                            stmts[target_idx] = trial;
-                            stmts.remove(i);
-                            report.dce_eliminations += 1;
-                            continue;
+                            // S16/C14 gate: the single_use_forward
+                            // checker re-derives the whole window
+                            // (recount, interference, substitution)
+                            // before any mutation; deny keeps the
+                            // Let and applies nothing.
+                            let mut before_w = Vec::with_capacity(rel_use + 2);
+                            before_w.push(stmts[i].clone());
+                            before_w.extend(rest[..rel_use].iter().cloned());
+                            before_w.push(stmts[target_idx].clone());
+                            let mut after_w: Vec<SirStmt> = before_w[1..].to_vec();
+                            *after_w.last_mut().expect("window has a use stmt") = trial.clone();
+                            let witness = crate::trust::StmtWitness {
+                                rule: "single_use_forward".to_string(),
+                                before: before_w,
+                                after: after_w,
+                                callee: None,
+                            };
+                            if crate::trust::admit_single_use_forward(&witness, func_view, report) {
+                                stmts[target_idx] = trial;
+                                stmts.remove(i);
+                                report.dce_eliminations += 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -3510,7 +3768,19 @@ mod value_key_tests {
             SirStmt::Let { slot: 4, init: binary(BinOp::Add, SirExpr::Var(1), SirExpr::Var(0)) },
         ];
         let mut report = SuperoptReport::default();
-        let func_view = crate::compile_to_sir_with_tier("fn main() -> int { return 7 }", crate::ast::OptTier::O0).unwrap().funcs.remove(0);
+        // S17: the gate's checker consults func_view.locals for
+        // the avail-slot type mirror, so the view must carry this
+        // body's locals (previously any func_view worked).
+        let func_view = SirFunc {
+            name: "f".into(),
+            params: Vec::new(),
+            ret_ty: Type::int(),
+            is_pure: false,
+            is_async: false,
+            locals: locals.clone(),
+            body: Vec::new(),
+            span: crate::span::Span::default(),
+        };
         run_gvn_memssa_block(&mut body, &mut locals, &func_view, &mut SsaMemState::default(), &mut report);
         assert!(matches!(&body[1], SirStmt::Let { init: SirExpr::Var(2), .. }));
         assert!(!matches!(&body[3], SirStmt::Let { init: SirExpr::Var(2), .. }));
@@ -3526,7 +3796,7 @@ mod value_key_tests {
         let mut report = SuperoptReport::default();
         assert!(state.value_key(&expr).is_none());
         let func_view = crate::compile_to_sir_with_tier("fn main() -> int { return 7 }", crate::ast::OptTier::O0).unwrap().funcs.remove(0);
-        rewrite_expr_gvn_mem(&mut expr, &state, true, &mut report, &func_view);
+        rewrite_expr_gvn_mem(&mut expr, &state, true, &mut report, &func_view, &mut None, &mut Vec::new());
         assert_eq!(expr, original);
         state.bump_mem(0);
         for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedRun {worker:0},StdFn::ScopedWordCreate,StdFn::ScopedWordDrop,StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
@@ -3534,7 +3804,7 @@ mod value_key_tests {
             let mut expr=binary(BinOp::Mul,effect,SirExpr::Int(0));
             let original=expr.clone();
             assert!(state.value_key(&expr).is_none(),"{func:?}");
-            rewrite_expr_gvn_mem(&mut expr,&state,true,&mut report,&func_view);
+            rewrite_expr_gvn_mem(&mut expr,&state,true,&mut report,&func_view,&mut None,&mut Vec::new());
             assert_eq!(expr,original,"{func:?}");
         }
     }

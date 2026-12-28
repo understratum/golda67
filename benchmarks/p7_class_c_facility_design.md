@@ -87,6 +87,13 @@ writes, Call kills) into trust.rs helpers + a `WindowFrame` view
 Est. **8–10 h** to generalize + 3–5 h per consumer. Recommended before
 C14, then C8/C11/C16.
 
+**Status (S16 implemented, F4-lite):** `WindowFrame` built in
+trust.rs (slot writes incl. ForRange iter slots, mem-base writes
+incl. FieldAssign bases + SimdVecLoop dst, call kills);
+load_forwarding's stmt_interferes reimplemented over it,
+verdict-identical on the corpus. First consumer: C14. C8/C11/C16
+follow; full F4 witness form unbuilt.
+
 ### F5. Magic-triple verifier
 
 See C2. Est. inside C2.
@@ -259,6 +266,19 @@ x aliased by c through memory (slots are SSA-ish locals, no aliasing —
 checker requires both targets be plain Var slots in frame).
 Est. **6–8 h**. Slice S11.
 
+**Status (S19 implemented):** gated as designed, with one
+correction established by probing the live site: the helper
+accepts `Blsr(Var(x))` top-level and the `Add(x, -1)` sub1
+spelling in addition to the two forms named above (the
+gated blsr expr rewrite runs on the body before the collapse
+attempt, so `Blsr` is the form a source `x & (x - 1)` loop
+arrives in; probe-confirmed). The checker mirrors the
+helper arm-for-arm, including both BitAnd operand orders.
+See the S19 addenda in p7_ungated_inventory.md /
+p7_whitelist_audit.md; tests in
+tests/kernighan_popcnt_tests.rs (18, incl. the 72-combo
+positive matrix and edge executions 0 / -1 / i64::MIN).
+
 ### C4. Closed-form loop collapses (Gauss / Faulhaber / XOR / ParReduce)
 
 Sites: `try_collapse_for_range:742` dispatched at `:567` — linear
@@ -397,6 +417,21 @@ recurses with kill semantics — loop bodies = kills); version counter
 wrap (u32 — checker uses position-based version simulation, immune).
 Est. **12–18 h** (incl. F4 share). Slice S16.
 
+**Status (S17 implemented):** both steps gated as
+`copy_alias`/`gvn_available` windowed stmt rules over the
+F4-lite `WindowFrame` (second consumer, after C14): window
+[def, between..., use] with post-rewrite def provenance
+recorded at the site; checker replays by position (stable-slot
+writes between/in the use stmt deny; load-bearing keys also
+deny on mem-base writes to read bases and Call kill-all in
+the between window), re-derives the producible key shape
+independently, locates the occurrence by exhaustive
+single-substitution search, hard-deny at any policy via
+`admit_gvn_window`. Cross-block defs and CfgGraph terms deny
+fail-closed (no gate context). See the S17 addenda in
+p7_ungated_inventory.md / p7_whitelist_audit.md; tests in
+tests/gvn_scalar_tests.rs (33).
+
 ### C9. LICM family
 
 Sites: `run_licm_and_runtime_hoist:1537`; (1) invariant Let hoist
@@ -529,6 +564,14 @@ but execution repeats the read — substitution still sound *iff* init is
 loop-invariant over the window: deps/write conditions cover it; pin with
 a nested-loop case either way).
 Est. **6–9 h** (incl. F4-lite). Slice S22.
+
+**Status (S16 implemented):** `single_use_forward` StmtRule in
+trust.rs over the F4-lite WindowFrame; checker recounts,
+interference (incl. use-stmt execution-order prefix) and
+complete substitution; hard-deny any policy via
+admit_single_use_forward; wired at forward_single_use_lets
+(deny keeps the Let). Loop-nested use pinned as deny. See the
+S16 addenda in p7_ungated_inventory.md / p7_whitelist_audit.md.
 
 ### C15. Codegen-prep annotation + reassociation (rescan find)
 

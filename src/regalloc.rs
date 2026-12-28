@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{SirCfgTerm, SirExpr, SirFunc, SirStmt, TargetOs, Type};
+use crate::diag::Diagnostic;
+use crate::input_budgets::{BudgetError, InvocationBudget, NestingGuard};
+use crate::span::Span;
 
 /// Physical callee-saved registers available for Poletto–Sarkar register allocation on x86_64:
 /// `R12` (12), `R13` (13), `R14` (14), `R15` (15), `RBX` (3)
@@ -18,7 +21,7 @@ pub struct LiveInterval {
     pub copy_hint_slot: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegAllocPlan {
     /// Maps `local_slot -> physical x86_64 GPR encoding (3=rbx, 6=rsi, 7=rdi, 12=r12..15=r15)`
     pub reg_of_slot: HashMap<usize, u8>,
@@ -44,15 +47,325 @@ pub struct RegAllocPlan {
     pub colored_slots_saved: usize,
 }
 
+#[derive(Default)]
+struct RegAllocAnalysis {
+    /// Number of SIR statements, expressions, CFG blocks, and CFG terms.
+    nodes: usize,
+    /// Upper bound on invocations of the additional read-slot collectors.
+    collector_calls: usize,
+}
+
+/// Optional invocation accounting shared by the legacy and budgeted entry
+/// points.  `None` is the legacy path: all accounting methods are no-ops and
+/// the original register-allocation operations are retained verbatim.
+struct RegAllocAccounting<'a> {
+    budget: Option<&'a InvocationBudget>,
+    span: Span,
+}
+
+impl<'a> RegAllocAccounting<'a> {
+    fn new(budget: Option<&'a InvocationBudget>, span: Span) -> Self {
+        Self { budget, span }
+    }
+
+    fn enabled(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    fn resource(&self, error: BudgetError) -> Diagnostic {
+        match self.budget {
+            Some(budget) => budget.resource_diagnostic(self.span, &error),
+            None => crate::input_budgets::resource_diagnostic(self.span, &error),
+        }
+    }
+
+    fn overflow(&self, message: &'static str) -> Diagnostic {
+        self.resource(BudgetError::overflow(message))
+    }
+
+    fn enter_node(&self) -> Result<Option<NestingGuard>, Diagnostic> {
+        let Some(budget) = self.budget else {
+            return Ok(None);
+        };
+        budget
+            .charge_ast_node()
+            .and_then(|()| budget.charge_ctfe_work(1))
+            .and_then(|()| budget.enter_nesting())
+            .map(Some)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn ensure_ok(&self) -> Result<(), Diagnostic> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        budget.ensure_ok().map_err(|error| self.resource(error))
+    }
+
+    fn charge_work(&self, amount: usize) -> Result<(), Diagnostic> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        budget
+            .charge_ctfe_work(amount)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn charge_work_product(&self, lhs: usize, rhs: usize) -> Result<(), Diagnostic> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let amount = lhs
+            .checked_mul(rhs)
+            .ok_or_else(|| self.overflow("regalloc work count overflow"))?;
+        self.charge_work(amount)
+    }
+
+    fn charge_nodes(&self, amount: usize) -> Result<(), Diagnostic> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        budget
+            .charge_ast_nodes(amount)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn charge_allocation(&self, elements: usize, element_bytes: usize) -> Result<(), Diagnostic> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        budget
+            .charge_allocation(elements, element_bytes)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn note_node(&self, analysis: &mut RegAllocAnalysis) -> Result<(), Diagnostic> {
+        analysis.nodes = analysis
+            .nodes
+            .checked_add(1)
+            .ok_or_else(|| self.overflow("regalloc SIR node count overflow"))?;
+        Ok(())
+    }
+
+    fn note_collector_call(&self, analysis: &mut RegAllocAnalysis) -> Result<(), Diagnostic> {
+        analysis.collector_calls = analysis
+            .collector_calls
+            .checked_add(1)
+            .ok_or_else(|| self.overflow("regalloc collector-site count overflow"))?;
+        Ok(())
+    }
+
+    /// Exhaustive, allocation-free SIR preflight.  The guards make the maximum
+    /// recursive depth visible to the same invocation budget before any legacy
+    /// recursive regalloc helper is entered.  Expression children come from the
+    /// existing exhaustive iterator, so newly added expression variants cannot
+    /// silently escape this accounting pass.
+    fn analyze_expr(
+        &self,
+        expr: &SirExpr,
+        analysis: &mut RegAllocAnalysis,
+    ) -> Result<(), Diagnostic> {
+        let _guard = self.enter_node()?;
+        self.note_node(analysis)?;
+        for child in crate::sir_verify::expr_children(expr) {
+            self.analyze_expr(child, analysis)?;
+        }
+        Ok(())
+    }
+
+    fn analyze_stmts(
+        &self,
+        stmts: &[SirStmt],
+        analysis: &mut RegAllocAnalysis,
+    ) -> Result<(), Diagnostic> {
+        for stmt in stmts {
+            let _guard = self.enter_node()?;
+            self.note_node(analysis)?;
+            match stmt {
+                SirStmt::Let { init, .. }
+                | SirStmt::Assign { val: init, .. }
+                | SirStmt::Expr(init)
+                | SirStmt::FieldAssign { val: init, .. }
+                | SirStmt::Return(Some(init)) => self.analyze_expr(init, analysis)?,
+                SirStmt::IndexAssign { idx, val, .. } => {
+                    self.analyze_expr(idx, analysis)?;
+                    self.analyze_expr(val, analysis)?;
+                }
+                SirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.analyze_expr(cond, analysis)?;
+                    self.analyze_stmts(then_body, analysis)?;
+                    self.analyze_stmts(else_body, analysis)?;
+                }
+                SirStmt::While { cond, body } => {
+                    self.note_collector_call(analysis)?;
+                    self.note_collector_call(analysis)?;
+                    self.analyze_expr(cond, analysis)?;
+                    self.analyze_stmts(body, analysis)?;
+                }
+                SirStmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    self.note_collector_call(analysis)?;
+                    self.note_collector_call(analysis)?;
+                    self.analyze_expr(start, analysis)?;
+                    self.analyze_expr(end, analysis)?;
+                    self.analyze_stmts(body, analysis)?;
+                }
+                SirStmt::Switch {
+                    scrut,
+                    cases,
+                    default_body,
+                } => {
+                    self.analyze_expr(scrut, analysis)?;
+                    for (_, body) in cases {
+                        self.analyze_stmts(body, analysis)?;
+                    }
+                    self.analyze_stmts(default_body, analysis)?;
+                }
+                SirStmt::TailCallSelf { args } => {
+                    for arg in args {
+                        self.analyze_expr(arg, analysis)?;
+                    }
+                }
+                SirStmt::Prefetch { idx, .. } => self.analyze_expr(idx, analysis)?,
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for block in blocks {
+                        let _block_guard = self.enter_node()?;
+                        self.note_node(analysis)?;
+                        self.note_collector_call(analysis)?;
+                        self.note_collector_call(analysis)?;
+                        self.note_collector_call(analysis)?;
+                        self.note_collector_call(analysis)?;
+                        self.analyze_stmts(&block.stmts, analysis)?;
+                        let _term_guard = self.enter_node()?;
+                        self.note_node(analysis)?;
+                        match &block.term {
+                            SirCfgTerm::Branch { cond, .. }
+                            | SirCfgTerm::Return(Some(cond)) => {
+                                self.analyze_expr(cond, analysis)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SirStmt::SimdVecLoop { .. }
+                | SirStmt::Return(None)
+                | SirStmt::Break
+                | SirStmt::Continue => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn analyze_function(&self, func: &SirFunc) -> Result<RegAllocAnalysis, Diagnostic> {
+        let mut analysis = RegAllocAnalysis::default();
+        self.analyze_stmts(&func.body, &mut analysis)?;
+        Ok(analysis)
+    }
+
+    /// Charge one complete recursive boolean pass.  The preflight has already
+    /// bounded its depth; `nodes` is an upper bound for every helper variant,
+    /// including short-circuiting passes which visit fewer nodes.
+    fn charge_bool_pass(&self, analysis: &RegAllocAnalysis) -> Result<(), Diagnostic> {
+        self.charge_nodes(analysis.nodes)?;
+        self.charge_work(analysis.nodes)
+    }
+
+    /// Charge liveness and its nested read-slot collector passes.  Each loop
+    /// or CFG site can rescan at most the complete SIR, so the product is an
+    /// explicit upper bound rather than a hidden uncharged rescan.
+    fn charge_liveness(
+        &self,
+        func: &SirFunc,
+        analysis: &RegAllocAnalysis,
+    ) -> Result<(), Diagnostic> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let repeated = analysis
+            .nodes
+            .checked_mul(analysis.collector_calls)
+            .ok_or_else(|| self.overflow("regalloc liveness rescan count overflow"))?;
+        let visits = analysis
+            .nodes
+            .checked_add(repeated)
+            .ok_or_else(|| self.overflow("regalloc liveness visit count overflow"))?;
+        self.charge_nodes(visits)?;
+        self.charge_work(visits)?;
+        let collector_slots = analysis
+            .collector_calls
+            .checked_mul(func.locals.len())
+            .ok_or_else(|| self.overflow("regalloc collector allocation count overflow"))?;
+        self.charge_allocation(collector_slots, std::mem::size_of::<usize>())
+    }
+
+    /// `shared_address_slots` uses two reference worklists and a slot set.
+    /// Charge all three before entering that external iterative helper.
+    fn charge_shared_address_slots(
+        &self,
+        func: &SirFunc,
+        analysis: &RegAllocAnalysis,
+    ) -> Result<(), Diagnostic> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        self.charge_nodes(analysis.nodes)?;
+        self.charge_work(analysis.nodes)?;
+        self.charge_allocation(analysis.nodes, std::mem::size_of::<&SirStmt>())?;
+        self.charge_allocation(analysis.nodes, std::mem::size_of::<&SirExpr>())?;
+        self.charge_allocation(func.locals.len(), std::mem::size_of::<usize>())
+    }
+}
+
 /// Runs Poletto–Sarkar Linear-Scan Register Allocation + Move Coalescing + Stack-Slot Coloring +
 /// Shrink-Wrapping + SysV 128B Red-Zone Analysis (`src/regalloc.rs`, Items #2 & #16).
+///
+/// Legacy compatibility entry point.  It deliberately performs no invocation
+/// accounting; use `allocate_registers_and_frame_with_budget` for a bounded
+/// compilation path.  The internal implementation is shared, with `None`
+/// selecting the original no-accounting behavior.
 pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllocPlan {
+    match allocate_registers_and_frame_internal(func, target, None) {
+        Ok(plan) => plan,
+        Err(error) => unreachable!("legacy regalloc path cannot exhaust accounting: {error:?}"),
+    }
+}
+
+/// Budgeted register/frame allocation.  Every recursive or iterative pass is
+/// charged before it runs; exhaustion is returned as the stable resource
+/// diagnostic rather than a partial plan.
+pub fn allocate_registers_and_frame_with_budget(
+    func: &SirFunc,
+    target: TargetOs,
+    budget: &InvocationBudget,
+) -> Result<RegAllocPlan, Diagnostic> {
+    allocate_registers_and_frame_internal(func, target, Some(budget))
+}
+
+fn allocate_registers_and_frame_internal(
+    func: &SirFunc,
+    target: TargetOs,
+    budget: Option<&InvocationBudget>,
+) -> Result<RegAllocPlan, Diagnostic> {
+    let account = RegAllocAccounting::new(budget, func.span);
+    let _function_guard = account.enter_node()?;
+    let analysis = if account.enabled() {
+        account.analyze_function(func)?
+    } else {
+        RegAllocAnalysis::default()
+    };
     let mut plan = RegAllocPlan::default();
     let mut pos = 0usize;
     let mut intervals: HashMap<usize, LiveInterval> = HashMap::new();
+    account.charge_allocation(func.locals.len(), std::mem::size_of::<LiveInterval>())?;
     let mut has_calls_or_syscalls = false;
 
     // Parameters are live from instruction 0
+    account.charge_work(func.params.len())?;
     for (_, _, pslot) in &func.params {
         intervals.insert(
             *pslot,
@@ -67,6 +380,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         );
     }
 
+    account.charge_liveness(func, &analysis)?;
     scan_liveness_stmts(
         &func.body,
         1,
@@ -76,8 +390,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     );
     plan.is_pure_leaf = !has_calls_or_syscalls;
 
-    if contains_tail_call(&func.body) {
+    if {
+        account.charge_bool_pass(&analysis)?;
+        contains_tail_call(&func.body)
+    } {
         let end_all = pos + 2;
+        account.charge_work(intervals.len())?;
         for iv in intervals.values_mut() {
             iv.start = 0;
             iv.end = end_all;
@@ -87,7 +405,9 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     // The address of these locals escapes their direct-use interval. Keep a
     // real stack word alive for the whole frame, not a register or a colored
     // slot reused after `&x` but before the final `*r`.
+    account.charge_shared_address_slots(func, &analysis)?;
     let shared_storage=crate::sir_verify::shared_address_slots(func);
+    account.charge_work(shared_storage.len())?;
     for slot in &shared_storage {if let Some(iv)=intervals.get_mut(slot){iv.start=0;iv.end=pos+2;}}
 
     // Partition candidate scalar slots (`qword_count == 1`) into:
@@ -95,6 +415,11 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     // 2. Float/F32 -> Dedicated 8-XMM FPU bank (`xmm6..xmm13`, zero `movq` GPR<->XMM stalls!)
     let mut scalar_intervals: Vec<LiveInterval> = Vec::new();
     let mut float_intervals: Vec<LiveInterval> = Vec::new();
+    let interval_count = intervals.len();
+    account.charge_work(interval_count)?;
+    account.charge_work_product(interval_count, shared_storage.len())?;
+    account.charge_allocation(interval_count, std::mem::size_of::<LiveInterval>())?;
+    account.charge_allocation(interval_count, std::mem::size_of::<LiveInterval>())?;
     for iv in intervals.into_values() {
         let loc = &func.locals[iv.slot];
         if loc.qword_count != 1||shared_storage.contains(&iv.slot) {
@@ -122,9 +447,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     // per-process random order, and equal (start, hotness) pairs (e.g. two
     // live-in params) must not inherit that order (build nondeterminism:
     // r8/r9 swap in benchmarks/golda_06_futamura_cyclic_vm.gld).
+    account.charge_work_product(interval_count, interval_count)?;
+    account.charge_work_product(interval_count, interval_count)?;
     scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score), iv.slot));
     float_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score), iv.slot));
 
+    account.charge_work(func.params.len())?;
     let has_fat_or_agg_param = func.params.iter().any(|(_, ty, ps)| {
         func.locals[*ps].qword_count > 1
             || matches!(
@@ -132,6 +460,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
                 Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
             )
     });
+    account.charge_work(func.params.len())?;
     let total_param_qwords: usize = func
         .params
         .iter()
@@ -140,7 +469,10 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     let allow_leaf_rsi_rdi = plan.is_pure_leaf
         && !has_fat_or_agg_param
         && func.params.len() <= 2
-        && !stmts_clobber_rsi_rdi(&func.body);
+        && {
+            account.charge_bool_pass(&analysis)?;
+            !stmts_clobber_rsi_rdi(&func.body)
+        };
     let max_r8_r9_qwords = if matches!(target, TargetOs::LinuxX86_64) {
         4
     } else {
@@ -148,14 +480,37 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     };
     let allow_leaf_r8_r9 = plan.is_pure_leaf
         && total_param_qwords <= max_r8_r9_qwords
-        && !stmts_clobber_r8_r9(&func.body);
+        && {
+            account.charge_bool_pass(&analysis)?;
+            !stmts_clobber_r8_r9(&func.body)
+        };
 
     let is_caller_saved_leaf_reg = |r: u8| -> bool {
         matches!(r, 8 | 9) || (matches!(target, TargetOs::LinuxX86_64) && matches!(r, 6 | 7))
     };
 
+    account.charge_work_product(scalar_intervals.len(), interval_count)?;
+    account.charge_allocation(
+        scalar_intervals.len(),
+        std::mem::size_of::<(LiveInterval, u8)>(),
+    )?;
+    account.charge_allocation(func.locals.len(), std::mem::size_of::<(usize, u8)>())?;
+    account.charge_allocation(func.locals.len(), std::mem::size_of::<u8>())?;
     let mut active: Vec<(LiveInterval, u8)> = Vec::new();
-    let mut free_regs: Vec<u8> = if contains_par_reduce(&func.body) {
+    // Every branch constructs a fixed-size register pool, including the
+    // `PHYS_REGS_X64.to_vec()` branch.  Charge the largest pool before either
+    // the recursive pass or the vector allocation runs; an empty function must
+    // not bypass allocation accounting merely because its interval lists are
+    // empty.
+    account.charge_work(PHYS_REGS_X64.len())?;
+    account.charge_allocation(
+        PHYS_REGS_X64.len(),
+        std::mem::size_of::<u8>(),
+    )?;
+    let mut free_regs: Vec<u8> = if {
+        account.charge_bool_pass(&analysis)?;
+        contains_par_reduce(&func.body)
+    } {
         PHYS_REGS_X64.to_vec()
     } else if allow_leaf_r8_r9 && allow_leaf_rsi_rdi {
         if matches!(target, TargetOs::LinuxX86_64) {
@@ -238,10 +593,22 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
             }
         }
     }
+    account.charge_work(plan.used_callee_saved.len())?;
     plan.used_callee_saved.sort_unstable();
 
     // Dedicated Poletto–Sarkar Linear-Scan for `float`/`f32` in `xmm6..xmm13` (8 dedicated FPU regs!)
+    account.charge_work_product(float_intervals.len(), interval_count)?;
+    account.charge_allocation(
+        float_intervals.len(),
+        std::mem::size_of::<(LiveInterval, u8)>(),
+    )?;
+    account.charge_allocation(func.locals.len(), std::mem::size_of::<(usize, u8)>())?;
+    account.charge_allocation(func.locals.len(), std::mem::size_of::<u8>())?;
     let mut active_xmm: Vec<(LiveInterval, u8)> = Vec::new();
+    // The XMM pool is constructed even when there are no floating-point
+    // intervals, so it needs its own pre-allocation and work charges as well.
+    account.charge_work(8)?;
+    account.charge_allocation(8, std::mem::size_of::<u8>())?;
     let mut free_xmm: Vec<u8> = (6..=13).rev().collect(); // pop `xmm6` first .. `xmm13`
     let mut used_xmm: Vec<u8> = Vec::new();
 
@@ -288,6 +655,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
             }
         }
     }
+    account.charge_work(used_xmm.len())?;
     used_xmm.sort_unstable();
 
     // Stack-Slot Live-Range Coloring for all remaining locals!
@@ -299,6 +667,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     } else {
         8
     };
+    account.charge_work(used_xmm.len())?;
+    account.charge_allocation(used_xmm.len(), std::mem::size_of::<(u8, i32)>())?;
     for &xr in &used_xmm {
         if xmm_slot_bytes == 16 && current_offset % 16 != 0 {
             current_offset += 8;
@@ -308,17 +678,33 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     }
 
     // Pool of reusable 1-qword scalar stack offsets `(offset, last_end_pos)`
+    account.charge_allocation(
+        func.locals.len(),
+        std::mem::size_of::<(i32, usize)>(),
+    )?;
+    account.charge_allocation(
+        func.locals.len(),
+        std::mem::size_of::<(usize, i32)>(),
+    )?;
+    account.charge_allocation(
+        func.locals.len(),
+        std::mem::size_of::<(usize, (usize, usize))>(),
+    )?;
     let mut reusable_scalar_slots: Vec<(i32, usize)> = Vec::new();
 
     // Build quick lookup of `(start, end)` per slot
     let mut range_map: HashMap<usize, (usize, usize)> = HashMap::new();
+    account.charge_work(scalar_intervals.len())?;
     for iv in &scalar_intervals {
         range_map.insert(iv.slot, (iv.start, iv.end));
     }
+    account.charge_work(float_intervals.len())?;
     for iv in &float_intervals {
         range_map.insert(iv.slot, (iv.start, iv.end));
     }
 
+    account.charge_work(func.locals.len())?;
+    account.charge_work_product(func.locals.len(), func.locals.len())?;
     for (slot_idx, loc) in func.locals.iter().enumerate() {
         if loc.qword_count == 0
             || plan.reg_of_slot.contains_key(&slot_idx)
@@ -342,11 +728,17 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
                 plan.stack_offset_of_slot.insert(slot_idx, current_offset);
                 reusable_scalar_slots.push((current_offset, e_pos));
                 continue;
-            } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
+            } else if slot_idx >= func.params.len() && {
+                account.charge_bool_pass(&analysis)?;
+                !stmts_touch_slot(&func.body, slot_idx)
+            } {
                 // Completely dead/forwarded scalar local: needs zero stack space!
                 continue;
             }
-        } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
+        } else if slot_idx >= func.params.len() && {
+                account.charge_bool_pass(&analysis)?;
+                !stmts_touch_slot(&func.body, slot_idx)
+            } {
             // Unreferenced temporary aggregate/array/slice slot (e.g. redirected `ArrayRepeat` / `ArrayLit`): zero stack space!
             continue;
         } else if matches!(target, TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64)
@@ -354,12 +746,18 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
             && plan.is_pure_leaf
             && !allow_leaf_rsi_rdi
             && !plan.reg_of_slot.values().any(|&r| matches!(r, 6 | 7))
-            && !stmts_clobber_rsi_rdi(&func.body)
+            && {
+                account.charge_bool_pass(&analysis)?;
+                !stmts_clobber_rsi_rdi(&func.body)
+            }
             && func
                 .params
                 .first()
                 .is_some_and(|(_, ty, ps)| *ps == slot_idx && matches!(ty, Type::Str))
-            && !stmts_write_slot_regalloc(&func.body, slot_idx)
+            && {
+                account.charge_bool_pass(&analysis)?;
+                !stmts_write_slot_regalloc(&func.body, slot_idx)
+            }
         {
             // Immutable pure-leaf `str` param 0 stays pinned in `(rdi, rsi)` with zero stack space
             // (reads `rdi`/`rsi` without modifying them — 100% safe on both SysV and Win64!).
@@ -387,7 +785,10 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     {
         plan.uses_sysv_red_zone = true;
         plan.frame_bytes = 0;
-        if aligned_bytes == 0 && !contains_tail_call(&func.body) {
+        if aligned_bytes == 0 && {
+            account.charge_bool_pass(&analysis)?;
+            !contains_tail_call(&func.body)
+        } {
             plan.shrink_wrapped_prologue = true;
         }
     } else if matches!(target, TargetOs::WindowsX86_64)
@@ -396,7 +797,10 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         && plan.used_callee_saved.is_empty()
         && plan.xmm_save_rbp_off.is_empty()
         && aligned_bytes == 0
-        && !contains_tail_call(&func.body)
+        && {
+            account.charge_bool_pass(&analysis)?;
+            !contains_tail_call(&func.body)
+        }
     {
         plan.frame_bytes = 0;
         plan.shrink_wrapped_prologue = true;
@@ -404,7 +808,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         plan.frame_bytes = aligned_bytes;
     }
 
-    plan
+    account.ensure_ok()?;
+    Ok(plan)
 }
 
 fn stmts_write_slot_regalloc(stmts: &[SirStmt], target: usize) -> bool {
@@ -1267,3 +1672,160 @@ fn stmts_touch_slot(stmts: &[SirStmt], target: usize) -> bool {
     })
 }
 
+
+#[cfg(test)]
+mod r19_budget_tests {
+    use super::*;
+    use crate::ast::{LocalSlot, UnaryOp};
+    use crate::input_budgets::InvocationBudgetLimits;
+
+    fn nested_function(nesting: usize) -> SirFunc {
+        let mut expr = SirExpr::Int(1);
+        for _ in 0..nesting {
+            expr = SirExpr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(expr),
+            };
+        }
+        SirFunc {
+            name: "r19_budget_fixture".into(),
+            params: vec![],
+            ret_ty: Type::int(),
+            is_pure: true,
+            is_async: false,
+            locals: vec![LocalSlot {
+                name: "x".into(),
+                ty: Type::int(),
+                qword_count: 1,
+            }],
+            body: vec![SirStmt::Return(Some(expr))],
+            span: Span::new(0, 1),
+        }
+    }
+
+    fn limits_with(measured: &InvocationBudget, kind: &str, delta: isize) -> InvocationBudgetLimits {
+        let snapshot = measured.snapshot();
+        let mut limits = InvocationBudgetLimits::default();
+        match kind {
+            "nodes" => limits.ast_nodes = (snapshot.4 as isize + delta) as usize,
+            "work" => limits.ctfe_work = (snapshot.6 as isize + delta) as usize,
+            "allocation" => limits.allocation_bytes = (snapshot.7 as i128 + delta as i128) as u64,
+            _ => unreachable!(),
+        }
+        limits
+    }
+
+    #[test]
+    fn budgeted_plan_is_legacy_plan() {
+        let func = nested_function(3);
+        let legacy = allocate_registers_and_frame(&func, TargetOs::LinuxX86_64);
+        let mut budget = InvocationBudget::new();
+        let budgeted = allocate_registers_and_frame_with_budget(
+            &func,
+            TargetOs::LinuxX86_64,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(legacy, budgeted);
+        assert!(budget.failure().is_none());
+    }
+
+    #[test]
+    fn node_work_and_allocation_exact_boundaries() {
+        let func = nested_function(3);
+        for kind in ["nodes", "work", "allocation"] {
+            let mut measured = InvocationBudget::new();
+            allocate_registers_and_frame_with_budget(&func, TargetOs::LinuxX86_64, &mut measured)
+                .unwrap();
+            let snapshot = measured.snapshot();
+            let exact = match kind {
+                "nodes" => snapshot.4 as u128,
+                "work" => snapshot.6 as u128,
+                "allocation" => snapshot.7 as u128,
+                _ => unreachable!(),
+            };
+            assert!(exact > 0, "{kind} fixture must exercise accounting");
+
+            let mut exact_budget = InvocationBudget::with_limits(limits_with(&measured, kind, 0));
+            allocate_registers_and_frame_with_budget(&func, TargetOs::LinuxX86_64, &mut exact_budget)
+                .unwrap();
+
+            let mut below = InvocationBudget::with_limits(limits_with(&measured, kind, -1));
+            let error = allocate_registers_and_frame_with_budget(
+                &func,
+                TargetOs::LinuxX86_64,
+                &mut below,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+            assert!(below.failure().is_some());
+
+            let mut above = InvocationBudget::with_limits(limits_with(&measured, kind, 1));
+            allocate_registers_and_frame_with_budget(&func, TargetOs::LinuxX86_64, &mut above)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_function_charges_fixed_register_pools() {
+        let mut func = nested_function(0);
+        func.body.clear();
+        func.locals.clear();
+        let legacy = allocate_registers_and_frame(&func, TargetOs::LinuxX86_64);
+        let measured = InvocationBudget::new();
+        let budgeted = allocate_registers_and_frame_with_budget(
+            &func,
+            TargetOs::LinuxX86_64,
+            &measured,
+        )
+        .unwrap();
+        assert_eq!(legacy, budgeted);
+        assert!(measured.snapshot().7 > 0, "fixed register pools must be charged");
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = allocate_registers_and_frame_with_budget(
+            &func,
+            TargetOs::LinuxX86_64,
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(budget.failure().is_some());
+    }
+
+    #[test]
+    fn depth_exact_boundaries_and_sticky_exhaustion() {
+        let nesting = 3;
+        let func = nested_function(nesting);
+        let depth = nesting + 3; // function, statement, nested expressions, and leaf
+        for delta in [-1, 0, 1] {
+            let mut limits = InvocationBudgetLimits::default();
+            limits.nesting_depth = (depth as isize + delta) as usize;
+            let mut budget = InvocationBudget::with_limits(limits);
+            let result = allocate_registers_and_frame_with_budget(
+                &func,
+                TargetOs::LinuxX86_64,
+                &mut budget,
+            );
+            if delta < 0 {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+                );
+                let first = budget.failure().unwrap();
+                let second = allocate_registers_and_frame_with_budget(
+                    &func,
+                    TargetOs::LinuxX86_64,
+                    &mut budget,
+                )
+                .unwrap_err();
+                assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+                assert_eq!(budget.failure(), Some(first));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
