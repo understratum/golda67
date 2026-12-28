@@ -2378,7 +2378,7 @@ pub const EXPR_CAPSULE_CASES: usize = 32;
 /// Per-case step budget, matching the function capsule's main case.
 pub const EXPR_CAPSULE_FUEL: usize = 50_000;
 
-const EXPR_CAPSULE_CORPUS: [i64; 24] = [
+pub(crate) const EXPR_CAPSULE_CORPUS: [i64; 24] = [
     0, 1, -1, 2, -2, 3, 7, -8, 16, 63, 64, 100, -100, 255, 4096, 1 << 40,
     i64::MAX, i64::MIN, i64::MAX - 1, 0x5555_5555_5555_5555, -987_654_321, 123_456_789,
     0x0BAD_F00D_0BAD_F00D, -(1 << 40),

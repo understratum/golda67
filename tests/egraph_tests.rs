@@ -779,3 +779,44 @@ fn saturate_certified_applies_equivalent_int_extraction() {
         assert_eq!(eval(out, x), eval(&input, x), "extracted form must compute x+3 at {x}");
     }
 }
+
+#[test]
+fn admit_extraction_fma_precondition_fires_when_before_has_fma() {
+    use golda::egraph::{admit_egraph_extraction, fma_contraction_permitted};
+    use golda::trust::Policy;
+
+    // S12 debt regression: the precondition trigger is candidate-side.
+    // Before already contains a licensed Fma AND a non-fast_math
+    // Mul/Add pattern; the candidate keeps the first Fma and adds a
+    // contraction of the second pattern. The precondition must fire
+    // (hard deny, zero counters) even though an Fma was already present.
+    let before = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(3), v(4), false), v(5), true),
+    );
+    assert!(!fma_contraction_permitted(&before));
+    let candidate = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        SirExpr::Fma { a: bx(v(3)), b: bx(v(4)), c: bx(v(5)) },
+    );
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let mut report = SuperoptReport::default();
+        assert!(!admit_egraph_extraction(&before, &candidate, &empty_frame(), policy, &mut report),
+            "second contraction on non-fast_math pattern must hard-deny under {policy:?}");
+        assert_eq!(counters(&report), (0, 0));
+    }
+
+    // Control: same shape with the Mul licensed -> precondition passes
+    // and the capsule decides (Legacy admits; counters move).
+    let before_ok = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(3), v(4), true), v(5), true),
+    );
+    assert!(fma_contraction_permitted(&before_ok));
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&before_ok, &candidate, &empty_frame(), Policy::Legacy, &mut report));
+    assert!(report.p7_capsule_admitted >= 1, "capsule must have run and recorded");
+}

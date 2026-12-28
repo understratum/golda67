@@ -244,3 +244,37 @@ rematerialization -- 11 items (C1, C2, C6-stage-1, C9 closed;
 C15 closed inside B3; C6 stage-2 deferred). Facilities: F2, F3,
 F5 built (F3 now consumed by C6 stage-1); F4-lite predicate built
 (C9), full F4 witness form unbuilt.
+
+## Addendum (S13): C5 density gated per-segment; remainder 10
+
+C5 is closed: every density segment replacement passes
+`admit_density_segment` (src/superopt.rs) at the accept point of
+`density_superoptimize_segment`, under `report.p7_policy`. The
+segment is a statement list, so the gate is the region capsule
+(synthetic single-function witness per side: params = checker-
+recomputed order-aware live-ins, live-outs = exactly the segment
+defs, locals sized to frame + appended temps; 32 sampled cases,
+fuel 50k; `admit_capsule` algebra on the p7_capsule counters).
+Structural contract violations hard-deny at any policy with no
+counter movement (live-out coverage, appended-temp freshness in
+[base_local, candidate_locals), candidate writes confined to
+defs U fresh temps, free reads confined to live-ins, pure-int
+Let/Assign forms only). The duplicate-model fallback was not
+taken. Adversarial pins: shift-semantics drift (x<<64 vs 0)
+refused under Certified / recorded under Legacy, live-out drop,
+temp collision, out-of-frame candidate forms, order-aware
+live-in recomputation (the engine's collect_free_slots is not
+trusted). Residual: VM-uncovered forms verdict inconclusive in
+the dual-engine region capsule (Certified refuses) until VM
+coverage lands; Legacy behavior and artifacts unchanged (full
+battery green with zero pin updates; compiler_tests wall median
+18.03s -> 17.97s).
+
+Class-C remainder after S13: C3 popcnt, C4 closed forms, C7
+inlining, C8 GVN scalar steps, C10 array-reduction canonicalize,
+C11 CFG branch-temp fold, C12 block merge, C13 branch-chain load
+hoist, C14 single-use let forwarding, C16 len rematerialization
+-- 10 items (C1, C2, C5, C6-stage-1, C9 closed; C15 closed inside
+B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
+consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
+F4 witness form unbuilt.
