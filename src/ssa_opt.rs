@@ -346,16 +346,47 @@ fn fold_cfg_block_local_branch_temps(
             }
         }
         if ok && found_fold {
+            // S21/C11 gate: admission per fold -- one witness per
+            // block application (before/after = the whole
+            // CfgGraph at that moment). A denied fold leaves its
+            // block untouched without rolling back already
+            // admitted neighbor folds; batch semantics otherwise
+            // unchanged (same candidate scan, same blocks).
             for st in body.iter_mut() {
-                if let SirStmt::CfgGraph { blocks, .. } = st {
-                    for b in blocks.iter_mut() {
+                if let SirStmt::CfgGraph { entry, blocks } = st {
+                    for bi in 0..blocks.len() {
                         let should_pop = matches!(
-                            b.stmts.last(),
+                            blocks[bi].stmts.last(),
                             Some(SirStmt::Assign { slot, .. }) if *slot == cand
                         );
-                        if should_pop {
-                            if let Some(SirStmt::Assign { val, .. }) = b.stmts.pop() {
-                                if let SirCfgTerm::Branch { cond, .. } = &mut b.term {
+                        if !should_pop {
+                            continue;
+                        }
+                        let before = SirStmt::CfgGraph {
+                            entry: *entry,
+                            blocks: blocks.clone(),
+                        };
+                        let mut after_blocks = blocks.clone();
+                        let popped = after_blocks[bi].stmts.pop();
+                        let Some(SirStmt::Assign { val, .. }) = popped else {
+                            continue;
+                        };
+                        if let SirCfgTerm::Branch { cond, .. } = &mut after_blocks[bi].term {
+                            subst_var_sentinel_expr(cond, cand, &val);
+                        }
+                        let after = SirStmt::CfgGraph {
+                            entry: *entry,
+                            blocks: after_blocks,
+                        };
+                        let witness = crate::trust::StmtWitness {
+                            rule: "cfg_branch_temp_fold".to_string(),
+                            before: vec![before],
+                            after: vec![after],
+                            callee: None,
+                        };
+                        if crate::trust::admit_cfg_branch_temp_fold(&witness, report) {
+                            if let Some(SirStmt::Assign { val, .. }) = blocks[bi].stmts.pop() {
+                                if let SirCfgTerm::Branch { cond, .. } = &mut blocks[bi].term {
                                     subst_var_sentinel_expr(cond, cand, &val);
                                     report.ssa_gvn_eliminations += 1;
                                 }
