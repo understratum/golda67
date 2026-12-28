@@ -1462,20 +1462,53 @@ fn hoist_cfg_branch_chain_loads(
                 });
                 s
             });
-            blocks[i].stmts.push(SirStmt::Assign {
-                slot,
-                val: load_expr.clone(),
-            });
-            if let SirCfgTerm::Branch { cond, .. } = &mut blocks[i].term {
-                replace_exact_subexpr(cond, &load_expr, slot);
-            }
-            for &c_idx in &chain {
-                if let SirCfgTerm::Branch { cond, .. } = &mut blocks[c_idx].term {
+            // S23/C13 gate: per-application admission on the
+            // live graph (S21/S22 pattern). The witness after
+            // is built with the site's own operations for this
+            // one hoist; on admit the same operations apply to
+            // the live blocks, on deny the chain stays
+            // untouched and later candidates are unaffected.
+            let after_blocks = {
+                let mut bs = blocks.to_vec();
+                bs[i].stmts.push(SirStmt::Assign {
+                    slot,
+                    val: load_expr.clone(),
+                });
+                if let SirCfgTerm::Branch { cond, .. } = &mut bs[i].term {
                     replace_exact_subexpr(cond, &load_expr, slot);
                 }
+                for &c_idx in &chain {
+                    if let SirCfgTerm::Branch { cond, .. } = &mut bs[c_idx].term {
+                        replace_exact_subexpr(cond, &load_expr, slot);
+                    }
+                }
+                bs
+            };
+            let witness = crate::trust::StmtWitness {
+                rule: "cfg_branch_load_hoist".to_string(),
+                before: vec![SirStmt::CfgGraph {
+                    entry,
+                    blocks: blocks.to_vec(),
+                }],
+                after: vec![SirStmt::CfgGraph { entry, blocks: after_blocks }],
+                callee: None,
+            };
+            if crate::trust::admit_cfg_branch_load_hoist(&witness, report) {
+                blocks[i].stmts.push(SirStmt::Assign {
+                    slot,
+                    val: load_expr.clone(),
+                });
+                if let SirCfgTerm::Branch { cond, .. } = &mut blocks[i].term {
+                    replace_exact_subexpr(cond, &load_expr, slot);
+                }
+                for &c_idx in &chain {
+                    if let SirCfgTerm::Branch { cond, .. } = &mut blocks[c_idx].term {
+                        replace_exact_subexpr(cond, &load_expr, slot);
+                    }
+                }
+                report.ssa_gvn_eliminations += chain.len();
+                report.estimated_cycles_saved += (chain.len() as u64) * 6;
             }
-            report.ssa_gvn_eliminations += chain.len();
-            report.estimated_cycles_saved += (chain.len() as u64) * 6;
         }
     }
 }

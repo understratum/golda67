@@ -580,7 +580,24 @@ requires the discharge, site may need strengthening).
 Adversarial: OOB index on a path that used to skip the load (spurious
 trap — the exact failure the checker exists to prevent); base mutated
 in an intermediate decision block (write-scan over chain denies).
-Est. **8–12 h**. Slice S21.
+Est. **8–12 h**. Slice S21 (executed as S23).
+
+**Status (S23 implemented):** gated per design with form
+totality verified against actual codegen (the helper accepts
+`Index`/`StrByteAt`/`SliceGet` -- no `SafeGetOr` reaches it;
+`Index` unchecked/never traps, `StrByteAt` -1 sentinel,
+`SliceGet` VM panic 102 -> BCE discharge from dominating
+guards required, oracle's OOB-0 divergence pre-existing).
+Checker mirrors extract/root-skip/chain-walk arm-for-arm,
+builds expected-after exactly, scans the hoist window
+(chain stmts + conds, incl. expr-store forms the F4-lite
+scan cannot see) and enforces shared-slot freshness (the
+site reuses one `__cfg_ch` slot graph-wide -- latent hazard
+now gated). Wiring admits per application; batch-semantics
+change pinned. Probe: site unreachable from plain sources,
+site tests hand-built SIR + oracle. 23 tests; pins zero;
+A/B 16.98s -> 17.16s median (warm spread). Residual class
+C: 1 (C16), S15 CfgGraph inlining residual unchanged.
 
 ### C14. Single-use let forwarding
 
