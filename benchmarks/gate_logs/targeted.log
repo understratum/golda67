@@ -49,34 +49,21 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
    Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
-    Finished `release` profile [optimized] target(s) in 32.30s
+    Finished `release` profile [optimized] target(s) in 40.64s
      Running tests/fat_ptr_schema_tests.rs (target/release/build/golda/f1ae0b5689a1d8aa/out/fat_ptr_schema_tests-f1ae0b5689a1d8aa)
 
 running 7 tests
 test fat_ptr_make_rejects_non_int_operands ... ok
-test both_fat_word_readers_accept_str_and_slice_operands ... ok
 test fat_members_are_not_cross_target_gaps ... ok
+test both_fat_word_readers_accept_str_and_slice_operands ... ok
 test fat_word_readers_reject_non_fat_operands ... ok
-test well_typed_calls_verify_for_every_member ... FAILED
+test well_typed_readers_verify ... ok
 test wrong_arity_is_rejected_for_every_member ... ok
 test fat_pointer_programs_execute_on_x86_64 ... ok
 
-failures:
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
----- well_typed_calls_verify_for_every_member stdout ----
-
-thread 'well_typed_calls_verify_for_every_member' (2540) panicked at tests/fat_ptr_schema_tests.rs:86:39:
-FatPtrMake: well-typed call rejected: resource lifetime in `main`: fat-pointer packing lacks a resolved object descriptor (E0901)
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
-
-failures:
-    well_typed_calls_verify_for_every_member
-
-test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-error: test failed, to rerun pass `--test fat_ptr_schema_tests`
-TARGET_fat_ptr_schema_tests_RC=101
+TARGET_fat_ptr_schema_tests_RC=0
 warning: unused variable: `b`
     --> src/trust.rs:1881:57
      |
@@ -110,6 +97,7 @@ warning: unused variable: `a`
      |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
 warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
 warning: unused import: `validate_translation_equivalence`
   --> src/main.rs:16:68
    |
@@ -127,8 +115,7 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
-   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
-    Finished `release` profile [optimized] target(s) in 31.48s
+    Finished `release` profile [optimized] target(s) in 40.51s
      Running tests/sret_ref_schema_tests.rs (target/release/build/golda/32ba364e2f4202b9/out/sret_ref_schema_tests-32ba364e2f4202b9)
 
 running 7 tests
@@ -176,7 +163,6 @@ warning: unused variable: `a`
      |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
 warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
-   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
 warning: unused import: `validate_translation_equivalence`
   --> src/main.rs:16:68
    |
@@ -194,16 +180,17 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
-    Finished `release` profile [optimized] target(s) in 28.99s
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+    Finished `release` profile [optimized] target(s) in 36.98s
      Running tests/argkind_hardening_tests.rs (target/release/build/golda/7c5dc0aefddfc95d/out/argkind_hardening_tests-7c5dc0aefddfc95d)
 
 running 7 tests
 test arg_kinds_match_the_frontend_domains ... ok
 test borrow_members_declare_the_new_operand_kinds ... ok
+test shared_borrow_of_a_non_local_operand_is_e0901_not_a_panic ... ok
+test sret_borrow_of_a_scalar_local_is_e0901_not_a_panic ... ok
 test sret_borrow_of_a_literal_is_e0901_not_a_panic ... ok
 test shared_borrow_of_a_struct_local_is_e0901 ... ok
-test sret_borrow_of_a_scalar_local_is_e0901_not_a_panic ... ok
-test shared_borrow_of_a_non_local_operand_is_e0901_not_a_panic ... ok
 test sret_borrow_of_a_string_local_is_e0901 ... ok
 
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -242,6 +229,7 @@ warning: unused variable: `a`
      |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
 warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
 warning: unused import: `validate_translation_equivalence`
   --> src/main.rs:16:68
    |
@@ -259,23 +247,22 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
-   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
-    Finished `release` profile [optimized] target(s) in 31.95s
+    Finished `release` profile [optimized] target(s) in 41.19s
      Running tests/str_slice_array_schema_tests.rs (target/release/build/golda/4e18a67e199fe91b/out/str_slice_array_schema_tests-4e18a67e199fe91b)
 
 running 11 tests
 test cross_target_lowered_members_pass_the_member_gate ... ok
 test slice_lane_widths_inside_int64_shapes_verify ... ok
 test slice_lane_widths_outside_int64_shapes_are_rejected ... ok
-test writing_through_immutable_slice_is_rejected ... ok
 test well_typed_calls_verify_for_every_family ... ok
+test writing_through_immutable_slice_is_rejected ... ok
 test cross_target_members_outside_lowering_are_explicit_e0902 ... ok
 test x86_native_gaps_are_explicit_e0902_at_source_level ... ok
-test wrong_arity_is_rejected_for_every_family ... ok
 test x86_native_gaps_are_explicit_e0902_not_silent ... ok
+test wrong_arity_is_rejected_for_every_family ... ok
 test wrong_operand_type_is_rejected_for_every_family_and_position ... ok
 test group_members_execute_on_x86_64 ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 TARGET_str_slice_array_schema_tests_RC=0

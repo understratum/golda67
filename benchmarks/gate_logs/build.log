@@ -49,5 +49,5 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
-    Finished `release` profile [optimized] target(s) in 1m 16s
+    Finished `release` profile [optimized] target(s) in 1m 39s
 BUILD_RC=0
