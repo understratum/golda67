@@ -638,3 +638,18 @@ hand-built SIR through the public owner + oracle execution.
 Pins: zero moves. Compile-time wall median 19.03s -> 17.98s
 (within session warm spread; checker runs only on qualified
 fold candidates).
+
+## Addendum S22: cfg_block_merge (C12)
+
+Site: `dedup_identical_cfg_blocks`, GVN-walker CfgGraph arm
+(`ssa_opt.rs`), after `hoist_cfg_branch_chain_loads`, up to
+4 passes. Rule `CfgBlockMerge` (whole-graph): exact
+first-occurrence partition by literal (stmts, term) equality
+(`Jump(self)` with distinct ids never groups) +
+expected-after built by mirroring the site (representative
+with fallthrough preference, entry/edge remap, retain, dense
+reindex). Per-group admission; deny leaves the group, admitted
+neighbours stay (pinned). 16 tests; pins zero moved; A/B
+17.70s -> 17.14s median (warm-spread noise; gate fires only on
+CfgGraph bodies, unreachable from plain sources per probe).
+Residual C: 2 (C13, C16).
