@@ -14,7 +14,9 @@ use golda::ast::{
 };
 use golda::span::Span;
 use golda::trust::{check_stmt_witness, StmtWitness, WitnessDeny, WitnessVerdict};
-use std::process::Command;
+
+#[path = "support/spawn.rs"]
+mod spawn;
 
 fn iv_full() -> Interval {
     Interval::full_i64()
@@ -324,7 +326,10 @@ fn run_src(src: &str, tag: &str) -> (String, usize) {
     std::fs::write(&sp, src).unwrap();
     let art = golda::compile_file_to_path(&sp, &bp, TargetOs::LinuxX86_64).unwrap();
     let inl = art.program.report.whole_prog_inlined;
-    let out = Command::new(&bp).output().unwrap();
+    let out = crate::spawn::try_output_command(
+        crate::spawn::executable_command(std::path::Path::new(&bp)),
+        std::path::Path::new(&bp),
+    ).unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let _ = std::fs::remove_file(&sp);
     let _ = std::fs::remove_file(&bp);
