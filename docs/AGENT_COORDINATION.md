@@ -1120,3 +1120,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   raw_os_error 26) — backlog-задача агенту 6 после #165. Следующий
   пакет агента 1: Phase B — следующие группы intrinsic-схем по
   инвентарю покрытия, positive+negative тесты на группу.
+- 2026-12-27: агент 2 сдал O2 harness v1 + S6 design-addendum, но
+  харнес-коммит 88aa9cb ошибочно запушил напрямую в origin/main
+  (мимо PR). Координатор проверил вживую: коммит содержит только
+  benchmarks/o2_harness/** (задачи fib/sort/search/arx, runner,
+  results; Golda/Rust/C stdout+exit PASS, Blood NOT_MEASURED,
+  полный тест агента 2565/0). РЕШЕНИЕ: вариант 1 — принять как
+  исключение (откат + повтор через PR = чистый театр), прецедентом
+  обхода PR не является; дальше только PR. PR #198 (только S6
+  section 10: 31 SIR-поле, 38 downstream файлов вместо ~33, вариант A
+  dual-field ~97 ч, блокеры frozen/P2/P5; чеки 3/3) СМЕРЖЕН
+  координатором (d8d3767). Следующий пакет агента 2: P5 design
+  (incremental==full: transactional deltas vs принятый fallback,
+  adversarial corpus-план, блокеры P2–P4), код — только после гейта.
