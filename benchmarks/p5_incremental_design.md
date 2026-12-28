@@ -219,3 +219,101 @@ Runs per program, same tier and target:
 - P5 implementation: **not started**. This document is the design only.
 - Recommendation: **Option B (accepted fallback with price metric)**, after acceptance by the coordinator.
 - Highest-priority findings: I-10/I-11 (silent wrong specialization possible on hash collision), I-21/I-22 (state after unwind).
+
+## 8. Decision packet before B1/B6 (doc-only; addendum requested by coordinator after PR #199)
+
+Status: **decision needed from the coordinator. No code in `src/`, no frozen file touched.**
+Base: `main` at `ef69aed`. Receipts (run on this branch after merging `ef69aed`):
+
+```
+git diff --quiet origin/main -- src/tiers.rs src/sir_verify.rs src/sir_scope_confinement.rs src/sir_layout.rs docs/LINUX_FUTEX_V1_DESIGN.md && echo "frozen == origin/main"
+  -> frozen == origin/main
+git diff --quiet origin/main -- src/futamura.rs src/trust.rs src/frontend.rs src/stoke.rs && echo "futamura/trust/frontend/stoke == origin/main"
+  -> futamura/trust/frontend/stoke == origin/main
+```
+
+### 8.1 Frozen status (what the freeze list covers)
+
+No machine-readable frozen list exists in the repository (grep of `docs/`, `.github/`, `selfhost/`,
+`benchmarks/` for "frozen"/"заморож" finds only unrelated prose). The freeze set used for this
+decision is the futex-gate list from the task: `src/sir_verify.rs`, `src/sir_scope_confinement.rs`,
+`src/tiers.rs`, `src/sir_layout.rs`, `docs/LINUX_FUTEX_V1_DESIGN.md`. Coordinator should confirm this list.
+
+| file | frozen? | relevance to B1/B2/B3/B4/B5 |
+|---|---|---|
+| `src/tiers.rs` | **yes** | cache struct, lookup, key, insert: I-1, I-2, I-4, I-5 (see 8.2) |
+| `src/futamura.rs` | no | hash function `StaticVal::fnv1a_hash_slice` at `futamura.rs:44` (I-10 key source). Changing the hash alone does not remove the defect (no equality compare at the use site). |
+| `src/trust.rs` | no | CALL_DEPTH `trust.rs:100–115, :149`; heap `:1341–1351`; exhaustion `:119–121`; region capsule `:3873–3889`; `check_function_capsule` `:1116`; `admit_capsule` `:1117`. B4 and B5 need no seam. |
+| `src/frontend.rs` | no (hot file per coordination doc) | I-10 key and reuse `:2245–2248`, target name `:2251`; I-11 `:2272–2273`, name `:2294`, insert `:2311`; lazy reuse `:5883–5885`, `:8142–8143`. Fix needs no seam. Ownership: S5/P3 zone, so B1 must notify that owner. |
+| `src/stoke.rs` | no | I-7/I-8: cache `:14`, `:29`; key `:315`; hit `:380–391`; miss notes `:422–424`. Fix needs no seam. |
+
+**Conclusion:** freezing changes B1 in exactly one place: the per-function cache in `src/tiers.rs`
+(I-1 policy compare, and the B6 switch if it is kept). I-10/I-11 (frontend), I-7/I-8 (STOKE), I-21/I-23
+(trust) and the forced-collision seams for futamura and STOKE can all proceed in non-frozen files.
+
+### 8.2 Options for the `tiers.rs` seam
+
+Cache structure as read at `main`: `struct CacheEntry` `tiers.rs:27–34` (no policy field);
+`FunctionCache::lookup` `tiers.rs:314–319` compares `tier`, `cpu`, `structs`, `input` only;
+`static INCREMENTAL_FUNC_CACHE` `tiers.rs:364`; `fnv1a_hash_func` `tiers.rs:366–379`;
+call site `tiers.rs:596` (hash), `:601` (Certified XOR), `:604` (lookup); insert `tiers.rs:674–675`;
+test helper `entry()` `tiers.rs:769–772`; collision test `tiers.rs:846–858`.
+
+**(a) Pure hash function for cache-policy outside the frozen module.**
+- What moves: only `fnv1a_hash_func` (`tiers.rs:366–379`) into a new non-frozen module (e.g. `src/cache_key.rs`), and the call at `tiers.rs:596` is changed to call it. The call site is inside `tiers.rs`, so the diff still touches the frozen file (1 line + removing 14 lines).
+- What it fixes: the hash *derivation* only.
+- What it does NOT fix: I-1. `lookup` still does not compare policy, so policy separation stays probabilistic. The seam is therefore not sufficient on its own.
+- Risk: low. Output bytes unchanged (same hash for same inputs if the function is moved verbatim).
+- Byte change against `main`: `tiers.rs` loses 14 lines and gains 1; new file `src/cache_key.rs` (about 15 lines).
+- Verdict: **insufficient alone**; can be added on top of (b) if we want the hash in a separate module. Not recommended as the only step.
+
+**(b) Unfreeze only the seam (hunk-limited relaxation).**
+Allowed hunks, all in `src/tiers.rs` on `main` line numbers (no other line may change):
+
+| hunk | lines on main | change | why it is safe |
+|---|---|---|---|
+| H0 | `tiers.rs:7` (imports) | add `use crate::trust::Policy;` | type only |
+| H1 | `tiers.rs:27–34` | add field `policy: Policy` to `CacheEntry` | `Policy` is `Copy, Eq` (`trust.rs:2268`); no heap, so `RetainedHeapSize` (`tiers.rs:271–277`) unchanged |
+| H2 | `tiers.rs:314–319` | `lookup(...)` gets `policy: Policy`; add `slot.entry.policy==policy` to the closure | removes the probabilistic separation (I-1) |
+| H3 | `tiers.rs:604` | pass `policy` to `lookup` | 1 line |
+| H4 | `tiers.rs:674–675` | `CacheEntry { ..., policy, ... }` | 1 line |
+| H5 | `tiers.rs:769–772` | test helper `entry()` gets `policy: Policy::Legacy` | test only |
+| H6 | `tiers.rs:846–858` (tests block, after the existing collision test) | new test: same input, different policy, forced equal hash → lookup misses | test only |
+
+- Keep the Certified XOR at `tiers.rs:601` unchanged: it only partitions buckets, and H2 makes it no longer load-bearing for correctness. Keeping it avoids an extra hunk.
+- Byte-level effect against `main`: about 25 added or changed lines in 7 hunks. The compiled output of any program is unchanged, because for non-colliding hashes the new compare is always true (same policy goes to the same bucket). This is what the B2 corpus must confirm by bytes, not by argument.
+- Mechanical gate for the relaxation (receipt in the PR body):
+  `git diff -U0 origin/main -- src/tiers.rs | grep '^@@'` must show only hunks inside H0–H6 ranges, and `git diff --stat origin/main -- src/tiers.rs` must match the number of changed lines in the table above. Any other frozen file: zero diff.
+- Verdict: **recommended** if the coordinator accepts a hunk-limited relaxation for `tiers.rs` only.
+
+**(c) Temporary bypass without touching frozen files.**
+- Copy the uncached pipeline into a new non-frozen module and route `lib.rs` compilation through it. The per-function body is `tiers.rs:581–677` (about 95 lines), and Phase C is inside `optimize_program_with_tier_policy` (`tiers.rs:402–`, about 150 lines of phases A–D), so the copy is about 250 lines.
+- Covers only the `lib.rs` path. Direct callers of `tiers::optimize_program_with_tier_policy` (tests, examples) still use the cache.
+- Risk: **drift**. Two pipelines must stay identical; the gate would need a byte-compare of both paths on every change.
+- Byte change against `main`: `lib.rs` changes (routing), `tiers.rs` 0 lines, new module about 250 lines.
+- Verdict: **not recommended**. It is larger than (b) and leaves the defect in the code that other callers use.
+
+### 8.3 B6 switch (`CachePolicy::{Use, Off}`)
+
+Not needed for B2. The "full" reference in the B2 corpus is a **fresh child process** (cold cache by
+construction), which requires no seam. If the coordinator still wants a switch, it needs one more
+`tiers.rs` hunk (a static flag checked at `tiers.rs:596`). **Recommendation: defer B6**; cold-child reference
+is enough for the byte gate. This removes H7 from the relaxation.
+
+### 8.4 Forced collisions: which need seams
+
+- FunctionCache policy collision: needs H6 (test in `tiers.rs`, under (b)).
+- FunctionCache input collision: already covered (`tiers.rs:846–858`, existing test, no seam).
+- futamura static-value hash (I-10/I-11): needs a `#[cfg(test)]` override of `fnv1a_hash_slice` in
+  non-frozen `src/futamura.rs:44`, or a constructed collision. Constructed FNV-1a 64 collisions are not
+  feasible in test time for this key (no short construction found). **Seam in non-frozen `futamura.rs`**.
+- STOKE fingerprint collision (I-7): needs a `#[cfg(test)]` override of `fingerprint_outputs` (`stoke.rs:315`). **Seam in non-frozen `stoke.rs`**.
+
+### 8.5 Recommendation and what is needed from the coordinator
+
+1. Accept **(b)**: unfreeze of `src/tiers.rs` limited to hunks H0–H6 with the mechanical gate in 8.2.
+2. Accept **defer B6** (cold child process is the full reference).
+3. Accept that I-10/I-11, I-7/I-8, I-21/I-23 and their forced-collision seams are in non-frozen files and proceed without freeze relaxation (I-10/I-11 need a notice to the frontend owner, since `frontend.rs` is a hot file).
+4. Confirm the freeze list (8.1), because no machine-readable list exists.
+
+Estimated effort (estimate, not measured): (b) relaxation and B1 `tiers.rs` hunks, about 6 h (already in the B1 slice).
