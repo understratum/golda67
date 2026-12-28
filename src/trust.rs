@@ -4113,7 +4113,7 @@ pub struct StmtWitness {
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
     LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
-    CopyAlias, GvnAvailable, KernighanPopcnt }
+    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4130,6 +4130,7 @@ impl StmtRule {
             "copy_alias" => Self::CopyAlias,
             "gvn_available" => Self::GvnAvailable,
             "kernighan_popcnt" => Self::KernighanPopcnt,
+            "full_array_reduction" => Self::FullArrayReduction,
             _ => return None,
         })
     }
@@ -4318,6 +4319,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::CopyAlias => check_copy_alias(w, func),
         StmtRule::GvnAvailable => check_gvn_available(w, func),
         StmtRule::KernighanPopcnt => check_kernighan_popcnt(w),
+        StmtRule::FullArrayReduction => check_full_array_reduction(w, &func.locals),
     }
 }
 
@@ -6618,6 +6620,145 @@ pub fn admit_kernighan_popcnt(
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S20/C10: full-array reduction canonicalization ---
+
+/// `full_array_reduction` (C10): serial `for i in 0..len
+/// { acc = acc + arr[i] }` (literal len, elem_size 8) ==>
+/// `acc = acc + ArraySum(arr)`. The checker pattern-matches
+/// the loop exactly, mirroring the site extractor
+/// (`canonicalize_full_array_reduction`, ssa_opt.rs) arm for
+/// arm -- including the LHS-only accumulator shape (a
+/// commuted `arr[i] + acc` sum is rejected at the site and
+/// here; probe-confirmed on live sources), the base-array
+/// locals mirror (`Type::Array(Int, len)` with len equal to
+/// the literal range length), and the disjointness checks
+/// acc != base and base != iter.
+///
+/// Proof obligations (design §C10): wrapping i64 addition is
+/// associative and commutative mod 2^64, so the reduction
+/// order chosen by ArraySum codegen computes the same value
+/// as the serial loop for every element sequence; the same
+/// elements are read within the same bounds (start literal 0,
+/// end literal len >= 0, and the base array's declared length
+/// equals that len -- no out-of-bounds delta either way);
+/// acc != base (and base != iter) so the accumulator update
+/// cannot alias the elements being read; the single-Assign
+/// body writes nothing else, so base elements are immutable
+/// across iterations and no per-iteration effect is dropped;
+/// the iter slot is read only in index position (index is
+/// exactly Var(iter)); the loop is serial (!is_parallel).
+/// The checker additionally requires acc != iter: if the
+/// accumulator were the iter slot itself, the body write
+/// would perturb iteration and the rewrite would be unsound
+/// (the site does not exclude this pathological shape --
+/// checker denies, the safe direction; unreachable from
+/// well-typed source).
+fn check_full_array_reduction(w: &StmtWitness, locals: &[crate::ast::LocalSlot]) -> WitnessVerdict {
+    if w.before.len() != 1 || w.after.len() != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::ForRange { iter_slot, start, end, body, is_parallel } = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    if *is_parallel || !matches!(start, SirExpr::Int(0)) {
+        return deny(WD::PatternMismatch);
+    }
+    let range_len = match end {
+        SirExpr::Int(len) if *len >= 0 => match usize::try_from(*len) {
+            Ok(n) => n,
+            Err(_) => return deny(WD::PatternMismatch),
+        },
+        _ => return deny(WD::PatternMismatch),
+    };
+    let [SirStmt::Assign { slot: acc, val }] = body.as_slice() else {
+        return deny(WD::PatternMismatch);
+    };
+    let SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } = val else {
+        return deny(WD::PatternMismatch);
+    };
+    if !matches!(lhs.as_ref(), SirExpr::Var(s) if s == acc) {
+        return deny(WD::PatternMismatch);
+    }
+    let SirExpr::Index { base_slot, idx, elem_size } = rhs.as_ref() else {
+        return deny(WD::PatternMismatch);
+    };
+    if *elem_size != 8 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirExpr::Var(index_slot) = idx.as_ref() else {
+        return deny(WD::PatternMismatch);
+    };
+    let (acc, base_slot, index_slot, iter_slot) = (*acc, *base_slot, *index_slot, *iter_slot);
+    if base_slot == acc || base_slot == iter_slot || index_slot != iter_slot || acc == iter_slot {
+        return deny(WD::PatternMismatch);
+    }
+    // Locals mirror (site-identical): the base slot must be a
+    // fixed-size Int array whose declared length equals the
+    // literal range length.
+    match locals.get(base_slot).map(|l| &l.ty) {
+        Some(crate::ast::Type::Array(elem, alen))
+            if *alen == range_len && matches!(elem.as_ref(), crate::ast::Type::Int(_)) => {}
+        _ => return deny(WD::OperandType),
+    }
+    // The checker builds the expected canonical form itself
+    // from the re-derived fields and compares structurally
+    // (Binary interval annotations are site-constructed
+    // analysis output, not shape -- cf_kernighan precedent).
+    let expected = SirStmt::Assign {
+        slot: acc,
+        val: SirExpr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(SirExpr::Var(acc)),
+            rhs: Box::new(SirExpr::StdCall {
+                func: StdFn::ArraySum,
+                args: vec![SirExpr::Var(base_slot)],
+            }),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        },
+    };
+    let after_ok = match (&expected, &w.after[0]) {
+        (
+            SirStmt::Assign { slot: e_slot, val: e_val },
+            SirStmt::Assign { slot: a_slot, val: a_val },
+        ) => e_slot == a_slot && expr_eq(e_val, a_val),
+        _ => false,
+    };
+    if !after_ok {
+        return deny(WD::PatternMismatch);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `full_array_reduction`: every obligation
+/// is deterministic (exact loop shape re-derived), so deny is
+/// hard at ANY policy (admit_gvn_window pattern). The site
+/// counts no dedicated counter for this canonicalization;
+/// `p7_admitted` is the admission record. On deny the ForRange
+/// is emitted untouched.
+pub fn admit_full_array_reduction(
+    w: &StmtWitness,
+    locals: &[crate::ast::LocalSlot],
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_full_array_reduction(w, locals) {
         WitnessVerdict::Accept => {
             report.p7_admitted += 1;
             true
