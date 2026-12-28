@@ -1,3 +1,4 @@
+use crate::input_budgets::{BudgetError, InvocationBudget};
 use crate::span::{SourceFile, Span};
 
 #[derive(Debug, Clone)]
@@ -132,8 +133,29 @@ pub fn suggest_closest<'a>(
     needle: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
+    // Compatibility callers retain the original infallible API.  Budgeted
+    // compiler paths use `suggest_closest_with_budget` below.
+    suggest_closest_impl(needle, candidates, None).unwrap_or(None)
+}
+
+/// Budgeted typo suggestion.  The complete character/DP allocation and work
+/// are charged before the legacy solver allocates its vectors.
+pub fn suggest_closest_with_budget<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    budget: &InvocationBudget,
+) -> Result<Option<&'a str>, BudgetError> {
+    budget.ensure_ok()?;
+    suggest_closest_impl(needle, candidates, Some(budget))
+}
+
+fn suggest_closest_impl<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    budget: Option<&InvocationBudget>,
+) -> Result<Option<&'a str>, BudgetError> {
     if needle.is_empty() {
-        return None;
+        return Ok(None);
     }
     let max_dist = match needle.len() {
         1..=2 => 1,
@@ -145,7 +167,10 @@ pub fn suggest_closest<'a>(
         if cand.len().abs_diff(needle.len()) > max_dist {
             continue;
         }
-        let d = edit_distance(needle, cand);
+        let d = match budget {
+            Some(budget) => edit_distance_with_budget(needle, cand, budget)?,
+            None => edit_distance(needle, cand),
+        };
         if d <= max_dist {
             match best {
                 None => best = Some((cand, d)),
@@ -154,7 +179,7 @@ pub fn suggest_closest<'a>(
             }
         }
     }
-    best.map(|(s, _)| s)
+    Ok(best.map(|(s, _)| s))
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -182,4 +207,48 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     dp[m][n]
+}
+
+fn edit_distance_with_budget(
+    a: &str,
+    b: &str,
+    budget: &InvocationBudget,
+) -> Result<usize, BudgetError> {
+    let result: Result<usize, BudgetError> = (|| {
+        let m = a.chars().count();
+        let n = b.chars().count();
+        let rows = m.checked_add(1).ok_or_else(|| {
+            BudgetError::overflow("diagnostic DP row count overflow")
+        })?;
+        let cols = n.checked_add(1).ok_or_else(|| {
+            BudgetError::overflow("diagnostic DP column count overflow")
+        })?;
+        let cells = rows.checked_mul(cols).ok_or_else(|| {
+            BudgetError::overflow("diagnostic DP cell count overflow")
+        })?;
+        let char_bytes = m
+            .checked_mul(std::mem::size_of::<char>())
+            .and_then(|left| {
+                n.checked_mul(std::mem::size_of::<char>())
+                    .and_then(|right| left.checked_add(right))
+            })
+            .ok_or_else(|| BudgetError::overflow("diagnostic character allocation overflow"))?;
+        let outer_bytes = rows
+            .checked_mul(std::mem::size_of::<Vec<usize>>())
+            .ok_or_else(|| BudgetError::overflow("diagnostic DP outer allocation overflow"))?;
+        let dp_bytes = cells
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or_else(|| BudgetError::overflow("diagnostic DP allocation overflow"))?;
+        let total = char_bytes
+            .checked_add(outer_bytes)
+            .and_then(|amount| amount.checked_add(dp_bytes))
+            .ok_or_else(|| BudgetError::overflow("diagnostic allocation total overflow"))?;
+        budget.charge_ctfe_work(cells)?;
+        budget.charge_allocation_bytes(total)?;
+        Ok(edit_distance(a, b))
+    })();
+    if let Err(error) = &result {
+        budget.record_failure(error.clone());
+    }
+    result
 }

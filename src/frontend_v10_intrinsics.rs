@@ -103,7 +103,11 @@ impl SinglePassCompiler {
             let v = self.eval_sir_fn(f, &av, &mut fuel, span)?;
             return Ok(self.mega_value(v)?);
         }
-        Ok(ExprOut::simple(SirExpr::Call { func_name: fn_name, args: args.into_iter().map(|a| a.sir).collect() }, sig.ret_ty, None))
+        let mut sir_args = self.reserve_checked_vec(args.len(), span)?;
+        for arg in args {
+            sir_args.push(arg.sir);
+        }
+        Ok(ExprOut::simple(SirExpr::Call { func_name: fn_name, args: sir_args }, sig.ret_ty, None))
     }
 
     // Generated DSL helpers must resolve their internal standard functions as
@@ -125,10 +129,11 @@ impl SinglePassCompiler {
         result
     }
 
-    fn mega_args(&mut self) -> Result<Vec<ExprOut>, Diagnostic> {
+    fn mega_args(&mut self, span: Span) -> Result<Vec<ExprOut>, Diagnostic> {
         let mut args = Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RParen {
-            args.push(self.parse_expr()?);
+            let arg = self.parse_expr()?;
+            phase3_push_checked_vec(&self.budget, &mut args, arg, span)?;
             if self.lexer.peek()?.kind != TokenKind::Comma { break; }
             self.lexer.next_token()?;
         }
@@ -251,13 +256,26 @@ impl SinglePassCompiler {
             "regex_match" | "regex_find" => {
                 self.materialize_prior_hygiene_users()?;
                 let pat = self.mega_ct_str(span).map_err(|d| d.remap_expansion(span, Some("E0804")))?;
-                let rx = m::compile_regex(&pat).map_err(|e| Self::mega_error("E0804", e, span))?;
+                let rx = m::compile_regex_with_budget(&pat, &self.budget).map_err(|e| {
+                    if let Some(error) = self.budget.failure() {
+                        self.budget.resource_diagnostic(span, &error)
+                    } else {
+                        Self::mega_error("E0804", e, span)
+                    }
+                })?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let text = self.parse_expr()?;
                 self.verify_type_compat(&Type::Str, &text.ty, span, "text")?;
                 if let Some(ComptimeVal::Str(s)) = &text.comptime {
-                    if name == "regex_match" { self.mega_value(ComptimeVal::Bool(rx.is_match(s)))? }
-                    else { self.mega_value(ComptimeVal::Int(rx.find_first(s)))? }
+                    if name == "regex_match" {
+                        let matched = rx.is_match_with_budget(s, &self.budget)
+                            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+                        self.mega_value(ComptimeVal::Bool(matched))?
+                    } else {
+                        let found = rx.find_first_with_budget(s, &self.budget)
+                            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+                        self.mega_value(ComptimeVal::Int(found))?
+                    }
                 } else {
                     // Materialization can happen after additional declarations.
                     // Never let those names or macros capture generated helpers.
@@ -271,7 +289,12 @@ impl SinglePassCompiler {
                         });
                         if !occupied { break candidate; }
                     };
-                    let src = m::synthesize_regex_golda_fns(&prefix, &rx.root);
+                    let src = m::synthesize_regex_golda_fns_with_budget(
+                        &prefix,
+                        &rx.root,
+                        &self.budget,
+                    )
+                    .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
                     let entry = format!("{prefix}_{}", if name == "regex_match" { "match" } else { "find" });
                     self.with_deferred_dsl_builtins(&["str_len", "str_byte_at"], |this| {
                         this.mega_parse_generated(&src, span)?;
@@ -388,7 +411,10 @@ impl SinglePassCompiler {
                 let mut pre = Vec::new();
                 let base_slot = self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre)?;
                 self.pending_stmts.extend(pre);
-                let loads = (0..f.qword_len).map(|k| SirExpr::FieldLoad { base_slot, offset_slots: f.qword_offset + k }).collect::<Vec<_>>();
+                let mut loads = self.reserve_checked_vec(f.qword_len, span)?;
+                for k in 0..f.qword_len {
+                    loads.push(SirExpr::FieldLoad { base_slot, offset_slots: f.qword_offset + k });
+                }
                 let raw = match &f.ty {
                     Type::Str | Type::Slice { mutable: false, .. } => SirExpr::StdCall { func: StdFn::FatPtrMake, args: loads },
                     Type::Struct(_) | Type::Array(_,_) => {
@@ -524,7 +550,7 @@ impl SinglePassCompiler {
                 self.mega_value(match name { "magic_div_mul" => ComptimeVal::Int(mul), "magic_div_shift" => ComptimeVal::Int(shift as i64), _ => ComptimeVal::Bool(add) })?
             }
             "mul_hi64" | "umul_hi64" => {
-                let args = self.mega_args()?;
+                let args = self.mega_args(span)?;
                 if args.len() != 2 { return Err(Self::mega_error("E0404", "multiply-high needs two integers", span)); }
                 for a in &args { if !a.ty.is_int() { return Err(Self::mega_error("E0404", "multiply-high needs integers", span)); } }
                 let func = if name == "mul_hi64" { StdFn::MulHi64 } else { StdFn::UMulHi64 };
@@ -564,7 +590,7 @@ impl SinglePassCompiler {
                     "hash_combine" => ("(a: int, b: int) -> int", "return a ^ @wrap_add(@wrap_add(@wrap_add(b, -7046029254386353131), a << 6), (a >> 2) & 4611686018427387903)"),
                     _ => return Ok(None)
                 };
-                let args = self.mega_args()?;
+                let args = self.mega_args(span)?;
                 if matches!(name, "align_up" | "align_down") {
                     if let Some(Some(ComptimeVal::Int(a))) = args.get(1).map(|a| &a.comptime) {
                         if *a <= 0 || !(*a as u64).is_power_of_two() { return Err(Self::mega_error("E0404", "alignment must be a positive power of two", span)); }

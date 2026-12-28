@@ -6,7 +6,7 @@ use crate::ast::{
     SirCfgTerm, SirExpr, SirFunc, SirStmt, StructDef, SuperoptReport, TargetOs, Type, UnaryOp,
 };
 use crate::cpu::CpuFeatures;
-use crate::diag::{suggest_closest, Diagnostic};
+use crate::diag::Diagnostic;
 use crate::hw_safety::{self, ContractClause, DeviceDef, IrqControllerDef, RegDef, RegMode, Truth};
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::Span;
@@ -849,7 +849,7 @@ impl SinglePassCompiler {
             // it is sticky and must win over any fallback diagnostic.
             let parsed = (|| -> Result<(), Diagnostic> {
                 if self.profile_items {
-                    let token = self.lexer.peek()?.clone();
+                    let token = self.clone_peeked_token_checked()?;
                     let label = self.lexer.source_slice(token.span.start, token.span.end).to_owned();
                     let start = Instant::now();
                     self.parse_top_level()?;
@@ -1658,7 +1658,7 @@ impl SinglePassCompiler {
     }
 
     fn parse_top_level(&mut self) -> Result<(), Diagnostic> {
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         if !self.pending_derives.is_empty()
             && !matches!(peek.kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Semi)
             && !matches!(&peek.kind, TokenKind::Intrinsic(s) if s == "derive")
@@ -1795,7 +1795,7 @@ impl SinglePassCompiler {
     }
 
     fn parse_top_comptime_stmt(&mut self) -> Result<(), Diagnostic> {
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         match peek.kind {
             TokenKind::Fn => self.parse_comptime_fn_or_futamura_decl(),
             TokenKind::Const | TokenKind::Let => {
@@ -1814,7 +1814,7 @@ impl SinglePassCompiler {
 
     fn parse_comptime_fn_or_futamura_decl(&mut self) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
-        if let TokenKind::Intrinsic(at_name) = self.lexer.peek()?.kind.clone() {
+        if let TokenKind::Intrinsic(at_name) = self.clone_peeked_token_kind_checked()? {
             let at_tok = self.lexer.next_token()?;
             return self.parse_user_at_fn_after_name(at_name, fn_tok.span.merge(at_tok.span), true);
         }
@@ -3672,7 +3672,7 @@ impl SinglePassCompiler {
                         tok.span,
                         "type not found",
                     );
-                    if let Some(sug) = suggest_closest(&name, cands) {
+                    if let Some(sug) = self.suggest_closest_checked(&name, cands, tok.span)? {
                         diag = diag.with_fix(format!("did you mean `{sug}`?"));
                     } else {
                         diag = diag.with_fix(
@@ -4661,7 +4661,7 @@ impl SinglePassCompiler {
             for im in &methods {
                 let Some(tm) = tdef.methods.iter().find(|tm| tm.name == im.name) else {
                     let cands: Vec<&str> = tdef.methods.iter().map(|m| m.name.as_str()).collect();
-                    let fix_msg = if let Some(sug) = suggest_closest(&im.name, cands) {
+                    let fix_msg = if let Some(sug) = self.suggest_closest_checked(&im.name, cands, im.span)? {
                         format!("rename to `{sug}` or move `{}` into an inherent `impl` block", im.name)
                     } else {
                         format!("move `{}` into an inherent `impl` block or add it to `trait {tr_name}`", im.name)
@@ -8715,7 +8715,10 @@ impl SinglePassCompiler {
                 let statement_position = loop_header.is_none() && delimiters.last() == Some(&TokenKind::LBrace)
                     && (matches!(&previous_kind, None | Some(TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi))
                         || (token.had_newline && previous_operand));
-                previous_kind = Some(token.kind.clone());
+                previous_kind = Some(match token.kind.clone_with_budget(scan.budget()) {
+                    Ok(kind) => kind,
+                    Err(_) => return None,
+                });
                 if let Some((_, depth, seen_range)) = loop_header.as_mut() {
                     match token.kind {
                         TokenKind::DotDot | TokenKind::DotDotEq if !*seen_range && previous_operand && delimiters.len() == *depth => *seen_range = true,
@@ -9916,7 +9919,7 @@ impl SinglePassCompiler {
             let mut end = start;
             let mut depth = 0usize;
             while self.lexer.peek()?.kind != TokenKind::Eof {
-                let pk = self.lexer.peek()?.clone();
+                let pk = self.clone_peeked_token_checked()?;
                 if depth == 0 && (pk.kind == TokenKind::Semi || (pk.had_newline && end > start)) {
                     break;
                 }
@@ -10265,7 +10268,7 @@ impl SinglePassCompiler {
         // else-if chains recurse.  Sequential statements do not accumulate
         // depth because this guard is dropped on return.
         let _budget_guard = self.enter_frontend_node()?;
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         match peek.kind {
             TokenKind::Intrinsic(ref n) if n == "fn" => self.parse_user_at_fn_top(),
             TokenKind::Intrinsic(ref n) if matches!(self.user_at_fns.get(n), Some(UserAtFnDef::Template { is_expr: false, .. })) => {
@@ -10824,7 +10827,7 @@ impl SinglePassCompiler {
     }
 
     fn parse_comptime_stmt_in_fn(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         match peek.kind {
             TokenKind::If => {
                 self.lexer.next_token()?;
@@ -11164,7 +11167,7 @@ impl SinglePassCompiler {
         scrut_slot: usize,
         arm_scope_depth: usize,
     ) -> Result<(Option<i64>, Vec<SirStmt>), Diagnostic> {
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         if matches!(peek.kind, TokenKind::Ident(ref s) if s == "_") {
             self.lexer.next_token()?;
             if adt.variants.iter().any(|v| v.payload_tys.iter().any(|ty| self.is_linear_type(ty))) {
@@ -11206,7 +11209,7 @@ impl SinglePassCompiler {
                 vspan,
                 "unknown ADT variant",
             );
-            if let Some(sug) = suggest_closest(&vname, cands) {
+            if let Some(sug) = self.suggest_closest_checked(&vname, cands, vspan)? {
                 diag = diag.with_fix(format!("did you mean `{sug}`?"));
             }
             return Err(diag);
@@ -12030,7 +12033,7 @@ impl SinglePassCompiler {
 
     fn parse_assign_or_expr_stmt(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
         // Check hygienic statement macro call `macro_name(...)` first!
-        if let TokenKind::Ident(ref name) = self.lexer.peek()?.kind.clone() {
+        if let TokenKind::Ident(ref name) = self.clone_peeked_token_kind_checked()? {
             if let Some(mdef) = self.macros.get(name).cloned() {
                 if !mdef.is_expr {
                     let mtok = self.lexer.next_token()?;
@@ -12052,7 +12055,7 @@ impl SinglePassCompiler {
         let mut lhs = self.parse_expr()?;
         out.append(&mut self.pending_stmts);
 
-        let next_kind = self.lexer.peek()?.kind.clone();
+        let next_kind = self.clone_peeked_token_kind_checked()?;
         let assign_op = match next_kind {
             TokenKind::Eq => Some(None),
             TokenKind::PlusEq => Some(Some(BinOp::Add)),
@@ -12428,32 +12431,11 @@ impl SinglePassCompiler {
             .map_err(|error| self.budget.resource_diagnostic(span, &error))
     }
 
-    fn charge_comptime_repeat(&self, value: &ComptimeVal, len: usize, span: Span) -> Result<(), Diagnostic> {
-        let value_size = value
-            .checked_allocation_size(&self.budget)
-            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
-        self.budget
-            .charge_allocation(len, value_size)
-            .map_err(|error| self.budget.resource_diagnostic(span, &error))
-    }
-
     fn make_comptime_repeat(&self, value: &ComptimeVal, len: usize, span: Span) -> Result<ComptimeVal, Diagnostic> {
-        // The charge precedes both the vector reservation and every clone.
-        self.charge_comptime_repeat(value, len, span)?;
-        let mut values = Vec::new();
-        values.try_reserve_exact(len).map_err(|_| {
-            self.budget.resource_diagnostic(
-                span,
-                &BudgetError::allocation_failed("cannot reserve repeated comptime array"),
-            )
-        })?;
-        // Do not use resize(len, value.clone()): that creates an additional
-        // clone before resize and makes the pre-charge miss one whole value.
-        // Every element clone is covered by the aggregate charge above.
-        for _ in 0..len {
-            values.push(value.clone());
-        }
-        Ok(ComptimeVal::Array(values))
+        // The shared helper charges the complete measurement, element vector,
+        // and every recursive clone before reserving or cloning anything.
+        value.repeat_with_budget(&self.budget, len)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
     }
 
     fn clone_comptime_value(
@@ -12461,13 +12443,8 @@ impl SinglePassCompiler {
         value: &ComptimeVal,
         span: Span,
     ) -> Result<ComptimeVal, Diagnostic> {
-        let size = value
-            .checked_allocation_size(&self.budget)
-            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
-        self.budget
-            .charge_allocation_bytes(size)
-            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
-        Ok(value.clone())
+        value.clone_with_budget(&self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
     }
 
     fn clone_comptime_string(&self, text: &str, span: Span) -> Result<String, Diagnostic> {
@@ -12475,6 +12452,35 @@ impl SinglePassCompiler {
             .charge_allocation_bytes(text.len())
             .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
         Ok(text.to_owned())
+    }
+
+    fn suggest_closest_checked<'a>(
+        &self,
+        needle: &str,
+        candidates: impl IntoIterator<Item = &'a str>,
+        span: Span,
+    ) -> Result<Option<&'a str>, Diagnostic> {
+        crate::diag::suggest_closest_with_budget(needle, candidates, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    fn clone_peeked_token_checked(&mut self) -> Result<Token, Diagnostic> {
+        let budget = self.budget.clone();
+        let token = self.lexer.peek()?;
+        let span = token.span;
+        token
+            .clone_with_budget(&budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))
+    }
+
+    fn clone_peeked_token_kind_checked(&mut self) -> Result<TokenKind, Diagnostic> {
+        let budget = self.budget.clone();
+        let token = self.lexer.peek()?;
+        let span = token.span;
+        token
+            .kind
+            .clone_with_budget(&budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))
     }
 
     fn clone_comptime_value_for_scan(&self, value: &ComptimeVal) -> Option<ComptimeVal> {
@@ -13297,7 +13303,7 @@ impl SinglePassCompiler {
 
     #[inline(never)]
     fn parse_unary_slow(&mut self) -> Result<ExprOut, Diagnostic> {
-        let peek = self.lexer.peek()?.clone();
+        let peek = self.clone_peeked_token_checked()?;
         match peek.kind {
             TokenKind::Star=>{
                 let tok=self.lexer.next_token()?;let inner=self.parse_unary()?;
@@ -14219,13 +14225,18 @@ impl SinglePassCompiler {
                                             fspan,
                                             if is_call { "unknown method" } else { "unknown field" },
                                         );
-                                        if let Some(sug) = suggest_closest(&fname, cands) {
-                                            d = d.with_fix(format!("did you mean `.{sug}`?"));
-                                        } else if is_call {
-                                            d = d.with_fix(format!(
-                                                "define `fn {fname}(self, ...)` inside `impl {} {{ ... }}`",
-                                                self.pretty_type_display(&Type::Struct(sname.clone()))
-                                            ));
+                                        match self.suggest_closest_checked(&fname, cands, fspan) {
+                                            Ok(Some(sug)) => {
+                                                d = d.with_fix(format!("did you mean `.{sug}`?"));
+                                            }
+                                            Ok(None) if is_call => {
+                                                d = d.with_fix(format!(
+                                                    "define `fn {fname}(self, ...)` inside `impl {} {{ ... }}`",
+                                                    self.pretty_type_display(&Type::Struct(sname.clone()))
+                                                ));
+                                            }
+                                            Ok(None) => {}
+                                            Err(error) => d = error,
                                         }
                                         d
                                     })?;
@@ -14265,7 +14276,7 @@ impl SinglePassCompiler {
                                         )
                                     })?;
                                 if matches!(lf.ty, Type::Struct(_)) {
-                                    let next_kind = self.lexer.peek()?.kind.clone();
+                                    let next_kind = self.clone_peeked_token_kind_checked()?;
                                     let is_nested_field_projection = if next_kind == TokenKind::Dot {
                                         let mut lookahead = self.lexer.clone();
                                         lookahead.next_token()?;
@@ -14930,7 +14941,11 @@ impl SinglePassCompiler {
                 Some(ComptimeVal::Bool(false)),
             )),
             TokenKind::Str(s) => {
-                let id = self.intern_string(s.clone());
+                // The token and the intern pool each own a payload.  Charge
+                // the second copy before cloning it; the lexer has already
+                // accounted for the token's own decoded buffer.
+                let interned = self.clone_comptime_string(&s, tok.span)?;
+                let id = self.intern_string(interned);
                 Ok(ExprOut::simple(
                     SirExpr::StrId(id),
                     Type::Str,
@@ -15029,7 +15044,8 @@ impl SinglePassCompiler {
                         ct,
                     ))
                 } else {
-                    let mut elems = vec![first];
+                    let mut elems = Vec::new();
+                    phase3_push_checked_vec(&self.budget, &mut elems, first, tok.span)?;
                     while self.lexer.peek()?.kind == TokenKind::Comma {
                         self.lexer.next_token()?;
                         if self.lexer.peek()?.kind == TokenKind::RBracket {
@@ -15046,7 +15062,7 @@ impl SinglePassCompiler {
                                 "mismatched array element type",
                             ));
                         }
-                        elems.push(e);
+                        phase3_push_checked_vec(&self.budget, &mut elems, e, tok.span)?;
                     }
                     self.expect(&TokenKind::RBracket, "`]`")?;
                     let len = elems.len();
@@ -17513,7 +17529,7 @@ impl SinglePassCompiler {
                         span,
                         "intrinsic not found",
                     );
-                    if let Some(sug) = suggest_closest(name, cands) {
+                    if let Some(sug) = self.suggest_closest_checked(name, cands, span)? {
                         d = d.with_fix(format!("did you mean `@{sug}`?"));
                     } else {
                         d = d.with_fix(format!(
@@ -17530,7 +17546,7 @@ impl SinglePassCompiler {
     }
 
     fn peek_starts_builtin_type(&mut self) -> Result<bool, Diagnostic> {
-        let kind = self.lexer.peek()?.kind.clone();
+        let kind = self.clone_peeked_token_kind_checked()?;
         match kind {
             TokenKind::TyInt
             | TokenKind::TyFloat
@@ -17703,7 +17719,7 @@ impl SinglePassCompiler {
             mspan.merge(fspan),
             "not found in `std`",
         );
-        if let Some(sug) = suggest_closest(fn_name, cands) {
+        if let Some(sug) = self.suggest_closest_checked(fn_name, cands, mspan.merge(fspan))? {
             d = d.with_fix(format!("did you mean `std.{mod_or_fn}.{sug}`?"));
         }
         Err(d)
@@ -18009,7 +18025,7 @@ impl SinglePassCompiler {
                 vspan,
                 "unknown variant",
             );
-            if let Some(sug) = suggest_closest(&vname, cands) {
+            if let Some(sug) = self.suggest_closest_checked(&vname, cands, vspan)? {
                 d = d.with_fix(format!("did you mean `{resolved_type_name}::{sug}`?"));
             }
             return Err(d);
@@ -18221,7 +18237,7 @@ impl SinglePassCompiler {
                 span,
                 "function not found in scope",
             );
-            if let Some(sug) = suggest_closest(&name, cands) {
+            if let Some(sug) = self.suggest_closest_checked(&name, cands, span)? {
                 diag = diag.with_fix(format!("did you mean `{sug}`?"));
             } else {
                 diag = diag.with_fix(format!(
@@ -18287,7 +18303,7 @@ impl SinglePassCompiler {
             span,
             "not found in current scope",
         );
-        if let Some(sug) = suggest_closest(&name, cands) {
+        if let Some(sug) = self.suggest_closest_checked(&name, cands, span)? {
             diag = diag.with_fix(format!("did you mean `{sug}`?"));
         } else {
             diag = diag.with_fix(format!("declare it first with `let {name} = ...`"));
@@ -18309,7 +18325,7 @@ impl SinglePassCompiler {
                 span,
                 "unknown variant",
             );
-            if let Some(sug) = suggest_closest(vname, cands) {
+            if let Some(sug) = self.suggest_closest_checked(vname, cands, span)? {
                 d = d.with_fix(format!("did you mean `{sug}`?"));
             }
             return Err(d);
@@ -18436,15 +18452,16 @@ impl SinglePassCompiler {
             let fval = fval_res?;
             if self.pending_stmts.len()!=field_start{let pre=self.pending_stmts.split_off(field_start);for name in &parsed_fields{self.snapshot_pending_operand(field_map.get_mut(name).unwrap())?;}self.pending_stmts.extend(pre);}
             self.verify_type_compat(&expected_ty, &fval.ty, fspan, &fname)?;
-            parsed_fields.push(fname.clone());
+            let parsed_name = self.clone_comptime_string(&fname, span)?;
+            phase3_push_checked_vec(&self.budget, &mut parsed_fields, parsed_name, span)?;
             field_map.insert(fname, fval);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?;
-        let mut ordered_sir = Vec::with_capacity(sdef.fields.len());
-        let mut ordered_ct = Vec::with_capacity(sdef.fields.len());
+        let mut ordered_sir = self.reserve_checked_vec(sdef.fields.len(), span)?;
+        let mut ordered_ct = self.reserve_checked_vec(sdef.fields.len(), span)?;
         let mut all_ct = true;
         let mut pre = Vec::new();
         if let Some(ref ldef) = logical_opt {
@@ -18463,7 +18480,14 @@ impl SinglePassCompiler {
                     )));
                 };
                 if let (Some(c), 1) = (&fv.comptime, uf.qword_len) {
-                    ordered_ct.push((uf.name.clone(), c.clone()));
+                    let field_name = self.clone_comptime_string(&uf.name, span)?;
+                    let value = self.clone_comptime_value(c, span)?;
+                    phase3_push_checked_vec(
+                        &self.budget,
+                        &mut ordered_ct,
+                        (field_name, value),
+                        span,
+                    )?;
                 } else {
                     all_ct = false;
                 }
@@ -18486,11 +18510,17 @@ impl SinglePassCompiler {
                     )));
                 };
                 if let Some(c) = fv.comptime {
-                    ordered_ct.push((fname.clone(), c));
+                    let field_name = self.clone_comptime_string(fname, span)?;
+                    phase3_push_checked_vec(
+                        &self.budget,
+                        &mut ordered_ct,
+                        (field_name, c),
+                        span,
+                    )?;
                 } else {
                     all_ct = false;
                 }
-                ordered_sir.push(fv.sir);
+                phase3_push_checked_vec(&self.budget, &mut ordered_sir, fv.sir, span)?;
             }
         }
         self.pending_stmts.extend(pre);
@@ -18859,7 +18889,8 @@ impl SinglePassCompiler {
             && !self.in_comptime_eval
             && sig.name != self.current_fn_name
         {
-            let mut auto_mask = vec![false; sig.params.len()];
+            let mut auto_mask = self.reserve_checked_vec(sig.params.len(), span)?;
+            auto_mask.resize(sig.params.len(), false);
             let mut auto_svals = Vec::new();
             let mut auto_dyn = Vec::new();
             for (idx, (_, pty)) in sig.params.iter().enumerate() {
@@ -19452,7 +19483,7 @@ impl SinglePassCompiler {
         // Special typing & linear ownership checks for `std` functions
         match func {
             StdFn::Print | StdFn::Println | StdFn::Eprintln => {
-                let sir_args = self.lower_print_args(args, matches!(func, StdFn::Println | StdFn::Eprintln), matches!(func, StdFn::Eprintln));
+                let sir_args = self.lower_print_args(args, matches!(func, StdFn::Println | StdFn::Eprintln), matches!(func, StdFn::Eprintln), call_span)?;
                 return Ok(ExprOut::simple(sir_args, Type::Void, None));
             }
             StdFn::Len => {
@@ -20218,7 +20249,13 @@ impl SinglePassCompiler {
         Ok(ExprOut::simple(sir, ret_ty, None))
     }
 
-    fn lower_print_args(&mut self, args: Vec<ExprOut>, newline: bool, is_err: bool) -> SirExpr {
+    fn lower_print_args(
+        &mut self,
+        args: Vec<ExprOut>,
+        newline: bool,
+        is_err: bool,
+        span: Span,
+    ) -> Result<SirExpr, Diagnostic> {
         // Variadic `print(a, b, c)` / `println(a, b, c)` supporting str, int, bool, enum seamlessly!
         let func = if is_err {
             StdFn::Eprintln
@@ -20227,7 +20264,13 @@ impl SinglePassCompiler {
         } else {
             StdFn::Print
         };
-        let mut flat = Vec::with_capacity(args.len() * 2);
+        let capacity = args.len().checked_mul(2).ok_or_else(|| {
+            self.budget.resource_diagnostic(
+                span,
+                &BudgetError::overflow("print argument vector length overflow"),
+            )
+        })?;
+        let mut flat = self.reserve_checked_vec(capacity, span)?;
         for a in args {
             // Tag each argument with a compile-time type tag: 0 = int, 1 = str, 2 = bool, 3 = float
             let tag = match a.ty {
@@ -20239,7 +20282,7 @@ impl SinglePassCompiler {
             flat.push(SirExpr::Int(tag));
             flat.push(a.sir);
         }
-        SirExpr::StdCall { func, args: flat }
+        Ok(SirExpr::StdCall { func, args: flat })
     }
 
     fn parse_hw_dma_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
