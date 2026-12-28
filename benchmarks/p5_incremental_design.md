@@ -317,3 +317,54 @@ is enough for the byte gate. This removes H7 from the relaxation.
 4. Confirm the freeze list (8.1), because no machine-readable list exists.
 
 Estimated effort (estimate, not measured): (b) relaxation and B1 `tiers.rs` hunks, about 6 h (already in the B1 slice).
+
+## 9. Corrections after sync to `main` 78bb04d and B2 measurements (doc-only)
+
+Found while preparing the B2 corpus. Sections 1–8 are kept as written for traceability; the items below supersede them.
+
+### 9.1 Line references that moved on `main` 78bb04d
+
+| item | was (sections 1–8, at `ef69aed`) | now (at `78bb04d`) | note |
+|---|---|---|---|
+| `tiers.rs` cache block (`CacheEntry`, `lookup`, `INCREMENTAL_FUNC_CACHE`, `fnv1a_hash_func`, key/lookup/insert, `entry()`, collision test) | `:27`, `:314–319`, `:364`, `:366–379`, `:596/601/604`, `:674`, `:769–772`, `:846–858` | same lines up to 735; after 735 shifted by +1: `entry()` `:770`, collision test `:847` | `tiers.rs` gained one line at 735 (`merge_report`). H0–H5 unchanged; H6 moves to the test block at `:847`. |
+| `trust.rs` `vm_cache` / region capsule | `:3873–3889` | `:4631–4650` | moved with the new capsule code |
+| `trust.rs` `check_function_capsule` | cited as `:1116` (that was the **call** site) | definition `:3985`; call site `:1116` | corrected |
+| `trust.rs` `admit_capsule` | `:1117` (call site) | definition `:2315`; call site `:1117` | corrected |
+| `trust.rs` `clear_interp_slice_heap()` call sites | `:104` only | `:104` and **`:2554`** (expression capsule `run` closure) | new call site on `main`; B4 must keep it consistent with the depth guard |
+| `frontend.rs` futamura cache key | `:2245–2248` | `:2244–2248` | +1 at the top of the function |
+
+### 9.2 New defect sites found on `main` 78bb04d (same class as I-10 / I-11)
+
+Name-based reuse, no value comparison. The name carries a 64-bit FNV-1a hash of the static values,
+and an existing function with that name is reused without comparing its static values:
+
+| id | file:line | mechanism |
+|---|---|---|
+| I-13 | `src/frontend.rs:5931–5933` | `__fut2_{sig}_{hash}` (`fnv1a_hash_slice(&[static_value])`): `if !self.fn_sigs.contains_key(&target) { return false; }` then reuse. Lazy/skip path. |
+| I-14 | `src/frontend.rs:17304–17306` | `__fut2_{orig_sig}_{hash}`: `if !self.fn_sigs.contains_key(&target_fn)` → skip compilation and reuse existing name. |
+| I-15 | `src/frontend.rs:17389–17391` | `__fut3_{interp}_{hash}`: same pattern as I-14. |
+
+Consequence: a hash collision between two different static-value vectors makes the second projection
+silently reuse the first one. This is the same silent-wrong-specialization class as I-10/I-11.
+**B1 scope must include I-13..I-15**, not only I-10/I-11. The fix is the same: compare the static values
+stored with the name, or key by the full value, not by hash.
+
+### 9.3 Corrected reading of I-23 (measured in B2)
+
+Section 1.5 (I-23) claimed that `halted_by_fuel` (`steps == 0`) also fires when a run ends with exactly
+0 steps left. **The B2 measurement does not reproduce this** on the probe program (`while` loop, 20
+iterations): `eval_sir_program` with `max_steps = k-1` reports `halted_by_fuel = true`, and with
+`max_steps = k` (exact finish) reports `false`, return value correct. The conflation remains a
+**latent** risk (the flag is a plain `steps == 0` test), but it is **unverified**, so I-23 is downgraded
+to low. The corpus test `p5_fuel_boundary_never_agrees_when_exhausted` records the measured values.
+
+### 9.4 Facts from the B2 corpus (see `benchmarks/p5_b2_corpus_report.md`)
+
+- Certified at O3 returns E0904 ("bounded capsule translation inconclusive under certified policy") for
+  5 of the 8 corpus programs in every configuration tested (20 of 256 configurations). This is recorded as
+  a fact about current behaviour; it is not an incremental-cache defect (cold and warm agree).
+- Golda requires callees to be declared before use (E0012). The "declaration order" program in the corpus
+  therefore exercises a diagnostic, not the eager/lazy projection path. **Eager/lazy coverage is still a gap**;
+  a valid lazy-template source is needed (not found in this package).
+- I-21 (CALL_DEPTH after unwind) is confirmed as an executable FAIL: after a panic at depth ~90, a clean
+  depth-20 evaluation returns `None` instead of `Some(19)` (test `p5_unwind_in_interpreter_does_not_poison_thread`, ignored).
