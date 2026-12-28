@@ -4113,7 +4113,7 @@ pub struct StmtWitness {
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
     LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
-    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold }
+    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold, CfgBlockMerge }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4132,6 +4132,7 @@ impl StmtRule {
             "kernighan_popcnt" => Self::KernighanPopcnt,
             "full_array_reduction" => Self::FullArrayReduction,
             "cfg_branch_temp_fold" => Self::CfgBranchTempFold,
+            "cfg_block_merge" => Self::CfgBlockMerge,
             _ => return None,
         })
     }
@@ -4322,6 +4323,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::KernighanPopcnt => check_kernighan_popcnt(w),
         StmtRule::FullArrayReduction => check_full_array_reduction(w, &func.locals),
         StmtRule::CfgBranchTempFold => check_cfg_branch_temp_fold(w),
+        StmtRule::CfgBlockMerge => check_cfg_block_merge(w),
     }
 }
 
@@ -7164,6 +7166,172 @@ pub fn admit_cfg_branch_temp_fold(
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     match check_cfg_branch_temp_fold(w) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S22/C12: identical CFG block merging (ICF) ---
+
+/// Representative choice mirrored from the site
+/// (`dedup_identical_cfg_blocks`, ssa_opt.rs): the first
+/// member (lowest index), except for `Jump(t)` terms where
+/// the first member whose immediate next block has id `t`
+/// (the fallthrough candidate) is preferred.
+fn cf_cfg_merge_canon(blocks: &[crate::ast::SirCfgBlock], members: &[usize]) -> usize {
+    let mut canon = members[0];
+    if let SirCfgTerm::Jump(t) = &blocks[members[0]].term {
+        for &idx in members {
+            if blocks.get(idx + 1).is_some_and(|nb| nb.id == *t) {
+                canon = idx;
+                break;
+            }
+        }
+    }
+    canon
+}
+
+/// One-group merge applied exactly as the site does it
+/// (checker-built expected form): members retargeted to the
+/// representative, entry remapped, blocks retained in order,
+/// dense reindex (`blocks[i].id == i`) with entry and all
+/// Jump/Branch targets remapped consistently. Ids in terms
+/// compare literally inside the (stmts, term) partition, so
+/// e.g. two self-loop blocks `Jump(self)` with distinct ids
+/// are never in one group.
+fn cf_cfg_merge_expected(
+    entry: usize,
+    blocks: &[crate::ast::SirCfgBlock],
+    members: &[usize],
+) -> (usize, Vec<crate::ast::SirCfgBlock>) {
+    use std::collections::HashMap;
+    let canon_id = blocks[cf_cfg_merge_canon(blocks, members)].id;
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    for &idx in members {
+        let id = blocks[idx].id;
+        if id != canon_id {
+            remap.insert(id, canon_id);
+        }
+    }
+    let remap_term = |term: &mut SirCfgTerm| match term {
+        SirCfgTerm::Jump(t) => {
+            if let Some(&nt) = remap.get(t) {
+                *t = nt;
+            }
+        }
+        SirCfgTerm::Branch { then_bb, else_bb, .. } => {
+            if let Some(&nt) = remap.get(then_bb) {
+                *then_bb = nt;
+            }
+            if let Some(&ne) = remap.get(else_bb) {
+                *else_bb = ne;
+            }
+        }
+        _ => {}
+    };
+    let mut new_entry = remap.get(&entry).copied().unwrap_or(entry);
+    let mut bs: Vec<crate::ast::SirCfgBlock> = blocks.to_vec();
+    for b in bs.iter_mut() {
+        remap_term(&mut b.term);
+    }
+    bs.retain(|b| !remap.contains_key(&b.id));
+    let mut dense_map: HashMap<usize, usize> = HashMap::with_capacity(bs.len());
+    for (new_idx, b) in bs.iter_mut().enumerate() {
+        dense_map.insert(b.id, new_idx);
+        b.id = new_idx;
+    }
+    if let Some(&ne) = dense_map.get(&new_entry) {
+        new_entry = ne;
+    }
+    for b in bs.iter_mut() {
+        match &mut b.term {
+            SirCfgTerm::Jump(t) => {
+                if let Some(&nt) = dense_map.get(t) {
+                    *t = nt;
+                }
+            }
+            SirCfgTerm::Branch { then_bb, else_bb, .. } => {
+                if let Some(&nt) = dense_map.get(then_bb) {
+                    *then_bb = nt;
+                }
+                if let Some(&ne) = dense_map.get(else_bb) {
+                    *else_bb = ne;
+                }
+            }
+            _ => {}
+        }
+    }
+    (new_entry, bs)
+}
+
+/// `cfg_block_merge` (C12): merging one group of identical
+/// blocks in a `CfgGraph`. The checker re-derives the
+/// partition of blocks by exact (stmts, term) equality --
+/// term ids compared literally, no renaming -- and builds
+/// the expected after-graph for each candidate group
+/// (representative mirrored incl. fallthrough preference;
+/// entry preserved or remapped exactly as the site does;
+/// every Jump/Branch edge and the block order rewritten
+/// consistently; dense reindex applied). After must equal
+/// exactly one group's expected merge; anything else
+/// (partially rewritten edges, wrong representative, extra
+/// changed blocks, two groups merged in one witness) denies
+/// PatternMismatch. Proof: group members are literally
+/// identical, so entering any member executes the same
+/// statements and transfers to the same (consistently
+/// remapped) targets; representative/entry/dense renames
+/// are applied to entry, block ids and every edge target
+/// uniformly, preserving the graph's extensional behavior.
+fn check_cfg_block_merge(w: &StmtWitness) -> WitnessVerdict {
+    if w.before.len() != 1 || w.after.len() != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let (SirStmt::CfgGraph { entry: b_entry, blocks: b_blocks },
+         SirStmt::CfgGraph { entry: a_entry, blocks: a_blocks }) = (&w.before[0], &w.after[0])
+    else {
+        return deny(WD::PatternMismatch);
+    };
+    // Re-derive the partition (first-occurrence order).
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, b) in b_blocks.iter().enumerate() {
+        match groups
+            .iter_mut()
+            .find(|g| b_blocks[g[0]].stmts == b.stmts && b_blocks[g[0]].term == b.term)
+        {
+            Some(g) => g.push(idx),
+            None => groups.push(vec![idx]),
+        }
+    }
+    for g in groups.iter().filter(|g| g.len() >= 2) {
+        let (exp_entry, exp_blocks) = cf_cfg_merge_expected(*b_entry, b_blocks, g);
+        if exp_entry == *a_entry && exp_blocks == *a_blocks {
+            return WV::Accept;
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Admission gate for `cfg_block_merge`: deterministic
+/// obligations (exact partition + expected-after), hard deny
+/// at ANY policy; the site applies each group merge only
+/// post-admission and counts removed blocks post-admission.
+pub fn admit_cfg_block_merge(
+    w: &StmtWitness,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_cfg_block_merge(w) {
         WitnessVerdict::Accept => {
             report.p7_admitted += 1;
             true
