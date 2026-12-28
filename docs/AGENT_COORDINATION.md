@@ -1680,3 +1680,24 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   механического гейта, затем fut-cache I-10/I-11+I-13/I-14/I-15
   (frontend.rs, только fut-области), stoke I-7/I-8, тестовые швы
   futamura/stoke; гейт — B2-корпус байт-в-байт на B1-head.
+- 2026-12-28: агент 4 сдал S19 PR #216 (head 7883cc7, 6 файлов
+  +811/−10), смержен самим агентом (merge 7833133; координатор
+  сверил вживую: состав, чеки 6/6 pass). C3 Kernighan popcnt:
+  kernighan_popcnt StmtRule с hard-deny; чекер зеркалит хелпер
+  arm-for-arm — ЗАФИКСИРОВАННАЯ поправка к брифу по факту сайта:
+  хелпер принимает также Blsr(Var(x)) top-level и подформу
+  Add(x,−1) (gated blsr-rewrite в superopt_expr идёт до коллапса;
+  пробник hw_idioms=2 доказал достижимость) — доктрина S15/S17
+  «зеркало сайта, не сокращённое описание» применена правильно,
+  отклонение задокументировано в коде/тестах/docs. Прочее по
+  дизайну: cond ровно x!=0 на Var, body ровно два Assign (дубли
+  ролей deny), c≠x, цели plain Assign-слоты, droppable-формы до
+  form-matching, after ровно [c+Popcnt(x), x=0]. 18 тестов
+  (positive-матрица 72 комбо; adversarial целиком; site-уровень
+  на краях 0/13/−1/MIN/старший бит). Пины: ноль сдвигов.
+  Compile-time 15.10s → 15.33s (+1.5%, внутри разброса).
+  Остаток класса C: 6→5 (C10, C11, C12, C13, C16; CfgGraph-
+  оговорка отдельно). Следующий срез агента 4: S20 — C10
+  full-array reduction canonicalization (whole-loop StmtRule:
+  точный паттерн 0..len literal, elem 8, acc≠base, checker
+  rebuild'ит canonical after сам).
