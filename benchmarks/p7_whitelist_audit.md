@@ -389,3 +389,40 @@ Residuals (recorded, not gated here):
   (admit-with-record) -- unchanged pre-S12 behavior, now counted.
 - Compile-time: compiler_tests wall-clock median 16.69s -> 16.95s
   (+1.6%, same-session A/B; one 19.54s sandbox outlier in 7 runs).
+
+## Addendum (S13): density segments gated (structural contract + region capsule)
+
+`density_superoptimize_segment` (src/superopt.rs) no longer
+splices replacements unconditionally: on a cheaper candidate it
+calls `admit_density_segment(seg, candidate, base_local,
+base_local + new_locals.len(), report.p7_policy, report)`.
+Checker-recomputed contract: live-ins = order-aware
+read-before-def slots of the original segment (not the engine's
+inlined-form `collect_free_slots`); live-outs = exactly the
+segment defs. Structural violations -- candidate forms outside
+Let/Assign pure-int, writes outside defs U [base_local,
+candidate_locals) (freshness/collision), dropped before-defs
+(live-out coverage), free reads outside live-ins -- hard-deny at
+any policy with no p7_capsule movement (S12 precondition
+precedent). Sampled divergence goes through `check_region_capsule`
+(synthetic witness: params = live-ins for definite-init, locals
+sized to candidate_locals; 32 cases from the shared corpus) and
+`admit_capsule`: Certified keeps the original segment, Legacy
+applies with record. Density's own counters
+(density_superoptimized_blocks / density_instructions_saved)
+count post-admission only. Capsule level is region (not expr)
+because the replaced unit is a statement list; the §F1
+duplicate-model fallback remains rejected.
+
+Residuals (recorded, not gated here):
+- Dual-engine region capsule: forms the bytecode VM does not
+  implement yet (several class-C forms post-F2) verdict
+  inconclusive, so Certified refuses such segments until VM
+  coverage lands. Legacy artifacts byte-identical (battery pins
+  unchanged, zero pin updates in S13).
+- Live-outs compare ALL segment defs (including dead ones):
+  stricter than reads-after intersection; the engine always
+  emits every output, so no false denies observed.
+- Compile-time: compiler_tests wall median 18.03s -> 17.97s
+  (-0.3%, same-session A/B medians of 3; density segments in
+  that corpus are few).
