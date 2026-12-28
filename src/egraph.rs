@@ -1098,11 +1098,14 @@ fn contains_fma(e: &SirExpr) -> bool {
 /// gating by sampled equivalence, design §C6). Order:
 ///   1. Identity (`expr_eq`): extraction reproduced the input —
 ///      pass through with no capsule work and no counter movement.
-///   2. FMA precondition: if the candidate introduces any `Fma` node
-///      the input lacked, `fma_contraction_permitted(before)` must
-///      hold. Violation is a HARD deny under every policy — a silent
-///      ULP change is not an admit-with-record, and no capsule
-///      counter moves (the unfused form simply stays).
+///   2. FMA precondition: if the candidate contains any `Fma` node,
+///      `fma_contraction_permitted(before)` must hold — the trigger
+///      is candidate-side, regardless of whether the input already
+///      carries an `Fma` somewhere (a second contraction on a
+///      non-`fast_math` pattern next to a licensed `Fma` must still
+///      deny). Violation is a HARD deny under every policy — a
+///      silent ULP change is not an admit-with-record, and no
+///      capsule counter moves (the unfused form simply stays).
 ///   3. F3 expression capsule under the caller's policy
 ///      (`report.p7_policy` at the site): `admit_expr_capsule`
 ///      algebra — sampled mismatch/inconclusive refuses under
@@ -1117,7 +1120,7 @@ pub fn admit_egraph_extraction(
     if crate::trust::expr_eq(before, candidate) {
         return true;
     }
-    if contains_fma(candidate) && !contains_fma(before) && !fma_contraction_permitted(before) {
+    if contains_fma(candidate) && !fma_contraction_permitted(before) {
         return false;
     }
     let verdict = crate::trust::check_expr_capsule(before, candidate, frame);
