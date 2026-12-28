@@ -4,7 +4,8 @@ use crate::ast::{
     BinOp, Interval, SirCfgTerm, SirExpr, SirFunc, SirStmt, TargetOs, Type, UnaryOp,
 };
 use crate::diag::Diagnostic;
-use crate::regalloc::allocate_registers_and_frame;
+use crate::input_budgets::{BudgetError, InvocationBudget, NestingGuard};
+use crate::regalloc::allocate_registers_and_frame_with_budget;
 use crate::span::Span;
 use crate::stdlib::StdFn;
 
@@ -1074,6 +1075,90 @@ pub fn sir_to_contract_expr(e: &SirExpr, slot_names: &HashMap<usize, String>) ->
 
 // ==================== IRQ-SAFE VERIFIER (`E0509`) & CALL-GRAPH STACK PROVER (`E0510`) ====================
 
+/// Shared accounting for the IRQ and call-graph walkers.  The budget is
+/// interior-mutable like the rest of the invocation accounting; no walker
+/// constructs a replacement budget.
+struct HwSafetyAccounting<'a> {
+    budget: &'a InvocationBudget,
+    span: Span,
+}
+
+impl<'a> HwSafetyAccounting<'a> {
+    fn new(budget: &'a InvocationBudget, span: Span) -> Self {
+        Self { budget, span }
+    }
+
+    fn resource(&self, error: BudgetError) -> Diagnostic {
+        self.budget.resource_diagnostic(self.span, &error)
+    }
+
+    fn enter_node(&self) -> Result<NestingGuard, Diagnostic> {
+        self.budget
+            .charge_ast_node()
+            .and_then(|()| self.budget.charge_ctfe_work(1))
+            .and_then(|()| self.budget.enter_nesting())
+            .map_err(|error| self.resource(error))
+    }
+
+    fn charge_work(&self, amount: usize) -> Result<(), Diagnostic> {
+        self.budget
+            .charge_ctfe_work(amount)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn charge_allocation(&self, elements: usize, element_bytes: usize) -> Result<(), Diagnostic> {
+        self.budget
+            .charge_allocation(elements, element_bytes)
+            .map_err(|error| self.resource(error))
+    }
+
+    fn charge_owned_string(&self, value: &str) -> Result<(), Diagnostic> {
+        self.charge_allocation(value.len().max(1), 1)
+    }
+
+    fn check_contains(&self, out: &[String], value: &str) -> Result<bool, Diagnostic> {
+        self.charge_work(out.len())?;
+        Ok(out.iter().any(|existing| existing == value))
+    }
+
+    /// Charge both the owned `String` and the vector slot before growing a
+    /// callee list.  `try_reserve_exact` makes the subsequent push fail rather
+    /// than silently exceeding the invocation allocation allowance.
+    fn push_callee(&self, out: &mut Vec<String>, value: &str) -> Result<(), Diagnostic> {
+        let needed = out.len().checked_add(1).ok_or_else(|| {
+            self.resource(BudgetError::overflow("callee collection length overflow"))
+        })?;
+        let grow = needed.saturating_sub(out.capacity());
+        self.charge_owned_string(value)?;
+        self.charge_allocation(grow, std::mem::size_of::<String>())?;
+        let result = (|| -> Result<(), BudgetError> {
+            if needed > out.capacity() {
+                out.try_reserve_exact(1).map_err(|_| {
+                    BudgetError::allocation_failed("cannot grow callee collection")
+                })?;
+            }
+            out.push(value.to_string());
+            Ok(())
+        })();
+        result.map_err(|error| self.resource(error))
+    }
+
+    fn charge_vector_push<T>(&self, out: &mut Vec<T>) -> Result<(), Diagnostic> {
+        let needed = out.len().checked_add(1).ok_or_else(|| {
+            self.resource(BudgetError::overflow("call-graph collection length overflow"))
+        })?;
+        let grow = needed.saturating_sub(out.capacity());
+        self.charge_allocation(grow, std::mem::size_of::<T>())?;
+        if needed > out.capacity() {
+            out.try_reserve_exact(1).map_err(|_| {
+                self.resource(BudgetError::allocation_failed("cannot grow call-graph worklist"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+
 /// Returns `Some(reason)` if `sfn` is forbidden inside an `irq_safe fn` (heap allocation, OS I/O,
 /// filesystem syscalls, sleep/clock syscalls, or process exit).
 pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
@@ -1136,7 +1221,10 @@ fn check_irq_expr(
     span: Span,
     irq_safe_fns: &HashSet<String>,
     callees_out: &mut Vec<String>,
+    budget: &InvocationBudget,
 ) -> Result<(), Diagnostic> {
+    let account = HwSafetyAccounting::new(budget, span);
+    let _guard = account.enter_node()?;
     match e {
         SirExpr::ParReduce { .. } => {
             return Err(Diagnostic::error(
@@ -1166,7 +1254,7 @@ fn check_irq_expr(
                 ));
             }
             for a in args {
-                check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
         }
         SirExpr::Call { func_name, args } => {
@@ -1184,11 +1272,11 @@ fn check_irq_expr(
                 )
                 .with_fix(format!("mark `irq_safe fn {func_name}(...)`")));
             }
-            if !callees_out.contains(func_name) {
-                callees_out.push(func_name.clone());
+            if !account.check_contains(callees_out, func_name)? {
+                account.push_callee(callees_out, func_name)?;
             }
             for a in args {
-                check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
         }
         SirExpr::Unary { expr: a, .. }
@@ -1200,11 +1288,11 @@ fn check_irq_expr(
         | SirExpr::Blsi(a)
         | SirExpr::Abs(a)
         | SirExpr::Index { idx: a, .. } => {
-            check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         SirExpr::SafeGetOr { idx, fallback, .. } => {
-            check_irq_expr(idx, fn_name, span, irq_safe_fns, callees_out)?;
-            check_irq_expr(fallback, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(idx, fn_name, span, irq_safe_fns, callees_out, budget)?;
+            check_irq_expr(fallback, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         SirExpr::Binary { lhs, rhs, .. }
         | SirExpr::FloatBin { lhs, rhs, .. }
@@ -1213,8 +1301,8 @@ fn check_irq_expr(
         | SirExpr::AndNot(lhs, rhs)
         | SirExpr::Min(lhs, rhs)
         | SirExpr::Max(lhs, rhs) => {
-            check_irq_expr(lhs, fn_name, span, irq_safe_fns, callees_out)?;
-            check_irq_expr(rhs, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(lhs, fn_name, span, irq_safe_fns, callees_out, budget)?;
+            check_irq_expr(rhs, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         SirExpr::Clamp(a, b, c)
         | SirExpr::Fma { a, b, c }
@@ -1223,23 +1311,23 @@ fn check_irq_expr(
             then_val: b,
             else_val: c,
         } => {
-            check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
-            check_irq_expr(b, fn_name, span, irq_safe_fns, callees_out)?;
-            check_irq_expr(c, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out, budget)?;
+            check_irq_expr(b, fn_name, span, irq_safe_fns, callees_out, budget)?;
+            check_irq_expr(c, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         SirExpr::Lea { base, index, .. } => {
             if let Some(b) = base {
-                check_irq_expr(b, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(b, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
-            check_irq_expr(index, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(index, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
             for el in elems {
-                check_irq_expr(el, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(el, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
         }
         SirExpr::ArrayRepeat { val, .. } => {
-            check_irq_expr(val, fn_name, span, irq_safe_fns, callees_out)?;
+            check_irq_expr(val, fn_name, span, irq_safe_fns, callees_out, budget)?;
         }
         _ => {}
     }
@@ -1252,69 +1340,75 @@ fn check_irq_stmts(
     span: Span,
     irq_safe_fns: &HashSet<String>,
     callees_out: &mut Vec<String>,
+    budget: &InvocationBudget,
 ) -> Result<(), Diagnostic> {
+    let account = HwSafetyAccounting::new(budget, span);
+    account.charge_work(stmts.len())?;
     for s in stmts {
+        let _guard = account.enter_node()?;
         match s {
             SirStmt::Let { init: e, .. }
             | SirStmt::Assign { val: e, .. }
             | SirStmt::Expr(e)
             | SirStmt::FieldAssign { val: e, .. }
             | SirStmt::Prefetch { idx: e, .. } => {
-                check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::IndexAssign { idx, val, .. } => {
-                check_irq_expr(idx, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_expr(val, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(idx, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_expr(val, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::Return(Some(e)) => {
-                check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_stmts(then_body, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_stmts(else_body, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_stmts(then_body, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_stmts(else_body, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::While { cond, body } => {
-                check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_stmts(body, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_stmts(body, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::ForRange {
                 start, end, body, ..
             } => {
-                check_irq_expr(start, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_expr(end, fn_name, span, irq_safe_fns, callees_out)?;
-                check_irq_stmts(body, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(start, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_expr(end, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                check_irq_stmts(body, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::Switch {
                 scrut,
                 cases,
                 default_body,
             } => {
-                check_irq_expr(scrut, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_expr(scrut, fn_name, span, irq_safe_fns, callees_out, budget)?;
                 for (_, cb) in cases {
-                    check_irq_stmts(cb, fn_name, span, irq_safe_fns, callees_out)?;
+                    check_irq_stmts(cb, fn_name, span, irq_safe_fns, callees_out, budget)?;
                 }
-                check_irq_stmts(default_body, fn_name, span, irq_safe_fns, callees_out)?;
+                check_irq_stmts(default_body, fn_name, span, irq_safe_fns, callees_out, budget)?;
             }
             SirStmt::TailCallSelf { args } => {
-                callees_out.push(fn_name.to_string());
+                account.push_callee(callees_out, fn_name)?;
                 for a in args {
-                    check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
+                    check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out, budget)?;
                 }
             }
             SirStmt::CfgGraph { blocks, .. } => {
                 for b in blocks {
-                    check_irq_stmts(&b.stmts, fn_name, span, irq_safe_fns, callees_out)?;
+                    let _block_guard = account.enter_node()?;
+                    check_irq_stmts(&b.stmts, fn_name, span, irq_safe_fns, callees_out, budget)?;
+                    let _term_guard = account.enter_node()?;
                     match &b.term {
                         SirCfgTerm::Branch { cond, .. } => {
-                            check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out)?;
+                            check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out, budget)?;
                         }
                         SirCfgTerm::Return(Some(e)) => {
-                            check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out)?;
+                            check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out, budget)?;
                         }
                         _ => {}
                     }
@@ -1329,21 +1423,29 @@ fn check_irq_stmts(
     Ok(())
 }
 
-fn collect_all_callees_expr(e: &SirExpr, self_name: &str, out: &mut Vec<String>) {
+fn collect_all_callees_expr(
+    e: &SirExpr,
+    self_name: &str,
+    out: &mut Vec<String>,
+    span: Span,
+    budget: &InvocationBudget,
+) -> Result<(), Diagnostic> {
+    let account = HwSafetyAccounting::new(budget, span);
+    let _guard = account.enter_node()?;
     match e {
         SirExpr::Call { func_name, args } => {
-            if !out.contains(func_name) {
-                out.push(func_name.clone());
+            if !account.check_contains(out, func_name)? {
+                account.push_callee(out, func_name)?;
             }
             for a in args {
-                collect_all_callees_expr(a, self_name, out);
+                collect_all_callees_expr(a, self_name, out, span, budget)?;
             }
         }
         SirExpr::StdCall { args, .. }
         | SirExpr::ArrayLit { elems: args, .. }
         | SirExpr::StructLit { fields: args, .. } => {
             for a in args {
-                collect_all_callees_expr(a, self_name, out);
+                collect_all_callees_expr(a, self_name, out, span, budget)?;
             }
         }
         SirExpr::Unary { expr: a, .. }
@@ -1355,10 +1457,10 @@ fn collect_all_callees_expr(e: &SirExpr, self_name: &str, out: &mut Vec<String>)
         | SirExpr::Blsi(a)
         | SirExpr::Abs(a)
         | SirExpr::Index { idx: a, .. }
-        | SirExpr::ArrayRepeat { val: a, .. } => collect_all_callees_expr(a, self_name, out),
+        | SirExpr::ArrayRepeat { val: a, .. } => collect_all_callees_expr(a, self_name, out, span, budget)?,
         SirExpr::SafeGetOr { idx, fallback, .. } => {
-            collect_all_callees_expr(idx, self_name, out);
-            collect_all_callees_expr(fallback, self_name, out);
+            collect_all_callees_expr(idx, self_name, out, span, budget)?;
+            collect_all_callees_expr(fallback, self_name, out, span, budget)?;
         }
         SirExpr::Binary { lhs, rhs, .. }
         | SirExpr::FloatBin { lhs, rhs, .. }
@@ -1367,8 +1469,8 @@ fn collect_all_callees_expr(e: &SirExpr, self_name: &str, out: &mut Vec<String>)
         | SirExpr::AndNot(lhs, rhs)
         | SirExpr::Min(lhs, rhs)
         | SirExpr::Max(lhs, rhs) => {
-            collect_all_callees_expr(lhs, self_name, out);
-            collect_all_callees_expr(rhs, self_name, out);
+            collect_all_callees_expr(lhs, self_name, out, span, budget)?;
+            collect_all_callees_expr(rhs, self_name, out, span, budget)?;
         }
         SirExpr::Clamp(a, b, c)
         | SirExpr::Fma { a, b, c }
@@ -1377,15 +1479,15 @@ fn collect_all_callees_expr(e: &SirExpr, self_name: &str, out: &mut Vec<String>)
             then_val: b,
             else_val: c,
         } => {
-            collect_all_callees_expr(a, self_name, out);
-            collect_all_callees_expr(b, self_name, out);
-            collect_all_callees_expr(c, self_name, out);
+            collect_all_callees_expr(a, self_name, out, span, budget)?;
+            collect_all_callees_expr(b, self_name, out, span, budget)?;
+            collect_all_callees_expr(c, self_name, out, span, budget)?;
         }
         SirExpr::Lea { base, index, .. } => {
             if let Some(b) = base {
-                collect_all_callees_expr(b, self_name, out);
+                collect_all_callees_expr(b, self_name, out, span, budget)?;
             }
-            collect_all_callees_expr(index, self_name, out);
+            collect_all_callees_expr(index, self_name, out, span, budget)?;
         }
         SirExpr::ParReduce {
             start,
@@ -1394,16 +1496,174 @@ fn collect_all_callees_expr(e: &SirExpr, self_name: &str, out: &mut Vec<String>)
             body_expr,
             ..
         } => {
-            collect_all_callees_expr(start, self_name, out);
-            collect_all_callees_expr(end, self_name, out);
-            collect_all_callees_expr(init, self_name, out);
-            collect_all_callees_expr(body_expr, self_name, out);
+            collect_all_callees_expr(start, self_name, out, span, budget)?;
+            collect_all_callees_expr(end, self_name, out, span, budget)?;
+            collect_all_callees_expr(init, self_name, out, span, budget)?;
+            collect_all_callees_expr(body_expr, self_name, out, span, budget)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_all_callees_stmts_impl(
+    stmts: &[SirStmt],
+    self_name: &str,
+    out: &mut Vec<String>,
+    span: Span,
+    budget: &InvocationBudget,
+) -> Result<(), Diagnostic> {
+    let account = HwSafetyAccounting::new(budget, span);
+    account.charge_work(stmts.len())?;
+    for s in stmts {
+        let _guard = account.enter_node()?;
+        match s {
+            SirStmt::Let { init: e, .. }
+            | SirStmt::Assign { val: e, .. }
+            | SirStmt::Expr(e)
+            | SirStmt::FieldAssign { val: e, .. }
+            | SirStmt::Prefetch { idx: e, .. }
+            | SirStmt::Return(Some(e)) => collect_all_callees_expr(e, self_name, out, span, budget)?,
+            SirStmt::IndexAssign { idx, val, .. } => {
+                collect_all_callees_expr(idx, self_name, out, span, budget)?;
+                collect_all_callees_expr(val, self_name, out, span, budget)?;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_all_callees_expr(cond, self_name, out, span, budget)?;
+                collect_all_callees_stmts_impl(then_body, self_name, out, span, budget)?;
+                collect_all_callees_stmts_impl(else_body, self_name, out, span, budget)?;
+            }
+            SirStmt::While { cond, body } => {
+                collect_all_callees_expr(cond, self_name, out, span, budget)?;
+                collect_all_callees_stmts_impl(body, self_name, out, span, budget)?;
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_all_callees_expr(start, self_name, out, span, budget)?;
+                collect_all_callees_expr(end, self_name, out, span, budget)?;
+                collect_all_callees_stmts_impl(body, self_name, out, span, budget)?;
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                collect_all_callees_expr(scrut, self_name, out, span, budget)?;
+                for (_, cb) in cases {
+                    collect_all_callees_stmts_impl(cb, self_name, out, span, budget)?;
+                }
+                collect_all_callees_stmts_impl(default_body, self_name, out, span, budget)?;
+            }
+            SirStmt::TailCallSelf { args } => {
+                if !account.check_contains(out, self_name)? {
+                    account.push_callee(out, self_name)?;
+                }
+                for a in args {
+                    collect_all_callees_expr(a, self_name, out, span, budget)?;
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    let _block_guard = account.enter_node()?;
+                    collect_all_callees_stmts_impl(&b.stmts, self_name, out, span, budget)?;
+                    let _term_guard = account.enter_node()?;
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            collect_all_callees_expr(cond, self_name, out, span, budget)?;
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            collect_all_callees_expr(e, self_name, out, span, budget)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_all_callees_expr_legacy(e: &SirExpr, self_name: &str, out: &mut Vec<String>) {
+    match e {
+        SirExpr::Call { func_name, args } => {
+            if !out.contains(func_name) {
+                out.push(func_name.clone());
+            }
+            for a in args {
+                collect_all_callees_expr_legacy(a, self_name, out);
+            }
+        }
+        SirExpr::StdCall { args, .. }
+        | SirExpr::ArrayLit { elems: args, .. }
+        | SirExpr::StructLit { fields: args, .. } => {
+            for a in args {
+                collect_all_callees_expr_legacy(a, self_name, out);
+            }
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. }
+        | SirExpr::ArrayRepeat { val: a, .. } => collect_all_callees_expr_legacy(a, self_name, out),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            collect_all_callees_expr_legacy(idx, self_name, out);
+            collect_all_callees_expr_legacy(fallback, self_name, out);
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_all_callees_expr_legacy(lhs, self_name, out);
+            collect_all_callees_expr_legacy(rhs, self_name, out);
+        }
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            collect_all_callees_expr_legacy(a, self_name, out);
+            collect_all_callees_expr_legacy(b, self_name, out);
+            collect_all_callees_expr_legacy(c, self_name, out);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                collect_all_callees_expr_legacy(b, self_name, out);
+            }
+            collect_all_callees_expr_legacy(index, self_name, out);
+        }
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            collect_all_callees_expr_legacy(start, self_name, out);
+            collect_all_callees_expr_legacy(end, self_name, out);
+            collect_all_callees_expr_legacy(init, self_name, out);
+            collect_all_callees_expr_legacy(body_expr, self_name, out);
         }
         _ => {}
     }
 }
 
-pub fn collect_all_callees_stmts(stmts: &[SirStmt], self_name: &str, out: &mut Vec<String>) {
+fn collect_all_callees_stmts_legacy(stmts: &[SirStmt], self_name: &str, out: &mut Vec<String>) {
     for s in stmts {
         match s {
             SirStmt::Let { init: e, .. }
@@ -1411,59 +1671,59 @@ pub fn collect_all_callees_stmts(stmts: &[SirStmt], self_name: &str, out: &mut V
             | SirStmt::Expr(e)
             | SirStmt::FieldAssign { val: e, .. }
             | SirStmt::Prefetch { idx: e, .. }
-            | SirStmt::Return(Some(e)) => collect_all_callees_expr(e, self_name, out),
+            | SirStmt::Return(Some(e)) => collect_all_callees_expr_legacy(e, self_name, out),
             SirStmt::IndexAssign { idx, val, .. } => {
-                collect_all_callees_expr(idx, self_name, out);
-                collect_all_callees_expr(val, self_name, out);
+                collect_all_callees_expr_legacy(idx, self_name, out);
+                collect_all_callees_expr_legacy(val, self_name, out);
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                collect_all_callees_expr(cond, self_name, out);
-                collect_all_callees_stmts(then_body, self_name, out);
-                collect_all_callees_stmts(else_body, self_name, out);
+                collect_all_callees_expr_legacy(cond, self_name, out);
+                collect_all_callees_stmts_legacy(then_body, self_name, out);
+                collect_all_callees_stmts_legacy(else_body, self_name, out);
             }
             SirStmt::While { cond, body } => {
-                collect_all_callees_expr(cond, self_name, out);
-                collect_all_callees_stmts(body, self_name, out);
+                collect_all_callees_expr_legacy(cond, self_name, out);
+                collect_all_callees_stmts_legacy(body, self_name, out);
             }
             SirStmt::ForRange {
                 start, end, body, ..
             } => {
-                collect_all_callees_expr(start, self_name, out);
-                collect_all_callees_expr(end, self_name, out);
-                collect_all_callees_stmts(body, self_name, out);
+                collect_all_callees_expr_legacy(start, self_name, out);
+                collect_all_callees_expr_legacy(end, self_name, out);
+                collect_all_callees_stmts_legacy(body, self_name, out);
             }
             SirStmt::Switch {
                 scrut,
                 cases,
                 default_body,
             } => {
-                collect_all_callees_expr(scrut, self_name, out);
+                collect_all_callees_expr_legacy(scrut, self_name, out);
                 for (_, cb) in cases {
-                    collect_all_callees_stmts(cb, self_name, out);
+                    collect_all_callees_stmts_legacy(cb, self_name, out);
                 }
-                collect_all_callees_stmts(default_body, self_name, out);
+                collect_all_callees_stmts_legacy(default_body, self_name, out);
             }
             SirStmt::TailCallSelf { args } => {
                 if !out.contains(&self_name.to_string()) {
                     out.push(self_name.to_string());
                 }
                 for a in args {
-                    collect_all_callees_expr(a, self_name, out);
+                    collect_all_callees_expr_legacy(a, self_name, out);
                 }
             }
             SirStmt::CfgGraph { blocks, .. } => {
                 for b in blocks {
-                    collect_all_callees_stmts(&b.stmts, self_name, out);
+                    collect_all_callees_stmts_legacy(&b.stmts, self_name, out);
                     match &b.term {
                         SirCfgTerm::Branch { cond, .. } => {
-                            collect_all_callees_expr(cond, self_name, out);
+                            collect_all_callees_expr_legacy(cond, self_name, out);
                         }
                         SirCfgTerm::Return(Some(e)) => {
-                            collect_all_callees_expr(e, self_name, out);
+                            collect_all_callees_expr_legacy(e, self_name, out);
                         }
                         _ => {}
                     }
@@ -1474,27 +1734,85 @@ pub fn collect_all_callees_stmts(stmts: &[SirStmt], self_name: &str, out: &mut V
     }
 }
 
+/// Compatibility collector.  Its original infallible signature and behavior are
+/// retained for existing callers.  Use `collect_all_callees_stmts_with_budget`
+/// when the caller has an invocation budget or needs a fallible result.
+pub fn collect_all_callees_stmts(stmts: &[SirStmt], self_name: &str, out: &mut Vec<String>) {
+    collect_all_callees_stmts_legacy(stmts, self_name, out);
+}
+
+/// Collect callees with the caller's invocation budget.  Exhaustion is an
+/// error, never an empty/partial graph.  Newly appended entries are rolled back
+/// on every error so the caller's existing vector is left unchanged.
+pub fn collect_all_callees_stmts_with_budget(
+    stmts: &[SirStmt],
+    self_name: &str,
+    out: &mut Vec<String>,
+    budget: &InvocationBudget,
+) -> Result<(), Diagnostic> {
+    let original_len = out.len();
+    let result = collect_all_callees_stmts_impl(stmts, self_name, out, Span::new(0, 0), budget)
+        .and_then(|()| {
+            budget.ensure_ok().map_err(|error| {
+                budget.resource_diagnostic(Span::new(0, 0), &error)
+            })
+        });
+    if result.is_err() {
+        out.truncate(original_len);
+    }
+    result
+}
+
 /// Verifies all `irq_safe fn` declarations in `funcs` (`E0509`: no allocations, no syscalls/I/O,
 /// no thread spawning, transitive `irq_safe` callees, and zero direct/mutual recursion).
+///
+/// Compatibility entry point.  It owns one bounded budget for this standalone
+/// verification; composed compiler invocations must use the `_with_budget`
+/// form below so all functions and repeated cycle searches share one budget.
 pub fn verify_all_irq_safe_functions(
     funcs: &[SirFunc],
     irq_safe_names: &HashSet<String>,
 ) -> Result<(), Diagnostic> {
+    let budget = InvocationBudget::new();
+    verify_all_irq_safe_functions_with_budget(funcs, irq_safe_names, &budget)
+}
+
+/// Budgeted whole-program IRQ verification.  A resource failure is returned as
+/// `E0905` and remains sticky in the supplied invocation budget.
+pub fn verify_all_irq_safe_functions_with_budget(
+    funcs: &[SirFunc],
+    irq_safe_names: &HashSet<String>,
+    budget: &InvocationBudget,
+) -> Result<(), Diagnostic> {
+    let span = funcs.first().map(|f| f.span).unwrap_or_else(|| Span::new(0, 0));
+    let account = HwSafetyAccounting::new(budget, span);
+    budget.ensure_ok().map_err(|error| account.resource(error))?;
     if irq_safe_names.is_empty() {
         return Ok(());
     }
+    account.charge_work(funcs.len())?;
+
     let mut call_graph: HashMap<String, (Span, Vec<String>)> = HashMap::new();
+    // Charge the map's upper bound before collecting any entries.  Individual
+    // owned keys and callee vectors are charged by the collectors/inserts.
+    account.charge_allocation(funcs.len(), std::mem::size_of::<(String, (Span, Vec<String>))>())?;
     for f in funcs {
+        account.charge_work(1)?;
         if irq_safe_names.contains(&f.name) {
             let mut callees = Vec::new();
-            check_irq_stmts(&f.body, &f.name, f.span, irq_safe_names, &mut callees)?;
+            check_irq_stmts(&f.body, &f.name, f.span, irq_safe_names, &mut callees, budget)?;
+            account.charge_owned_string(&f.name)?;
+            account.charge_allocation(1, std::mem::size_of::<(String, (Span, Vec<String>))>())?;
             call_graph.insert(f.name.clone(), (f.span, callees));
         }
     }
 
     // Prove call subgraph of `irq_safe` functions is strictly acyclic (zero unbounded stack recursion!)
+    // Every start search uses the same budget; `Ok(None)` means no cycle, while
+    // `Err(E0905)` can never be converted into that result.
     for start_name in irq_safe_names {
-        if let Some(cycle) = find_call_cycle(start_name, &call_graph) {
+        account.charge_work(1)?;
+        if let Some(cycle) = find_call_cycle(start_name, &call_graph, budget)? {
             let span = call_graph
                 .get(start_name)
                 .map(|(sp, _)| *sp)
@@ -1514,51 +1832,96 @@ pub fn verify_all_irq_safe_functions(
             .with_fix("replace recursion with a bounded loop inside `irq_safe fn`"));
         }
     }
+    budget.ensure_ok().map_err(|error| account.resource(error))?;
     Ok(())
 }
 
 /// Iterative cycle finder for the `irq_safe` call graph. Non-recursive (avoids
 /// stack overflow on deep call chains) and O(V+E): colors nodes white/gray/black
 /// and detects a back edge to a gray node, returning the cycle path.
+///
+/// The outer `Result` is for resource exhaustion; the inner `Option` is only
+/// the ordinary “no cycle found” result.
 fn find_call_cycle(
     start: &str,
     graph: &HashMap<String, (Span, Vec<String>)>,
-) -> Option<Vec<String>> {
+    budget: &InvocationBudget,
+) -> Result<Option<Vec<String>>, Diagnostic> {
     struct Frame<'a> {
         callees: std::slice::Iter<'a, String>,
     }
+    let span = graph.get(start).map(|(span, _)| *span).unwrap_or_else(|| Span::new(0, 0));
+    let account = HwSafetyAccounting::new(budget, span);
+    let graph_work = graph.len().checked_add(1).ok_or_else(|| {
+        account.resource(BudgetError::overflow("call-graph work count overflow"))
+    })?;
+    account.charge_work(graph_work)?;
+    // Reserve/account for the color map, path and DFS worklist before their
+    // first allocation.  Owned strings are charged at each clone below.
+    account.charge_allocation(graph.len(), std::mem::size_of::<(String, u8)>())?;
+    account.charge_allocation(graph.len(), std::mem::size_of::<String>())?;
+    account.charge_allocation(graph.len(), std::mem::size_of::<Frame>())?;
+
     let mut color: HashMap<String, u8> = HashMap::new(); // 0=white, 1=gray, 2=black
     let mut path: Vec<String> = Vec::new(); // gray nodes on the current DFS path
     let Some((_, start_callees)) = graph.get(start) else {
-        return None;
+        return Ok(None);
     };
+    account.charge_owned_string(start)?;
+    account.charge_allocation(1, std::mem::size_of::<(String, u8)>())?;
     color.insert(start.to_string(), 1);
+    account.charge_vector_push(&mut path)?;
+    account.charge_owned_string(start)?;
     path.push(start.to_string());
-    let mut stack: Vec<Frame> = vec![Frame {
-        callees: start_callees.iter(),
-    }];
+    let mut stack: Vec<Frame> = Vec::new();
+    account.charge_vector_push(&mut stack)?;
+    stack.push(Frame { callees: start_callees.iter() });
     while let Some(frame) = stack.last_mut() {
+        account.charge_work(1)?;
         if let Some(next) = frame.callees.next() {
+            account.charge_owned_string(next)?;
             let next = next.clone();
+            account.charge_work(1)?;
             match color.get(&next).copied().unwrap_or(0) {
                 1 => {
                     // Back edge: `next` is already gray on the current path.
+                    account.charge_work(path.len())?;
                     if let Some(pos) = path.iter().position(|x| x == &next) {
+                        let cycle_len = (path.len() - pos)
+                            .checked_add(1)
+                            .ok_or_else(|| {
+                                account.resource(BudgetError::overflow("cycle path length overflow"))
+                            })?;
+                        account.charge_allocation(cycle_len, std::mem::size_of::<String>())?;
+                        for name in &path[pos..] {
+                            account.charge_owned_string(name)?;
+                        }
+                        account.charge_owned_string(&next)?;
                         let mut cyc = path[pos..].to_vec();
                         cyc.push(next.clone());
-                        return Some(cyc);
+                        return Ok(Some(cyc));
                     }
-                    return Some(vec![next.clone(), next.clone()]);
+                    account.charge_allocation(2, std::mem::size_of::<String>())?;
+                    account.charge_owned_string(&next)?;
+                    account.charge_owned_string(&next)?;
+                    return Ok(Some(vec![next.clone(), next.clone()]));
                 }
                 0 => {
+                    account.charge_owned_string(&next)?;
+                    account.charge_allocation(1, std::mem::size_of::<(String, u8)>())?;
                     color.insert(next.clone(), 1);
+                    account.charge_vector_push(&mut path)?;
+                    account.charge_owned_string(&next)?;
                     path.push(next.clone());
                     match graph.get(&next) {
                         Some((_, cs)) => {
+                            account.charge_vector_push(&mut stack)?;
                             stack.push(Frame { callees: cs.iter() });
                         }
                         None => {
                             // Dead end (not an irq_safe callee): no cycle through it.
+                            account.charge_owned_string(&next)?;
+                            account.charge_allocation(1, std::mem::size_of::<(String, u8)>())?;
                             color.insert(next.clone(), 2);
                             path.pop();
                         }
@@ -1568,21 +1931,44 @@ fn find_call_cycle(
             }
         } else {
             // Frame exhausted: mark black and backtrack.
-            color.insert(path.pop().unwrap_or_default(), 2);
+            account.charge_work(1)?;
+            let finished = path.pop().unwrap_or_default();
+            account.charge_allocation(1, std::mem::size_of::<(String, u8)>())?;
+            color.insert(finished, 2);
             stack.pop();
         }
     }
-    None
+    Ok(None)
 }
 
 /// Computes the exact worst-case stack byte bound for `target_fn` across the static call DAG
 /// (`@max_stack_bytes("fn")`), rejecting direct or mutual recursion with `E0510`!
+///
+/// Compatibility entry point for standalone callers.  It creates one bounded
+/// budget for this call; frontend/nested users must use the shared-budget form.
 pub fn compute_max_stack_bytes(
     funcs: &[SirFunc],
     target_fn: &str,
     target_os: TargetOs,
     span: Span,
 ) -> Result<i64, Diagnostic> {
+    let budget = InvocationBudget::new();
+    compute_max_stack_bytes_with_budget(funcs, target_fn, target_os, span, &budget)
+}
+
+/// Budgeted max-stack computation.  `budget` is shared by every DFS visit,
+/// nested callee collection, and register/frame allocation.  In particular,
+/// memo hits still pay for the visited function and cannot hide exhaustion.
+pub fn compute_max_stack_bytes_with_budget(
+    funcs: &[SirFunc],
+    target_fn: &str,
+    target_os: TargetOs,
+    span: Span,
+    budget: &InvocationBudget,
+) -> Result<i64, Diagnostic> {
+    let account = HwSafetyAccounting::new(budget, span);
+    account.charge_work(funcs.len())?;
+    account.charge_allocation(funcs.len(), std::mem::size_of::<(&str, &SirFunc)>())?;
     let fn_map: HashMap<&str, &SirFunc> = funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     if !fn_map.contains_key(target_fn) {
         return Err(Diagnostic::error(
@@ -1591,9 +1977,7 @@ pub fn compute_max_stack_bytes(
             span,
             "function not declared before `@max_stack_bytes`",
         )
-        .with_fix(format!(
-            "declare `fn {target_fn}(...)` above `@max_stack_bytes(\"{target_fn}\")`"
-        )));
+        .with_fix(format!("declare `fn {target_fn}(...)` above `@max_stack_bytes(\"{target_fn}\")`")));
     }
 
     fn dfs_stack<'a>(
@@ -1603,8 +1987,23 @@ pub fn compute_max_stack_bytes(
         visiting: &mut Vec<&'a str>,
         memo: &mut HashMap<&'a str, i64>,
         span: Span,
+        budget: &InvocationBudget,
     ) -> Result<i64, Diagnostic> {
+        let account = HwSafetyAccounting::new(budget, span);
+        // Charge the visit and recursion depth before cycle/memo lookups.  A
+        // memo hit therefore cannot turn repeated visited-function work into
+        // an unaccounted successful return after another search exhausted the
+        // invocation.
+        account.charge_work(1)?;
+        let _guard = account.enter_node()?;
+        account.charge_work(visiting.len())?;
         if let Some(pos) = visiting.iter().position(|x| *x == cur) {
+            let cycle_len = (visiting.len() - pos)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    account.resource(BudgetError::overflow("max-stack cycle length overflow"))
+                })?;
+            account.charge_allocation(cycle_len, std::mem::size_of::<&str>())?;
             let mut cyc: Vec<&str> = visiting[pos..].to_vec();
             cyc.push(cur);
             return Err(Diagnostic::error(
@@ -1621,14 +2020,26 @@ pub fn compute_max_stack_bytes(
             )
             .with_fix("refactor the recursive call cycle into an iterative loop"));
         }
-        if let Some(&cached) = memo.get(cur) {
-            return Ok(cached);
-        }
+        account.charge_work(1)?;
         let Some(&f) = fn_map.get(cur) else {
             return Ok(16);
         };
+        // Charge a complete visit even when a cached value is available.  The
+        // actual allocation/collection passes below are additionally charged
+        // when they run; this upper-bound visit charge covers repeated work.
+        let visit_work = f.body.len().checked_add(f.locals.len()).ok_or_else(|| {
+            account.resource(BudgetError::overflow("max-stack visit work overflow"))
+        })?;
+        account.charge_work(visit_work)?;
+        account.charge_allocation(f.locals.len(), std::mem::size_of::<crate::ast::LocalSlot>())?;
+        account.charge_work(1)?;
+        if let Some(&cached) = memo.get(cur) {
+            return Ok(cached);
+        }
 
-        let plan = allocate_registers_and_frame(f, target_os);
+        // The regalloc API uses the same shared invocation handle; cloning is
+        // not a reset and is unnecessary for this `&self` accounting API.
+        let plan = allocate_registers_and_frame_with_budget(f, target_os, budget)?;
         // Hardware ABI frame contribution:
         // `call` pushes 8B return address + `push rbp` (8B) + callee-saved GPRs (`8B * N`) + `frame_bytes`
         let saved_regs_bytes = (plan.used_callee_saved.len() as i64) * 8;
@@ -1640,26 +2051,368 @@ pub fn compute_max_stack_bytes(
         let own_bytes = rbp_and_ret + saved_regs_bytes + i64::from(plan.frame_bytes);
 
         let mut callees = Vec::new();
-        collect_all_callees_stmts(&f.body, &f.name, &mut callees);
+        collect_all_callees_stmts_impl(&f.body, &f.name, &mut callees, span, budget)?;
 
+        account.charge_vector_push(visiting)?;
         visiting.push(cur);
+        account.charge_work(callees.len())?;
         let mut max_callee = 0i64;
         for c in &callees {
+            account.charge_work(1)?;
             if let Some((&ck, _)) = fn_map.get_key_value(c.as_str()) {
-                let cb = dfs_stack(ck, fn_map, target_os, visiting, memo, span)?;
+                let cb = dfs_stack(ck, fn_map, target_os, visiting, memo, span, budget)?;
                 if cb > max_callee {
                     max_callee = cb;
                 }
             }
         }
+        account.charge_work(1)?;
         visiting.pop();
 
-        let total = own_bytes + max_callee;
+        let total = own_bytes.checked_add(max_callee).ok_or_else(|| {
+            account.resource(BudgetError::overflow("max-stack byte total overflow"))
+        })?;
+        account.charge_allocation(1, std::mem::size_of::<(&str, i64)>())?;
         memo.insert(cur, total);
         Ok(total)
     }
 
     let mut visiting = Vec::new();
     let mut memo = HashMap::new();
-    dfs_stack(target_fn, &fn_map, target_os, &mut visiting, &mut memo, span)
+    account.charge_vector_push(&mut visiting)?;
+    account.charge_allocation(funcs.len(), std::mem::size_of::<(&str, i64)>())?;
+    let result = dfs_stack(target_fn, &fn_map, target_os, &mut visiting, &mut memo, span, budget)?;
+    budget.ensure_ok().map_err(|error| account.resource(error))?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod r19_r20_budget_tests {
+    use super::*;
+    use crate::input_budgets::{BudgetErrorKind, InvocationBudgetLimits};
+
+    fn function(name: &str, callee: Option<&str>) -> SirFunc {
+        let expr = match callee {
+            Some(callee) => SirExpr::Call {
+                func_name: callee.into(),
+                args: vec![],
+            },
+            None => SirExpr::Int(0),
+        };
+        SirFunc {
+            name: name.into(),
+            params: vec![],
+            ret_ty: Type::int(),
+            is_pure: false,
+            is_async: false,
+            locals: vec![],
+            body: vec![SirStmt::Return(Some(expr))],
+            span: Span::new(0, 1),
+        }
+    }
+
+    #[test]
+    fn collector_exhaustion_is_not_an_empty_graph() {
+        let funcs = vec![function("a", Some("b")), function("b", None)];
+        let mut out = Vec::new();
+        let budget = InvocationBudget::new();
+        collect_all_callees_stmts_with_budget(&funcs[0].body, "a", &mut out, &budget).unwrap();
+        assert_eq!(out, vec!["b".to_string()]);
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut out = vec!["existing".to_string()];
+        let original = out.clone();
+        let error = collect_all_callees_stmts_with_budget(&funcs[0].body, "a", &mut out, &budget)
+            .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(out, original, "exhaustion must not leave a partial call graph");
+        assert_eq!(budget.failure().unwrap().kind, BudgetErrorKind::CtfeWork);
+    }
+
+    #[test]
+    fn irq_verifier_distinguishes_cycles_from_exhaustion() {
+        let acyclic = vec![function("a", Some("b")), function("b", None)];
+        let names = HashSet::from(["a".to_string(), "b".to_string()]);
+        let budget = InvocationBudget::new();
+        verify_all_irq_safe_functions_with_budget(&acyclic, &names, &budget).unwrap();
+
+        let cyclic = vec![function("a", Some("b")), function("b", Some("a"))];
+        let budget = InvocationBudget::new();
+        let error = verify_all_irq_safe_functions_with_budget(&cyclic, &names, &budget)
+            .unwrap_err();
+        assert_eq!(error.code, "E0509");
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = verify_all_irq_safe_functions_with_budget(&acyclic, &names, &budget)
+            .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(budget.failure().is_some());
+    }
+
+    #[test]
+    fn repeated_cycle_searches_share_one_budget() {
+        let graph = HashMap::from([
+            ("a".to_string(), (Span::new(0, 1), vec!["b".to_string()])),
+            ("b".to_string(), (Span::new(0, 1), vec![])),
+        ]);
+        let measured = InvocationBudget::new();
+        assert_eq!(find_call_cycle("a", &graph, &measured).unwrap(), None);
+        let one_search_work = measured.snapshot().6;
+        assert!(one_search_work > 0);
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = one_search_work;
+        let budget = InvocationBudget::with_limits(limits);
+        assert_eq!(find_call_cycle("a", &graph, &budget).unwrap(), None);
+        let error = find_call_cycle("a", &graph, &budget).unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(budget.failure().is_some());
+    }
+
+    #[test]
+    fn max_stack_memo_visits_are_charged_and_sticky() {
+        fn outer(repeated_leaf: bool) -> SirFunc {
+            let call = || SirExpr::Call {
+                func_name: "leaf".into(),
+                args: vec![],
+            };
+            let rhs = if repeated_leaf { call() } else { SirExpr::Int(0) };
+            let mut func = function("outer", Some("leaf"));
+            func.body = vec![SirStmt::Return(Some(SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(call()),
+                rhs: Box::new(rhs),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::full_i64(),
+            }))];
+            func
+        }
+        let leaf = function("leaf", None);
+        let other = function("other", Some("leaf"));
+        let single = vec![leaf.clone(), outer(false), other.clone()];
+        let repeated = vec![leaf, outer(true), other];
+        let span = Span::new(0, 1);
+        let legacy = compute_max_stack_bytes(&single, "outer", TargetOs::LinuxX86_64, span).unwrap();
+        let budget = InvocationBudget::new();
+        let budgeted = compute_max_stack_bytes_with_budget(
+            &single,
+            "outer",
+            TargetOs::LinuxX86_64,
+            span,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(legacy, budgeted);
+        let single_budget = InvocationBudget::new();
+        compute_max_stack_bytes_with_budget(
+            &single,
+            "outer",
+            TargetOs::LinuxX86_64,
+            span,
+            &single_budget,
+        )
+        .unwrap();
+        let repeated_budget = InvocationBudget::new();
+        compute_max_stack_bytes_with_budget(
+            &repeated,
+            "outer",
+            TargetOs::LinuxX86_64,
+            span,
+            &repeated_budget,
+        )
+        .unwrap();
+        assert!(repeated_budget.snapshot().6 > single_budget.snapshot().6);
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = compute_max_stack_bytes_with_budget(
+            &repeated,
+            "outer",
+            TargetOs::LinuxX86_64,
+            span,
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        let first = budget.failure().unwrap();
+        let error = compute_max_stack_bytes_with_budget(
+            &repeated,
+            "outer",
+            TargetOs::LinuxX86_64,
+            span,
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.failure(), Some(first));
+    }
+
+    #[test]
+    fn max_stack_dfs_depth_exact_boundary() {
+        let mut funcs = Vec::new();
+        for index in 0..4 {
+            let next = (index + 1 < 4).then(|| format!("f{}", index + 1));
+            funcs.push(function(&format!("f{index}"), next.as_deref()));
+        }
+        let span = Span::new(0, 1);
+        let mut exact_depth = None;
+        for candidate in 1..=32 {
+            let mut limits = InvocationBudgetLimits::default();
+            limits.nesting_depth = candidate;
+            let budget = InvocationBudget::with_limits(limits);
+            if compute_max_stack_bytes_with_budget(
+                &funcs,
+                "f0",
+                TargetOs::LinuxX86_64,
+                span,
+                &budget,
+            )
+            .is_ok()
+            {
+                exact_depth = Some(candidate);
+                break;
+            }
+        }
+        let exact_depth = exact_depth.expect("fixture must have a finite DFS depth bound");
+        assert!(exact_depth > 1);
+        for (delta, should_pass) in [(-1, false), (0, true), (1, true)] {
+            let mut limits = InvocationBudgetLimits::default();
+            limits.nesting_depth = (exact_depth as isize + delta) as usize;
+            let budget = InvocationBudget::with_limits(limits);
+            let result = compute_max_stack_bytes_with_budget(
+                &funcs,
+                "f0",
+                TargetOs::LinuxX86_64,
+                span,
+                &budget,
+            );
+            assert_eq!(result.is_ok(), should_pass, "depth delta {delta}");
+            if !should_pass {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+                );
+            }
+        }
+    }
+    fn limits_for_snapshot(
+        snapshot: (u64, u64, u64, usize, usize, usize, usize, u64),
+        kind: &str,
+        delta: isize,
+    ) -> InvocationBudgetLimits {
+        let mut limits = InvocationBudgetLimits::default();
+        match kind {
+            "nodes" => limits.ast_nodes = (snapshot.4 as i128 + delta as i128) as usize,
+            "work" => limits.ctfe_work = (snapshot.6 as i128 + delta as i128) as usize,
+            "allocation" => {
+                limits.allocation_bytes = (snapshot.7 as i128 + delta as i128) as u64
+            }
+            _ => unreachable!(),
+        }
+        limits
+    }
+
+    #[test]
+    fn collector_node_work_and_allocation_exact_boundaries() {
+        let funcs = vec![function("a", Some("b")), function("b", None)];
+        let measured = InvocationBudget::new();
+        let mut measured_out = vec!["existing".to_string()];
+        collect_all_callees_stmts_with_budget(
+            &funcs[0].body,
+            "a",
+            &mut measured_out,
+            &measured,
+        )
+        .unwrap();
+        let snapshot = measured.snapshot();
+        for kind in ["nodes", "work", "allocation"] {
+            for delta in [-1, 0, 1] {
+                let budget = InvocationBudget::with_limits(limits_for_snapshot(
+                    snapshot, kind, delta,
+                ));
+                let mut out = vec!["existing".to_string()];
+                let original = out.clone();
+                let result = collect_all_callees_stmts_with_budget(
+                    &funcs[0].body,
+                    "a",
+                    &mut out,
+                    &budget,
+                );
+                if delta < 0 {
+                    assert_eq!(
+                        result.unwrap_err().code,
+                        crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE,
+                        "{kind} delta {delta}"
+                    );
+                    assert_eq!(out, original);
+                } else {
+                    result.unwrap();
+                    assert_eq!(out, measured_out, "{kind} delta {delta}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn irq_whole_program_node_work_and_allocation_exact_boundaries() {
+        let funcs = vec![
+            function("a", Some("b")),
+            function("b", Some("leaf")),
+            function("leaf", None),
+        ];
+        let names = HashSet::from([
+            "a".to_string(),
+            "b".to_string(),
+            "leaf".to_string(),
+        ]);
+        let measured = InvocationBudget::new();
+        verify_all_irq_safe_functions_with_budget(&funcs, &names, &measured).unwrap();
+        let snapshot = measured.snapshot();
+        for kind in ["nodes", "work", "allocation"] {
+            for delta in [-1, 0, 1] {
+                let budget = InvocationBudget::with_limits(limits_for_snapshot(
+                    snapshot, kind, delta,
+                ));
+                let result = verify_all_irq_safe_functions_with_budget(&funcs, &names, &budget);
+                if delta < 0 {
+                    assert_eq!(
+                        result.unwrap_err().code,
+                        crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE,
+                        "{kind} delta {delta}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deep_call_chain_stops_at_shared_depth_limit() {
+        let funcs: Vec<SirFunc> = (0..2048)
+            .map(|index| {
+                let next = (index + 1 < 2048).then(|| format!("f{}", index + 1));
+                function(&format!("f{index}"), next.as_deref())
+            })
+            .collect();
+        let mut limits = InvocationBudgetLimits::default();
+        limits.nesting_depth = 16;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = compute_max_stack_bytes_with_budget(
+            &funcs,
+            "f0",
+            TargetOs::LinuxX86_64,
+            Span::new(0, 1),
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(budget.failure().is_some());
+    }
+
 }
