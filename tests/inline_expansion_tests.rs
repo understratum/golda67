@@ -196,9 +196,12 @@ fn callee_form_forgeries_denied() {
     );
     assert_eq!(verdict(&w), WitnessVerdict::Deny(WD_P));
 
-    // (b) impure snapshot, otherwise valid strict expansion.
+    // (b) snapshot flags every site rejects: impure (superopt
+    // kernel condition) AND async (whole_prog registry condition),
+    // otherwise valid strict expansion.
     let mut imp = inc_snap();
     imp.is_pure = false;
+    imp.is_async = true;
     let div = bin(BinOp::Div, int(10), var(9));
     let w = witness(
         assign(0, call("f", vec![div.clone()])),

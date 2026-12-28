@@ -4694,10 +4694,14 @@ fn cf_terminal_expr(snap: &SirFunc) -> Option<SirExpr> {
 }
 
 /// Snapshot-side registry exclusions the checker re-derives for
-/// the whole_prog interpretations (async, purity, shared
-/// addresses, multi-qword parameters).
+/// the whole_prog interpretations (async, shared addresses,
+/// multi-qword parameters) — exactly the site's registration
+/// filters in `whole_prog::run_whole_program_opt`. Purity is NOT
+/// a site condition there (an impure callee inlines at the site;
+/// the droppable gate on the materialized segment is what guards
+/// effect relocation), so it is not checked here either.
 fn cf_wp_snapshot_ok(snap: &SirFunc) -> bool {
-    if snap.is_async || !snap.is_pure {
+    if snap.is_async {
         return false;
     }
     if crate::sir_verify::has_shared_addresses(snap) {
@@ -4856,13 +4860,53 @@ fn cf_seg_init(seg: &[SirStmt], i: usize) -> Option<&SirExpr> {
 /// Position obligation shared by all interpretations: at a
 /// non-strict occurrence every prelude let's initializer evaluates
 /// ahead of the enclosing statement, so each must be `droppable`.
+/// C7-local droppable: the shared `droppable` denies every
+/// Div/Rem/SafeDiv; a division by a nonzero constant (≠ -1, whose
+/// idiv overflows on INT_MIN) cannot trap, so it stays droppable
+/// here. Divisions by variables keep the shared DroppedTrap deny.
+fn cf_droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
+    if let SirExpr::Binary { op, lhs, rhs, .. } = e {
+        if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) {
+            if let SirExpr::Int(k) = rhs.as_ref() {
+                if *k != 0 && *k != -1 {
+                    cf_droppable(lhs)?;
+                    return cf_droppable(rhs);
+                }
+            }
+            return Err(WD::DroppedTrap);
+        }
+    }
+    // Recurse through the shared predicate's droppable shapes so
+    // nested const-divisions are seen (shared droppable alone
+    // would stop at the inner Div).
+    match e {
+        SirExpr::Binary { lhs, rhs, .. } => {
+            cf_droppable(lhs)?;
+            cf_droppable(rhs)
+        }
+        SirExpr::Unary { expr, .. } => cf_droppable(expr),
+        SirExpr::Select { cond, then_val, else_val } => {
+            cf_droppable(cond)?;
+            cf_droppable(then_val)?;
+            cf_droppable(else_val)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                cf_droppable(b)?;
+            }
+            cf_droppable(index)
+        }
+        _ => droppable(e),
+    }
+}
+
 fn cf_droppable_gate(seg: &[SirStmt], strict: bool) -> CfTry {
     if strict {
         return CfTry::Ok;
     }
     for st in seg {
         if let SirStmt::Let { init, .. } = st {
-            if let Err(d) = droppable(init) {
+            if let Err(d) = cf_droppable(init) {
                 return CfTry::Dropped(d);
             }
         }
@@ -5158,7 +5202,9 @@ pub fn admit_inline_expansion(
             report.p7_admitted += 1;
             true
         }
-        WitnessVerdict::Deny(_) => false,
+        WitnessVerdict::Deny(_) => {
+            false
+        }
     }
 }
 
