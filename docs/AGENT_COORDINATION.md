@@ -1133,3 +1133,12 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   координатором (d8d3767). Следующий пакет агента 2: P5 design
   (incremental==full: transactional deltas vs принятый fallback,
   adversarial corpus-план, блокеры P2–P4), код — только после гейта.
+- 2026-12-27: агент 3 реализовал Phase 4b локально (checked owned
+  alloc/clone, lexer token/cursor/clone пути, budgeted regex/
+  perfect-hash, sticky E0905; differential vs f23792b байт-в-байт
+  incl. regex helper sources). Focused-гейты зелёные: budget 53/53,
+  lib 204/204, compiler 146/146, lexer 3/3; полный workspace прогон
+  упёрся в 1800s timeout в linux_alloc_time_stage10_tests — НЕ
+  заявлен как pass. Изменения НЕ закоммичены (риск потери при
+  сбросе песочницы): агенту 3 приказано немедленно синк с main
+  d8d3767, коммит только Phase 4b файлов, push, PR сам.
