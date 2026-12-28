@@ -887,6 +887,12 @@ pub struct GroupSchema {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SRET_REF_FAMILIES: &[&str] = &["SretBorrow", "SretStore", "SharedBorrow", "SharedRead"];
 
+/// Members of the fat-pointer group (P1 slice: Fat). Pure, no lowering gap:
+/// `FatPtrRawPtr` / `FatPtrRawLen` read a `str`/slice/ref word, `FatPtrMake` builds one.
+/// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const FAT_PTR_FAMILIES: &[&str] = &["FatPtrRawPtr", "FatPtrRawLen", "FatPtrMake"];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
 /// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
@@ -944,6 +950,10 @@ impl StdFn {
             ArraySum | ArrayMin | ArrayMax => mk(Arity::Exact(1), &[A::ArrayOrSlice], R::Int, false, false),
             ArraySort | ArrayReverse => mk(Arity::Exact(1), &[A::Array], R::Void, true, false),
             DotProduct => mk(Arity::Exact(2), &[A::Array, A::Array], R::Int, false, false),
+            // Fat-pointer family (P1 Fat slice). Pure; x86-64 native; lowered on AArch64/RISC-V
+            // (`codegen_*` arms). Operand kinds match `signature()`, so no verifier change.
+            FatPtrRawPtr | FatPtrRawLen => mk(Arity::Exact(1), &[A::FatPtr], R::Int, false, true),
+            FatPtrMake => mk(Arity::Exact(2), &[A::Int, A::Int], R::Fat, false, true),
             // Sret/Ref family (P1 phase 5). SretStore writes its nominal target (operand 0).
             // SretBorrow lowers on AArch64/RISC-V (codegen arms exist); SharedBorrow and
             // SharedRead have no cross-target arm, so they are explicit E0902 there.
@@ -1002,7 +1012,7 @@ mod str_slice_array_schema_tests {
 
     #[test]
     fn every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema() {
-        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES) {
+        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES).chain(FAT_PTR_FAMILIES) {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
                 "family {name} has no variant in ALL"
@@ -1011,7 +1021,9 @@ mod str_slice_array_schema_tests {
         let mut covered = 0usize;
         for &func in ALL {
             let fam = family(func);
-            let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&fam.as_str()) || SRET_REF_FAMILIES.contains(&fam.as_str());
+            let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&fam.as_str())
+                || SRET_REF_FAMILIES.contains(&fam.as_str())
+                || FAT_PTR_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -1021,7 +1033,7 @@ mod str_slice_array_schema_tests {
                 covered += 1;
             }
         }
-        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len());
+        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len() + FAT_PTR_FAMILIES.len());
     }
 
     #[test]
@@ -1055,6 +1067,9 @@ mod str_slice_array_schema_tests {
         // AArch64 lowers SliceFromArray and SliceGet(8-byte); RISC-V lowers SliceGet(8-byte)
         // and SliceFromArray only with local array storage (checked at SIR level in tests).
         // Sret pair (P1 phase 5): arms exist in codegen_aarch64.rs and codegen_riscv64.rs.
+        // Fat family (P1 Fat slice): emitted on AArch64 (codegen_aarch64.rs, FatPtr* arms) and
+        // RISC-V (codegen_riscv64.rs, FatPtr* arms); marking them cross-target keeps the
+        // verifier's member gate silent, which is the behaviour they had before the schema.
         // SharedBorrow/SharedRead have no cross-target arm.
         for &func in ALL {
             let Some(s) = func.group_schema() else { continue };
@@ -1064,6 +1079,9 @@ mod str_slice_array_schema_tests {
                     | StdFn::SliceGet { elem_size: 8, .. }
                     | StdFn::SretBorrow
                     | StdFn::SretStore { .. }
+                    | StdFn::FatPtrRawPtr
+                    | StdFn::FatPtrRawLen
+                    | StdFn::FatPtrMake
             );
             assert_eq!(s.cross_target, expected, "{func:?}");
         }

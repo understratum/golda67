@@ -87,6 +87,13 @@ writes, Call kills) into trust.rs helpers + a `WindowFrame` view
 Est. **8–10 h** to generalize + 3–5 h per consumer. Recommended before
 C14, then C8/C11/C16.
 
+**Status (S16 implemented, F4-lite):** `WindowFrame` built in
+trust.rs (slot writes incl. ForRange iter slots, mem-base writes
+incl. FieldAssign bases + SimdVecLoop dst, call kills);
+load_forwarding's stmt_interferes reimplemented over it,
+verdict-identical on the corpus. First consumer: C14. C8/C11/C16
+follow; full F4 witness form unbuilt.
+
 ### F5. Magic-triple verifier
 
 See C2. Est. inside C2.
@@ -366,6 +373,16 @@ them unconditionally (**latent**: spurious trap/effect reorder under
 non-strict position; Verdict: real, narrow).
 Est. **8–12 h**. Slice S15.
 
+**Status (S15 implemented):** the superopt site above turned out
+dead (tiers.rs passes prior_funcs=&[]); the live site is
+whole_prog.rs (expr/block registries). Implemented per
+coordinator decision A: superopt wiring kept as stage-1,
+whole_prog gated via snapshot registries + events/rollback;
+checker mirrors site registration filters exactly (purity not
+checked); CfgGraph terms remain an ungated documented residual.
+See the S15 addenda in p7_ungated_inventory.md /
+p7_whitelist_audit.md.
+
 ### C8. GVN scalar steps (copy-alias 1b, available-expr 2)
 
 Sites: `ssa_opt.rs:1508` (copy_alias → `Var(src)`), `:1524`
@@ -519,6 +536,14 @@ but execution repeats the read — substitution still sound *iff* init is
 loop-invariant over the window: deps/write conditions cover it; pin with
 a nested-loop case either way).
 Est. **6–9 h** (incl. F4-lite). Slice S22.
+
+**Status (S16 implemented):** `single_use_forward` StmtRule in
+trust.rs over the F4-lite WindowFrame; checker recounts,
+interference (incl. use-stmt execution-order prefix) and
+complete substitution; hard-deny any policy via
+admit_single_use_forward; wired at forward_single_use_lets
+(deny keeps the Let). Loop-nested use pinned as deny. See the
+S16 addenda in p7_ungated_inventory.md / p7_whitelist_audit.md.
 
 ### C15. Codegen-prep annotation + reassociation (rescan find)
 
