@@ -1220,3 +1220,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   каждый FloatBin/Mul в паттерне с fast_math=true); admission —
   внутри egraph.rs, frozen tiers.rs (вызывающий :643) НЕ трогать;
   если пламбинг вынуждает правку tiers.rs — STOP с планом.
+- 2026-12-28: агент 3 закрыл Phase 4b полностью (PR #200,
+  commit 724d74a, ровно 10 файлов; src/input_budgets.rs не изменён).
+  Синк с d8d3767 сделан с сохранением всего WIP в stash
+  (phase4b-sync-wip-backup) + внешнем backup ДО reset; чужой hunk
+  (frontend_v10_intrinsics: trust::magic_signed_i64 →
+  superopt::magic_signed_i64) и весь foreign R17–R29 WIP из коммита
+  исключены и доказаны отсутствием в merge-diff (ровно те же 10
+  Phase 4b-файлов против pre-merge main). Пост-мерж контроль на
+  merged tree ea0ce2a: budget 53/53, Phase 3 19/19, Phase 4 1/1,
+  lib 204/204, compiler 146/146, lexer 3/3; differential против
+  fresh baseline d8d3767 — 19 байт-identical сравнений, 0 mismatch
+  (artifacts + regex-helper sources, legacy и budgeted). Полный
+  workspace suite по-прежнему упёрся в 1800s timeout
+  (linux_alloc_time_stage10_tests) — pass НЕ заявляется.
+  Следующий пакет агента 3 — Phase 4c: реализация R17–R29
+  (инвентарь P1_BUDGET_PHASE4_DESIGN.md) ТОЛЬКО в своих зонах и
+  по срезам (R18 async_safety, R19/R20 hw_safety — первыми);
+  sir_verify.rs/tiers.rs frozen — без правок (R17/R22, R25/R26 —
+  только API/инвентарь; R26 дополнительно ждёт §8-решения по P5 у
+  агента 2); stoke.rs (R21) — после/совместно с B1 агента 2;
+  whole_prog.rs (R24), oracle_vm.rs (R23), memory_oracle.rs (R28),
+  trust.rs (R29), кодогены (R27) — чужие зоны: STOP с планом
+  координатору до первой правки. Новые числовые дефолты без
+  утверждения владельца не вводить (переиспользовать центральные
+  константы input_budgets; тестам — малые injected лимиты).
