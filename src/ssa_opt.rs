@@ -2323,7 +2323,7 @@ fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_view: &S
             other => out.push(other),
         }
     }
-    forward_single_use_lets(out, report)
+    forward_single_use_lets(out, report, func_view)
 }
 
 fn is_pure_scalar_forwardable(e: &SirExpr) -> bool {
@@ -2590,7 +2590,11 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
     }
 }
 
-fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+fn forward_single_use_lets(
+    mut stmts: Vec<SirStmt>,
+    report: &mut SuperoptReport,
+    func_view: &SirFunc,
+) -> Vec<SirStmt> {
     let mut i = 0;
     while i < stmts.len() {
         let candidate = match &stmts[i] {
@@ -2627,10 +2631,29 @@ fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport)
                         let target_idx = i + 1 + rel_use;
                         let mut trial = stmts[target_idx].clone();
                         if subst_slot_in_stmt_nonloop(&mut trial, slot, &init)&&count_slot_reads_stmt(&trial,slot)==0 {
-                            stmts[target_idx] = trial;
-                            stmts.remove(i);
-                            report.dce_eliminations += 1;
-                            continue;
+                            // S16/C14 gate: the single_use_forward
+                            // checker re-derives the whole window
+                            // (recount, interference, substitution)
+                            // before any mutation; deny keeps the
+                            // Let and applies nothing.
+                            let mut before_w = Vec::with_capacity(rel_use + 2);
+                            before_w.push(stmts[i].clone());
+                            before_w.extend(rest[..rel_use].iter().cloned());
+                            before_w.push(stmts[target_idx].clone());
+                            let mut after_w: Vec<SirStmt> = before_w[1..].to_vec();
+                            *after_w.last_mut().expect("window has a use stmt") = trial.clone();
+                            let witness = crate::trust::StmtWitness {
+                                rule: "single_use_forward".to_string(),
+                                before: before_w,
+                                after: after_w,
+                                callee: None,
+                            };
+                            if crate::trust::admit_single_use_forward(&witness, func_view, report) {
+                                stmts[target_idx] = trial;
+                                stmts.remove(i);
+                                report.dce_eliminations += 1;
+                                continue;
+                            }
                         }
                     }
                 }

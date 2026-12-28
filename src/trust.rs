@@ -5868,7 +5868,7 @@ fn cf14_subst_stmt(
         }
         SirStmt::If { cond, then_body, else_body } => {
             let cond = sub(cond)?;
-            let mut subst_body = |body: &[SirStmt]| -> Option<Vec<SirStmt>> {
+            let subst_body = |body: &[SirStmt]| -> Option<Vec<SirStmt>> {
                 body.iter().map(|x| cf14_subst_stmt(x, target, repl)).collect()
             };
             Some(SirStmt::If {
@@ -5909,14 +5909,8 @@ fn check_single_use_forward(w: &StmtWitness) -> WitnessVerdict {
         return deny(WD::PatternMismatch);
     };
     let (s, init) = (*s, init);
-    if !cf14_pure_scalar_forwardable(init) {
-        return deny(WD::PatternMismatch);
-    }
     let mut deps = std::collections::HashSet::new();
     collect_expr_var_reads(init, &mut deps);
-    if deps.contains(&s) {
-        return deny(WD::PatternMismatch);
-    }
     let mut load_bases = std::collections::HashSet::new();
     cf14_load_bases(init, &mut load_bases);
     let init_has_loads = !load_bases.is_empty();
@@ -5962,6 +5956,13 @@ fn check_single_use_forward(w: &StmtWitness) -> WitnessVerdict {
         || (init_has_loads && prefix.call)
     {
         return deny(WD::DroppedEffect);
+    }
+    // Eligibility mirror (the site's pure-scalar init shape and
+    // no-self-read condition), evaluated after the interference
+    // rules so effect-class violations report as DroppedEffect
+    // even on forged load-carrying inits; either way it denies.
+    if !cf14_pure_scalar_forwardable(init) || deps.contains(&s) {
+        return deny(WD::PatternMismatch);
     }
     // The checker performs the substitution itself and compares.
     let Some(substituted) = cf14_subst_stmt(use_stmt, s, init) else {
