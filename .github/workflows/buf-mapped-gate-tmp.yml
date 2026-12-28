@@ -32,8 +32,10 @@ jobs:
           cat gate-logs/lib.rc
       - name: lib diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         run: |
+          set +e
           rc=$(cat gate-logs/lib.rc 2>/dev/null || echo missing)
           echo "::notice title=lib::RC=$rc"
           grep -E "^test result|FAILED|panicked at" gate-logs/lib.log | head -5 | while IFS= read -r l; do echo "::notice title=lib::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
@@ -51,8 +53,10 @@ jobs:
           cat gate-logs/focused.rc
       - name: focused diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         run: |
+          set +e
           rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing)
           echo "::notice title=focused::RC=$rc"
           grep -E "test result|targets? failed" gate-logs/focused.log | head -6 | while IFS= read -r l; do echo "::notice title=focused::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
@@ -73,8 +77,10 @@ jobs:
           cat gate-logs/compiler_tests.rc
       - name: compiler_tests diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         run: |
+          set +e
           rc=$(cat gate-logs/compiler_tests.rc 2>/dev/null || echo missing)
           echo "::notice title=compiler_tests::RC=$rc"
           grep -E "test result|targets? failed" gate-logs/compiler_tests.log | head -6 | while IFS= read -r l; do echo "::notice title=compiler_tests::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
@@ -95,8 +101,10 @@ jobs:
           cat gate-logs/full.rc
       - name: full diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         run: |
+          set +e
           rc=$(cat gate-logs/full.rc 2>/dev/null || echo missing)
           echo "::notice title=full::RC=$rc"
           grep -E "^test result: FAILED|targets? failed" gate-logs/full.log | head -10 | while IFS= read -r l; do echo "::notice title=full::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
