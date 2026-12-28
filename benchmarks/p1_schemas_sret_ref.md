@@ -43,8 +43,15 @@ Covered before the Fat slice (main `d8d3767`, recounted before start): **51 of 3
 Covered after the Fat slice: **54 of 385**.
 
 Fat slice: `FatPtrRawPtr`/`FatPtrRawLen` = `Exact(1)`, `[FatPtr] -> Int`; `FatPtrMake` = `Exact(2)`,
-`[Int, Int] -> Fat`. Operand kinds and result equal `signature()`. Both cross-target and x86-native.
+`[Int, Int] -> Fat`. Operand kinds and result equal `signature()`. x86-native; not cross-target (absent from `page_sir_supported`, so AArch64/RISC-V reject them with a named E0902).
 No verifier logic changed; tests in `tests/fat_ptr_schema_tests.rs`.
+
+Correction (P1 Fat contract, after #210): #210 set `cross_target = true` for the Fat members,
+based on codegen arms found by grep. The verifier's `page_sir_supported` list (sir_verify.rs,
+`verify_target`, non-x86 branch) does not admit `FatPtr*`, so AArch64/RISC-V rejected them with
+E0902 "unsupported SIR expression" before and after #210. The corrected schema sets
+`cross_target = false`; the member gate now reports the same E0902 by name. Verdict unchanged.
+The `cross_target_members_are_exactly_the_lowered_ones` expectation is back to the four original members.
 
 ## Known gaps (stated plainly)
 
