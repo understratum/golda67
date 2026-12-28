@@ -1660,3 +1660,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   идёт S19. Следующий срез агента 4: S19 — C3 Kernighan popcnt
   collapse (kernighan_popcnt StmtRule: cond/body re-derivation,
   точные формы clear-lowest-bit и increment, len==2, c≠x).
+- 2026-12-28: агент 2 сдал B2 PR #217 (head 8194234, 2 файла:
+  tests/p5_incremental_corpus_tests.rs + benchmarks/
+  p5_b2_corpus_report.md; src не менялся). Гейты на финальном
+  head повторены (база e5e58af/2a24c80, старые цифры не
+  переиспользованы): матрица 256 = 204 байтовых + 52 одинаковых
+  диагностики; замеры N=5 медиана 11889 мс (2 CPU Xeon, rustc
+  1.101.0); полный сьют 2707 passed/0 failed/2 ignored
+  (FULL_EXIT=0); unwind I-21 зафиксирован FAIL под --ignored
+  (None vs Some(19), trust.rs:429) — в обычном прогоне #[ignore]
+  со ссылкой на I-21/B4. Eager/lazy: валидного шаблона нет,
+  order_rev=E0012 в покрытие НЕ засчитан, гэп объявлен в отчёте —
+  принято честно. Координатор сверил состав (2 файла), чеки 6/6
+  pass вживую; PR #217 СМЕРЖЕН (1cbc332). B2 ЗАКРЫТ — корпусная
+  страховочная сетка для B1 готова. Попутно в main лёг PR #216
+  агента 4 (ветка arena/b63f25e4; отчёт агента у владельца —
+  координатор зафиксирует по получении). Следующий шаг агента 2:
+  B1 с ветки от свежего main — сначала tiers.rs H0–H6 с receipt
+  механического гейта, затем fut-cache I-10/I-11+I-13/I-14/I-15
+  (frontend.rs, только fut-области), stoke I-7/I-8, тестовые швы
+  futamura/stoke; гейт — B2-корпус байт-в-байт на B1-head.
