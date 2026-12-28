@@ -1,0 +1,59 @@
+name: windows-process
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  process-native:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select complete Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run native windows process test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tmp_bench/windows_process | Out-Null
+
+          cargo test --test windows_process_tests native_windows_executes_process_images_and_compares_exit_codes -- --exact --nocapture 2>&1 | Tee-Object -FilePath tmp_bench/windows_process/test-stdout.txt
+
+          exit $LASTEXITCODE
+      - name: Comment failure tail on PR
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tailFile = 'tmp_bench/windows_process/test-stdout.txt'
+          $commentFile = 'tmp_bench/windows_process/failure-comment.md'
+          if (Test-Path $tailFile) {
+            $header = "process-native failure tail (run $env:GITHUB_RUN_NUMBER)"
+            $tail = Get-Content -Tail 80 $tailFile
+            @($header, '') + $tail | Set-Content -Path $commentFile -Encoding utf8
+            if (Get-Command gh -ErrorAction SilentlyContinue) {
+              gh pr comment ${{ github.event.pull_request.number }} --body-file $commentFile
+            } else {
+              Write-Host $header
+              Write-Host $tail
+            }
+          } else {
+            Write-Host "process-native failure tail unavailable: $tailFile"
+          }
+      - name: Preserve evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-process-native-evidence
+          path: |
+            tmp_bench/windows_process/
+          if-no-files-found: warn
