@@ -325,3 +325,29 @@ Residuals (recorded, not gated here):
   the unit pin.
 - Predicate-facility form (no witness fabricated), C9
   precedent; Legacy semantics unchanged everywhere.
+
+## Addendum (S11): F2 oracle parity + F3 expr capsule (facilities, no sites)
+
+F2: `reference_eval` gains the class-C expression forms with
+semantics mirrored from `trust::eval_expr`, pinned by a parity
+grid (32 templates x 300 envs; inconclusive reference results
+make no claim, every comparable case must agree bit-exactly, every
+template must produce comparable cases). Residual: the bytecode
+VM still does not implement these forms, so function capsules on
+programs using them verdict CaseInconclusive (capability
+asymmetry) -- `check_function_capsule` now classifies a lone
+EvalError::Unsupported that way instead of EngineDisagreement
+(F2 fixup). Certified still refuses; Legacy admits-with-record,
+matching pre-F2 outcomes. When the VM gains coverage, capsules
+start accepting on two-engine evidence with no checker change.
+
+F3: `check_expr_capsule` / `admit_expr_capsule` in `src/trust.rs`
+(Phase-E, per-site, all tiers; same counters and policy algebra
+as function/region capsules). Sampled: 32 envs, value + stdout +
+final array contents compared; scalar finals unobservable
+(ParReduce-vs-closed-form accepts); interpreter heaps cleared per
+side (ordinal alignment). Unsupported forms (Await/StructLit/
+standalone ArrayLit/ArrayRepeat, unknown callee) and fuel
+exhaustion are inconclusive denies. No site consumes it yet (C5/
+C6 later); Legacy semantics everywhere unchanged because nothing
+calls it today.

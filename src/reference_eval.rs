@@ -443,6 +443,81 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
             };
             match hit { Some(v)=>v, None=>expression(fallback,env,p,fuel,depth,obs,heap)? }
         },
+        // Class-C scalar forms (F2): semantics mirror the capsule oracle
+        // (`trust::eval_expr`) exactly, including its totalizations, so the
+        // two oracles cover the same SIR. Pinned by the parity grid in
+        // `parity_tests` below.
+        Popcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).count_ones())),
+        Tzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).trailing_zeros())),
+        Lzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).leading_zeros())),
+        Bswap(a)=>Value::Int((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).swap_bytes() as i64),
+        Blsr(a)=>{let v=int(expression(a,env,p,fuel,depth,obs,heap)?)?;Value::Int(v&v.wrapping_sub(1))},
+        Blsi(a)=>{let v=int(expression(a,env,p,fuel,depth,obs,heap)?)?;Value::Int(v&v.wrapping_neg())},
+        AndNot(a,b)=>{let av=int(expression(a,env,p,fuel,depth,obs,heap)?)?;let bv=int(expression(b,env,p,fuel,depth,obs,heap)?)?;Value::Int((!av)&bv)},
+        Rotl(a,b)=>{let av=int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64;let bv=int(expression(b,env,p,fuel,depth,obs,heap)?)? as u32;Value::Int(av.rotate_left(bv&63) as i64)},
+        Rotr(a,b)=>{let av=int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64;let bv=int(expression(b,env,p,fuel,depth,obs,heap)?)? as u32;Value::Int(av.rotate_right(bv&63) as i64)},
+        Abs(a)=>Value::Int(int(expression(a,env,p,fuel,depth,obs,heap)?)?.wrapping_abs()),
+        Min(a,b)=>Value::Int(int(expression(a,env,p,fuel,depth,obs,heap)?)?.min(int(expression(b,env,p,fuel,depth,obs,heap)?)?)),
+        Max(a,b)=>Value::Int(int(expression(a,env,p,fuel,depth,obs,heap)?)?.max(int(expression(b,env,p,fuel,depth,obs,heap)?)?)),
+        Clamp(x,lo,hi)=>{let xv=int(expression(x,env,p,fuel,depth,obs,heap)?)?;let lv=int(expression(lo,env,p,fuel,depth,obs,heap)?)?;let hv=int(expression(hi,env,p,fuel,depth,obs,heap)?)?;Value::Int(xv.max(lv).min(hv))},
+        Lea { base, index, scale, disp }=>{
+            let bv=match base { Some(b)=>int(expression(b,env,p,fuel,depth,obs,heap)?)?, None=>0 };
+            let iv=int(expression(index,env,p,fuel,depth,obs,heap)?)?;
+            Value::Int(bv.wrapping_add(iv.wrapping_mul(i64::from(*scale))).wrapping_add(i64::from(*disp)))
+        },
+        RuntimeDivMagic { dividend, divisor, .. }=>{
+            // The node's meaning is signed division; the mul/shift slots are
+            // the preheader encoding (proven separately by the magic-triple
+            // verifier), not part of expression semantics. Totalized like
+            // the capsule oracle: d==0 yields 0.
+            let n=int(expression(dividend,env,p,fuel,depth,obs,heap)?)?;
+            let d=int(expression(divisor,env,p,fuel,depth,obs,heap)?)?;
+            Value::Int(if d!=0 { n.wrapping_div(d) } else { 0 })
+        },
+        ClosedFormLinearSum { start, end, coeff_a, coeff_b }=>{
+            let s=int(expression(start,env,p,fuel,depth,obs,heap)?)?;
+            let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
+            if e<=s { Value::Int(0) } else {
+                let cnt=i128::from(e)-i128::from(s);
+                let sum_i=cnt.wrapping_mul(i128::from(s)+i128::from(e)-1)/2;
+                Value::Int(sum_i.wrapping_mul(i128::from(*coeff_a)).wrapping_add(cnt.wrapping_mul(i128::from(*coeff_b))) as i64)
+            }
+        },
+        ClosedFormSquareSum { end }=>{
+            let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
+            if e<=1 { Value::Int(0) } else { let n=e as i128; Value::Int((n.wrapping_mul(n-1).wrapping_mul(2*n-1)/6) as i64) }
+        },
+        ClosedFormXorZeroToN { end }=>{
+            let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
+            if e<=0 { Value::Int(0) } else {
+                let m=e-1;
+                Value::Int(match m&3 { 0=>m, 1=>1, 2=>m+1, _=>0 })
+            }
+        },
+        ParReduce { iter_slot, start, end, init, op, body_expr }=>{
+            let s=int(expression(start,env,p,fuel,depth,obs,heap)?)?;
+            let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
+            let mut acc=int(expression(init,env,p,fuel,depth,obs,heap)?)?;
+            // Same trip cap as the capsule oracle; there it returns the
+            // partial accumulator with fuel voided — here the honest
+            // mapping is a fuel failure (inconclusive, never fabricated).
+            if e.saturating_sub(s)>100_000 { return Err(EvalError::Fuel); }
+            for iv in s..e {
+                write(env,*iter_slot,Value::Int(iv))?;
+                let val=int(expression(body_expr,env,p,fuel,depth,obs,heap)?)?;
+                acc=match op {
+                    ReduceOp::Add=>acc.wrapping_add(val),ReduceOp::Mul=>acc.wrapping_mul(val),
+                    ReduceOp::BitXor=>acc^val,ReduceOp::BitAnd=>acc&val,ReduceOp::BitOr=>acc|val,
+                    ReduceOp::Min=>acc.min(val),ReduceOp::Max=>acc.max(val),
+                };
+            }
+            Value::Int(acc)
+        },
+        FieldLoad { base_slot, offset_slots }=>match read(env,*base_slot)? {
+            Value::Array(elems)=>elems.get(*offset_slots).cloned().ok_or(EvalError::Bounds)?,
+            Value::Int(v)=>Value::Int(v),
+            _=>return Err(EvalError::Type),
+        },
         _=>return Err(EvalError::Unsupported)
     })
 }
@@ -578,4 +653,181 @@ pub fn evaluate_region(p:&CompiledProgram,func:&SirFunc,range:(usize,usize),live
         }
     })();
     RegionRecord { outcome, observations, fuel_used:budget.saturating_sub(*fuel) }
+}
+
+/// Evaluate one expression against a caller-supplied slot environment
+/// (the expression-level sibling of `evaluate_region`). The environment
+/// length must cover every slot the expression reads; slots it writes
+/// (ParReduce iterator) must exist. Used by the F2 parity grid to pin
+/// `expression` against the capsule oracle (`trust::eval_expr`).
+pub fn evaluate_expression(p:&CompiledProgram,e:&SirExpr,env:&mut [Option<Value>],fuel:&mut usize)->ExecutionRecord {
+    let budget=*fuel;
+    let mut observations=Vec::new();
+    let mut heap=HeapState::new(p.strings.len());
+    let outcome=expression(e,env,p,fuel,0,&mut observations,&mut heap);
+    ExecutionRecord { outcome, observations, fuel_used:budget.saturating_sub(*fuel) }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::trust::InterpVal;
+    use std::collections::HashMap;
+
+    const POOL: [i64; 22] = [
+        0, 1, -1, 2, -2, 3, 7, -8, 16, 63, 64, 100, -100, 255, 4096, 1 << 40,
+        i64::MAX, i64::MIN, i64::MAX - 1, 0x5555_5555_5555_5555, -987_654_321, 123_456_789,
+    ];
+    const ARR: [i64; 5] = [10, -20, 30, -40, 50];
+
+    fn bx(e: SirExpr) -> Box<SirExpr> { Box::new(e) }
+    fn v(s: usize) -> SirExpr { SirExpr::Var(s) }
+    fn i(n: i64) -> SirExpr { SirExpr::Int(n) }
+    fn bin(op: BinOp, l: SirExpr, r: SirExpr) -> SirExpr {
+        SirExpr::Binary { op, lhs: bx(l), rhs: bx(r), lhs_iv: Interval::full_i64(), rhs_iv: Interval::full_i64() }
+    }
+
+    fn prog() -> CompiledProgram {
+        let inc = SirFunc {
+            name: "inc".into(),
+            params: vec![("x".into(), Type::int(), 0)],
+            ret_ty: Type::int(),
+            is_pure: true,
+            is_async: false,
+            locals: vec![LocalSlot { name: "x".into(), ty: Type::int(), qword_count: 1 }],
+            body: vec![SirStmt::Return(Some(bin(BinOp::Add, v(0), i(1))))],
+            span: crate::span::Span::new(0, 0),
+        };
+        CompiledProgram { funcs: vec![inc], strings: vec![], structs: vec![], enums: vec![], report: SuperoptReport::default() }
+    }
+
+    fn templates() -> Vec<(&'static str, SirExpr)> {
+        use SirExpr::*;
+        vec![
+            ("popcnt", Popcnt(bx(v(0)))),
+            ("tzcnt", Tzcnt(bx(v(0)))),
+            ("lzcnt", Lzcnt(bx(v(0)))),
+            ("bswap", Bswap(bx(v(0)))),
+            ("blsr", Blsr(bx(v(0)))),
+            ("blsi", Blsi(bx(v(0)))),
+            ("abs", Abs(bx(v(0)))),
+            ("rotl", Rotl(bx(v(0)), bx(v(1)))),
+            ("rotr", Rotr(bx(v(0)), bx(v(1)))),
+            ("andnot", AndNot(bx(v(0)), bx(v(1)))),
+            ("min", Min(bx(v(0)), bx(v(1)))),
+            ("max", Max(bx(v(0)), bx(v(1)))),
+            ("clamp", Clamp(bx(v(0)), bx(v(1)), bx(v(2)))),
+            ("lea_base", Lea { base: Some(bx(v(0))), index: bx(v(1)), scale: 4, disp: -8 }),
+            ("lea_nobase", Lea { base: None, index: bx(v(0)), scale: 8, disp: 16 }),
+            ("lea_const_base", Lea { base: Some(bx(i(3))), index: bx(v(2)), scale: 1, disp: 0 }),
+            ("divmagic", RuntimeDivMagic { dividend: bx(v(0)), divisor: bx(v(1)), mul_slot: 90, shift_slot: 91 }),
+            ("cf_linear", ClosedFormLinearSum { start: bx(v(1)), end: bx(v(0)), coeff_a: 3, coeff_b: -2 }),
+            ("cf_square", ClosedFormSquareSum { end: bx(v(0)) }),
+            ("cf_xor", ClosedFormXorZeroToN { end: bx(v(0)) }),
+            ("fieldload_arr", FieldLoad { base_slot: 3, offset_slots: 2 }),
+            ("fieldload_scalar", FieldLoad { base_slot: 0, offset_slots: 5 }),
+            ("index_arr", Index { base_slot: 3, idx: bx(v(1)), elem_size: 8 }),
+            ("safebet", SafeGetOr { base_slot: 3, len: 5, idx: bx(v(1)), fallback: bx(i(-777)) }),
+            ("call_inc", Call { func_name: "inc".into(), args: vec![v(0)] }),
+            ("select_cmp", Select { cond: bx(bin(BinOp::Lt, v(0), v(1))), then_val: bx(Popcnt(bx(v(0)))), else_val: bx(Bswap(bx(v(1)))) }),
+            ("comp_xor_popcnt", Popcnt(bx(bin(BinOp::BitXor, v(0), v(1))))),
+            ("comp_rot_min_abs", Min(bx(Rotl(bx(v(0)), bx(v(1)))), bx(Abs(bx(v(2)))))),
+            ("sub_wrap", bin(BinOp::Sub, v(0), v(1))),
+            ("parreduce_add", ParReduce { iter_slot: 2, start: bx(i(0)), end: bx(i(6)), init: bx(v(0)), op: ReduceOp::Add, body_expr: bx(bin(BinOp::Add, v(2), v(1))) }),
+            ("parreduce_mul_bswap", ParReduce { iter_slot: 2, start: bx(i(1)), end: bx(i(5)), init: bx(i(1)), op: ReduceOp::Mul, body_expr: bx(Bswap(bx(v(2)))) }),
+            ("parreduce_xor_min", ParReduce { iter_slot: 2, start: bx(i(-2)), end: bx(i(4)), init: bx(v(1)), op: ReduceOp::BitXor, body_expr: bx(Min(bx(v(2)), bx(v(0)))) }),
+        ]
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn pick(&mut self) -> i64 { POOL[(self.next() % POOL.len() as u64) as usize] }
+    }
+
+    /// One parity case. Returns Some(reference value) when the reference
+    /// oracle produced a scalar (the case is then fully checked against
+    /// `trust::eval_expr`); None when the reference is inconclusive
+    /// (fuel/bounds/type) and no agreement is claimed.
+    fn run_case(p: &CompiledProgram, fmap: &HashMap<&str, &SirFunc>, name: &str, e: &SirExpr, vals: [i64; 3]) -> Option<i64> {
+        let mut env: Vec<Option<Value>> = vec![
+            Some(Value::Int(vals[0])),
+            Some(Value::Int(vals[1])),
+            Some(Value::Int(vals[2])),
+            Some(Value::Array(ARR.iter().map(|&x| Value::Int(x)).collect())),
+        ];
+        let rec = evaluate_expression(p, e, &mut env, &mut 1_000_000);
+        let want = match &rec.outcome {
+            Ok(Value::Int(x)) => *x,
+            Ok(Value::Bool(b)) => i64::from(*b),
+            _ => return None,
+        };
+        let mut slots: Vec<InterpVal> = vec![
+            InterpVal::Scalar(vals[0]),
+            InterpVal::Scalar(vals[1]),
+            InterpVal::Scalar(vals[2]),
+            InterpVal::Array(ARR.to_vec()),
+        ];
+        let mut steps = 1_000_000usize;
+        let mut stdout = String::new();
+        let got = crate::trust::eval_expr(e, &mut slots, fmap, &p.strings, &mut stdout, &mut steps);
+        assert_eq!(got, want, "parity mismatch on {name} with env {vals:?}");
+        Some(want)
+    }
+
+    #[test]
+    fn f2_parity_grid() {
+        let p = prog();
+        let fmap: HashMap<&str, &SirFunc> = p.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+        let mut lcg = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut total_compared = 0usize;
+        for (name, e) in templates() {
+            let mut ok = 0usize;
+            for _ in 0..300 {
+                let vals = [lcg.pick(), lcg.pick(), lcg.pick()];
+                if run_case(&p, &fmap, name, &e, vals).is_some() { ok += 1; }
+            }
+            assert!(ok >= 30, "template {name} produced only {ok} comparable cases (arm dead?)");
+            total_compared += ok;
+        }
+        assert!(total_compared >= 4000, "parity grid compared only {total_compared} cases");
+    }
+
+    #[test]
+    fn f2_parity_dedicated_edges() {
+        let p = prog();
+        let fmap: HashMap<&str, &SirFunc> = p.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+        let owned = templates();
+        let by_name: HashMap<&str, &SirExpr> = owned.iter().map(|(n, e)| (*n, e)).collect();
+        // RuntimeDivMagic totalization edges: (MIN,-1) wraps, d==0 yields 0.
+        let dm = by_name["divmagic"];
+        assert_eq!(run_case(&p, &fmap, "divmagic-min-neg1", dm, [i64::MIN, -1, 0]), Some(i64::MIN));
+        assert_eq!(run_case(&p, &fmap, "divmagic-zero", dm, [42, 0, 0]), Some(0));
+        assert_eq!(run_case(&p, &fmap, "divmagic-neg", dm, [-100, 3, 0]), Some(-33));
+        // ClosedFormLinearSum across the full i64 span (i128 count).
+        let cf = by_name["cf_linear"];
+        assert!(run_case(&p, &fmap, "cf_linear-full-span", cf, [i64::MAX, i64::MIN, 0]).is_some());
+        // Variable-bound ParReduce over small dedicated ranges.
+        let pr = SirExpr::ParReduce {
+            iter_slot: 2, start: bx(i(0)), end: bx(v(1)), init: bx(v(0)),
+            op: ReduceOp::Add, body_expr: bx(bin(BinOp::Add, v(2), v(1))),
+        };
+        for &end in &[0i64, 1, 2, 5, 17, -4] {
+            for &v0 in &[0i64, 3, -7] {
+                assert_eq!(run_case(&p, &fmap, "parreduce_var_end", &pr, [v0, end, 0]).is_some(), true,
+                    "parreduce end={end} v0={v0} must be comparable");
+            }
+        }
+        // Oversized ParReduce range: reference must refuse with Fuel.
+        let big = SirExpr::ParReduce {
+            iter_slot: 2, start: bx(i(0)), end: bx(i(200_000)), init: bx(i(0)),
+            op: ReduceOp::Add, body_expr: bx(v(2)),
+        };
+        let mut env: Vec<Option<Value>> = vec![Some(Value::Int(0)), Some(Value::Int(0)), Some(Value::Int(0)), Some(Value::Array(vec![Value::Int(1)]))];
+        let rec = evaluate_expression(&p, &big, &mut env, &mut 1_000_000);
+        assert_eq!(rec.outcome, Err(EvalError::Fuel));
+    }
 }

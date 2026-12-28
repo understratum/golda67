@@ -126,7 +126,47 @@ pub struct Token {
     pub had_newline: bool,
 }
 
-#[derive(Clone)]
+impl Token {
+    /// Clone a token after charging its owned string payload.  This is the
+    /// budget-aware counterpart to the compatibility `Clone` implementation.
+    pub fn clone_with_budget(
+        &self,
+        budget: &InvocationBudget,
+    ) -> Result<Token, BudgetError> {
+        budget.ensure_ok()?;
+        budget.charge_allocation_bytes(token_allocation_size(&self.kind))?;
+        clone_token_owned(self).map_err(|error| {
+            budget.record_failure(error.clone());
+            error
+        })
+    }
+}
+
+impl TokenKind {
+    /// Clone a token kind without allocating an owned string before the
+    /// invocation allocation charge has succeeded.
+    pub fn clone_with_budget(
+        &self,
+        budget: &InvocationBudget,
+    ) -> Result<TokenKind, BudgetError> {
+        let result: Result<TokenKind, BudgetError> = (|| {
+            budget.ensure_ok()?;
+            budget.charge_allocation_bytes(token_allocation_size(self))?;
+            let cloned = match self {
+                TokenKind::Str(text) => TokenKind::Str(clone_token_string(text)?),
+                TokenKind::Ident(text) => TokenKind::Ident(clone_token_string(text)?),
+                TokenKind::Intrinsic(text) => TokenKind::Intrinsic(clone_token_string(text)?),
+                _ => self.clone(),
+            };
+            Ok(cloned)
+        })();
+        result.map_err(|error| {
+            budget.record_failure(error.clone());
+            error
+        })
+    }
+}
+
 pub struct Lexer {
     src: std::sync::Arc<[u8]>,
     pos: usize,
@@ -140,6 +180,155 @@ enum LexerCharge {
     Source,
     Expanded,
     Shared,
+}
+
+/// Grow a decoded string payload only after charging the capacity which will
+/// actually be added.  The budget is cloned at the lexer boundary so this
+/// helper can borrow the source slice without borrowing the whole lexer.
+fn push_decoded_string(
+    budget: &InvocationBudget,
+    output: &mut String,
+    text: &str,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let result: Result<(), BudgetError> = (|| {
+        let needed = output.len().checked_add(text.len()).ok_or_else(|| {
+            BudgetError::overflow("decoded string byte count overflow")
+        })?;
+        let grow = needed.saturating_sub(output.capacity());
+        budget.charge_allocation_bytes(grow)?;
+        output.try_reserve_exact(text.len()).map_err(|_| {
+            BudgetError::allocation_failed("cannot grow decoded string literal")
+        })?;
+        output.push_str(text);
+        Ok(())
+    })();
+    result.map_err(|error| {
+        budget.record_failure(error.clone());
+        budget.resource_diagnostic(span, &error)
+    })
+}
+
+/// Allocate an owned token payload only after charging its complete byte
+/// length.  In particular, `str::to_owned` and `String::replace` are not used
+/// on compiler paths because either can allocate before accounting runs.
+fn owned_string_with_budget(
+    budget: &InvocationBudget,
+    text: &str,
+    span: Span,
+) -> Result<String, Diagnostic> {
+    let result: Result<String, BudgetError> = (|| {
+        budget.charge_allocation_bytes(text.len())?;
+        let mut owned = String::new();
+        owned.try_reserve_exact(text.len()).map_err(|_| {
+            BudgetError::allocation_failed("cannot allocate owned token string")
+        })?;
+        owned.push_str(text);
+        Ok(owned)
+    })();
+    result.map_err(|error| {
+        budget.record_failure(error.clone());
+        budget.resource_diagnostic(span, &error)
+    })
+}
+
+fn normalize_float_literal<'a>(
+    budget: &InvocationBudget,
+    literal: &'a str,
+    span: Span,
+) -> Result<std::borrow::Cow<'a, str>, Diagnostic> {
+    if !literal.as_bytes().contains(&b'_') {
+        return Ok(std::borrow::Cow::Borrowed(literal));
+    }
+    let result: Result<std::borrow::Cow<'a, str>, BudgetError> = (|| {
+        let underscores = literal.as_bytes().iter().filter(|byte| **byte == b'_').count();
+        let normalized_len = literal.len().checked_sub(underscores).ok_or_else(|| {
+            BudgetError::overflow("normalized float literal length overflow")
+        })?;
+        budget.charge_allocation_bytes(normalized_len)?;
+        let mut normalized = String::new();
+        normalized.try_reserve_exact(normalized_len).map_err(|_| {
+            BudgetError::allocation_failed("cannot normalize floating-point literal")
+        })?;
+        // Lexer float literals are ASCII, so removing underscores cannot
+        // split a UTF-8 codepoint.
+        for byte in literal.bytes().filter(|byte| *byte != b'_') {
+            normalized.push(byte as char);
+        }
+        Ok(std::borrow::Cow::Owned(normalized))
+    })();
+    result.map_err(|error| {
+        budget.record_failure(error.clone());
+        budget.resource_diagnostic(span, &error)
+    })
+}
+
+fn clone_token_string(text: &str) -> Result<String, BudgetError> {
+    let mut cloned = String::new();
+    cloned.try_reserve_exact(text.len()).map_err(|_| {
+        BudgetError::allocation_failed("cannot clone token string")
+    })?;
+    cloned.push_str(text);
+    Ok(cloned)
+}
+
+fn token_allocation_size(kind: &TokenKind) -> usize {
+    match kind {
+        TokenKind::Str(text) | TokenKind::Ident(text) | TokenKind::Intrinsic(text) => text.len(),
+        _ => 0,
+    }
+}
+
+/// Clone a token without using the infallible `Clone` implementation for its
+/// owned strings.  The caller charges `token_allocation_size` first.
+fn clone_token_owned(token: &Token) -> Result<Token, BudgetError> {
+    let kind = match &token.kind {
+        TokenKind::Str(text) => TokenKind::Str(clone_token_string(text)?),
+        TokenKind::Ident(text) => TokenKind::Ident(clone_token_string(text)?),
+        TokenKind::Intrinsic(text) => TokenKind::Intrinsic(clone_token_string(text)?),
+        // All remaining TokenKind variants contain only Copy data or
+        // keywords.  Keep this arm exhaustive as new variants are added.
+        _ => token.kind.clone(),
+    };
+    Ok(Token {
+        kind,
+        span: token.span,
+        had_newline: token.had_newline,
+    })
+}
+
+fn diagnostic_allocation_size(diagnostic: &Diagnostic) -> Result<usize, BudgetError> {
+    diagnostic
+        .title
+        .len()
+        .checked_add(diagnostic.label.len())
+        .and_then(|amount| {
+            amount.checked_add(diagnostic.why.as_ref().map_or(0, String::len))
+        })
+        .and_then(|amount| {
+            amount.checked_add(diagnostic.fix.as_ref().map_or(0, String::len))
+        })
+        .ok_or_else(|| BudgetError::overflow("diagnostic clone byte count overflow"))
+}
+
+fn clone_diagnostic_owned(diagnostic: &Diagnostic) -> Result<Diagnostic, BudgetError> {
+    Ok(Diagnostic {
+        code: diagnostic.code,
+        title: clone_token_string(&diagnostic.title)?,
+        span: diagnostic.span,
+        label: clone_token_string(&diagnostic.label)?,
+        why: diagnostic
+            .why
+            .as_ref()
+            .map(|text| clone_token_string(text))
+            .transpose()?,
+        fix: diagnostic
+            .fix
+            .as_ref()
+            .map(|text| clone_token_string(text))
+            .transpose()?,
+        original_source_span: diagnostic.original_source_span,
+    })
 }
 
 impl Lexer {
@@ -202,11 +391,54 @@ impl Lexer {
         &self.budget
     }
 
+    /// Fallible lexer clone used by the compatibility `Clone` implementation
+    /// below.  Source and budget Arcs are shared; every owned token or pending
+    /// diagnostic payload is charged before it is duplicated.
+    fn clone_owned(&self) -> Result<Lexer, BudgetError> {
+        self.budget.ensure_ok()?;
+        let pending_error = match &self.pending_error {
+            Some(diagnostic) => {
+                self.budget
+                    .charge_allocation_bytes(diagnostic_allocation_size(diagnostic)?)?;
+                Some(clone_diagnostic_owned(diagnostic)?)
+            }
+            None => None,
+        };
+        let peeked = match &self.peeked {
+            Some(token) => {
+                self.budget
+                    .charge_allocation_bytes(token_allocation_size(&token.kind))?;
+                Some(clone_token_owned(token)?)
+            }
+            None => None,
+        };
+        Ok(Lexer {
+            src: self.src.clone(),
+            pos: self.pos,
+            peeked,
+            budget: self.budget.clone(),
+            pending_error,
+        })
+    }
+
     fn pending_error(&self) -> Option<Diagnostic> {
         if let Some(error) = self.budget.failure() {
             return Some(self.budget.resource_diagnostic(Span::new(0, 0), &error));
         }
-        self.pending_error.clone()
+        let diagnostic = self.pending_error.as_ref()?;
+        let result: Result<Diagnostic, BudgetError> = (|| {
+            self.budget.ensure_ok()?;
+            self.budget
+                .charge_allocation_bytes(diagnostic_allocation_size(diagnostic)?)?;
+            clone_diagnostic_owned(diagnostic)
+        })();
+        match result {
+            Ok(diagnostic) => Some(diagnostic),
+            Err(error) => {
+                self.budget.record_failure(error.clone());
+                Some(self.budget.resource_diagnostic(Span::new(0, 0), &error))
+            }
+        }
     }
 
     pub(crate) fn shares_source_with(&self, other: &Self) -> bool {
@@ -268,9 +500,39 @@ impl Lexer {
         (line, col)
     }
 
+    /// Save a parser cursor with the invocation's allocation accounting.
+    /// The token payload is charged and cloned with fallible reservations
+    /// before the cursor is returned.  This is the fail-closed form for new
+    /// parser code and focused boundary tests.
+    pub fn save_cursor_with_budget(&self) -> Result<(usize, Option<Token>), Diagnostic> {
+        let span = self.peeked.as_ref().map(|token| token.span).unwrap_or_default();
+        let result: Result<(usize, Option<Token>), BudgetError> = (|| {
+            self.budget.ensure_ok()?;
+            let peeked = match &self.peeked {
+                Some(token) => {
+                    self.budget.charge_allocation_bytes(token_allocation_size(&token.kind))?;
+                    Some(clone_token_owned(token)?)
+                }
+                None => None,
+            };
+            Ok((self.pos, peeked))
+        })();
+        result.map_err(|error| {
+            self.budget.record_failure(error.clone());
+            self.budget.resource_diagnostic(span, &error)
+        })
+    }
+
+    /// Compatibility cursor API.  On resource exhaustion it returns an empty
+    /// saved token and poisons the shared budget; the next lexer operation or
+    /// compiler boundary reports E0905.  New code which needs an immediate
+    /// error should use [`Lexer::save_cursor_with_budget`].
     #[inline]
     pub fn save_cursor(&self) -> (usize, Option<Token>) {
-        (self.pos, self.peeked.clone())
+        match self.save_cursor_with_budget() {
+            Ok(cursor) => cursor,
+            Err(_) => (self.pos, None),
+        }
     }
 
     #[inline]
@@ -491,7 +753,11 @@ impl Lexer {
                 "FutexParticipant" => TokenKind::TyFutexParticipant,
                 "i64x4" => TokenKind::TyI64x4,
                 "f64x4" => TokenKind::TyF64x4,
-                _ => TokenKind::Ident(ident.to_string()),
+                _ => TokenKind::Ident(owned_string_with_budget(
+                    &self.budget,
+                    ident,
+                    Span::new(start as u32, self.pos as u32),
+                )?),
             };
             return Ok(Token {
                 kind,
@@ -514,11 +780,13 @@ impl Lexer {
                     self.pos += 1;
                 }
                 let name = std::str::from_utf8(&self.src[name_start..self.pos])
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or("");
+                let span = Span::new(start as u32, self.pos as u32);
                 return Ok(Token {
-                    kind: TokenKind::Intrinsic(name),
-                    span: Span::new(start as u32, self.pos as u32),
+                    kind: TokenKind::Intrinsic(owned_string_with_budget(
+                        &self.budget, name, span,
+                    )?),
+                    span,
                     had_newline,
                 });
             }
@@ -633,11 +901,11 @@ impl Lexer {
                 let literal = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("0.0");
                 // Most literals need no normalization. Borrow directly from the source;
                 // allocate only when separators actually have to be removed.
-                let raw = if literal.as_bytes().contains(&b'_') {
-                    std::borrow::Cow::Owned(literal.replace('_', ""))
-                } else {
-                    std::borrow::Cow::Borrowed(literal)
-                };
+                let raw = normalize_float_literal(
+                    &self.budget,
+                    literal,
+                    Span::new(start as u32, self.pos as u32),
+                )?;
                 let fval = eisel_lemire_or_std_parse_f64(&raw).ok_or_else(|| {
                     Diagnostic::error(
                         "E0005",
@@ -680,6 +948,7 @@ impl Lexer {
         // backslash bytes cannot occur inside a multibyte character.
         if b == b'"' {
             self.pos += 1;
+            let budget = self.budget.clone();
             let mut chunk_start = self.pos;
             let mut decoded: Option<String> = None;
             loop {
@@ -689,12 +958,13 @@ impl Lexer {
                 let chunk = std::str::from_utf8(&self.src[chunk_start..self.pos])
                     .expect("string chunk boundaries are valid UTF-8");
                 if self.pos == self.src.len() { break; }
+                let span = Span::new(start as u32, self.pos as u32);
                 if self.src[self.pos] == b'"' {
                     let s = if let Some(mut s) = decoded {
-                        s.push_str(chunk);
+                        push_decoded_string(&budget, &mut s, chunk, span)?;
                         s
                     } else {
-                        chunk.to_owned()
+                        owned_string_with_budget(&budget, chunk, span)?
                     };
                     self.pos += 1;
                     return Ok(Token {
@@ -704,18 +974,18 @@ impl Lexer {
                     });
                 }
                 let s = decoded.get_or_insert_with(String::new);
-                s.push_str(chunk);
+                push_decoded_string(&budget, s, chunk, span)?;
                 self.pos += 1;
                 if self.pos >= self.src.len() { break; }
                 let esc = self.src[self.pos];
                 self.pos += 1;
-                match esc {
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    b'0' => s.push('\0'),
-                    b'\\' => s.push('\\'),
-                    b'"' => s.push('"'),
+                let escaped = match esc {
+                    b'n' => "\n",
+                    b'r' => "\r",
+                    b't' => "\t",
+                    b'0' => "\0",
+                    b'\\' => "\\",
+                    b'"' => "\"",
                     _ => {
                         return Err(Diagnostic::error(
                             "E0006",
@@ -725,7 +995,8 @@ impl Lexer {
                         )
                         .with_fix("supported escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`"));
                     }
-                }
+                };
+                push_decoded_string(&budget, s, escaped, span)?;
                 chunk_start = self.pos;
             }
             return Err(Diagnostic::error(
@@ -849,6 +1120,28 @@ impl Lexer {
             span: Span::new(start as u32, self.pos as u32),
             had_newline,
         })
+    }
+}
+
+impl Clone for Lexer {
+    fn clone(&self) -> Self {
+        match self.clone_owned() {
+            Ok(cloned) => cloned,
+            Err(error) => {
+                // `Clone` cannot return a Result without breaking the existing
+                // speculative-parser API.  Poison the shared budget and return
+                // an inert lexer instead; the next lexer/compiler check must
+                // report the original resource failure as E0905.
+                self.budget.record_failure(error);
+                Lexer {
+                    src: std::sync::Arc::from(&[][..]),
+                    pos: self.pos,
+                    peeked: None,
+                    budget: self.budget.clone(),
+                    pending_error: None,
+                }
+            }
+        }
     }
 }
 

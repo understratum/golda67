@@ -115,10 +115,14 @@ fn parser_and_macro_limits_return_resource_diagnostics() {
 #[test]
 fn repeat_layout_limit_is_checked_before_allocation() {
     let source = "fn main() -> int { let x = [black_box(1); 2]; return 0 }";
+    // Token payloads are invocation allocations too.  Measure the complete
+    // boundary instead of assuming that only the repeated value is charged.
+    let (total, _) = compile_allocation_and_work(source);
+    assert!(total > 0);
     let mut limits = InvocationBudgetLimits::default();
-    limits.allocation_bytes = 16;
+    limits.allocation_bytes = total;
     assert_eq!(compile_with_limits(source, limits), Ok(()));
-    limits.allocation_bytes = 15;
+    limits.allocation_bytes = total - 1;
     assert_eq!(compile_with_limits(source, limits), Err("E0905".to_string()));
 }
 
@@ -312,13 +316,16 @@ fn literal_ctfe_repeat_charge_is_exact_before_cloning() {
         .unwrap();
     let worklist_bytes = std::mem::size_of::<(&ComptimeVal, usize)>();
     // One measurement worklist slot, the array's local layout, and two
-    // complete cloned ComptimeVal payloads.
-    let exact = worklist_bytes + 2 * 8 + 2 * value_size;
+    // complete cloned ComptimeVal payloads.  The full invocation also charges
+    // lexer-owned token payloads, so measure that complete boundary below.
+    let repeat_charge = worklist_bytes + 2 * 8 + 2 * value_size;
+    let (total, _) = compile_allocation_and_work(source);
+    assert!(total as usize >= repeat_charge);
 
     let mut limits = InvocationBudgetLimits::default();
-    limits.allocation_bytes = (exact - 1) as u64;
+    limits.allocation_bytes = total - 1;
     assert_eq!(compile_with_limits(source, limits), Err("E0905".to_string()));
-    limits.allocation_bytes = exact as u64;
+    limits.allocation_bytes = total;
     assert_eq!(compile_with_limits(source, limits), Ok(()));
 }
 
@@ -995,4 +1002,532 @@ fn repeated_and_cyclic_imports_do_not_amplify_shared_work() {
     let artifact = phase4_compile_file(&repeated_dir.0.join("entry.gld"), budget.clone()).unwrap();
     assert_eq!(artifact.bytes.as_slice(), canonical.bytes.as_slice());
     assert_eq!(budget.snapshot().3, canonical_snapshot.3);
+}
+
+#[test]
+fn phase4b_nested_repeat_boundaries_are_exact_and_shared() {
+    let source = "fn main() -> int { let x = [[1; 2]; 3]; return 0 }";
+    let run = |limits: InvocationBudgetLimits| {
+        let budget = InvocationBudget::with_limits(limits);
+        let result = SinglePassCompiler::new_with_budget(
+            source,
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        )
+        .compile_unoptimized()
+        .map(|_| ())
+        .map_err(|diagnostic| diagnostic.code.to_string());
+        (result, budget.snapshot().7)
+    };
+
+    let (result, total) = run(InvocationBudgetLimits::default());
+    assert_eq!(result, Ok(()));
+    assert!(total > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.allocation_bytes = total;
+    let (result, actual) = run(exact);
+    assert_eq!(result, Ok(()));
+    assert_eq!(actual, total, "nested repeats must share one aggregate charge");
+
+    let mut over = InvocationBudgetLimits::default();
+    over.allocation_bytes = total - 1;
+    assert_eq!(run(over).0, Err("E0905".to_string()));
+}
+
+#[test]
+fn phase4b_huge_repeat_and_arithmetic_overflow_do_not_allocate() {
+    let source = "fn main() -> int { let x = [1; 9223372036854775807]; return 0 }";
+    let budget = InvocationBudget::new();
+    let error = SinglePassCompiler::new_with_budget(
+        source,
+        TargetOs::LinuxX86_64,
+        budget.clone(),
+    )
+    .compile_unoptimized()
+    .err()
+    .expect("huge repeat must be rejected");
+    assert_eq!(error.code, "E0905");
+
+    let budget = InvocationBudget::new();
+    let error = budget.charge_allocation(usize::MAX, usize::MAX).unwrap_err();
+    assert_eq!(error.kind, golda::input_budgets::BudgetErrorKind::ArithmeticOverflow);
+    assert_eq!(error.message, "repeat/clone byte count overflow");
+    assert_eq!(budget.snapshot().7, 0);
+}
+
+#[test]
+fn phase4b_decoded_string_growth_has_an_exact_boundary() {
+    use golda::lexer::{Lexer, TokenKind};
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.allocation_bytes = 3;
+    let budget = InvocationBudget::with_limits(exact);
+    let mut lexer = Lexer::new_with_budget("\"abc\"", budget.clone());
+    assert!(matches!(lexer.next_token().unwrap().kind, TokenKind::Str(ref text) if text == "abc"));
+    assert_eq!(budget.snapshot().7, 3);
+
+    let mut over = InvocationBudgetLimits::default();
+    over.allocation_bytes = 2;
+    let budget = InvocationBudget::with_limits(over);
+    let mut lexer = Lexer::new_with_budget("\"abc\"", budget.clone());
+    assert_eq!(lexer.next_token().unwrap_err().code, "E0905");
+    assert_eq!(budget.snapshot().7, 0);
+}
+
+#[test]
+fn phase4b_regex_resources_are_checked_before_allocation() {
+    use golda::comptime_mega::{
+        compile_regex_with_budget, CompiledRegex, RegexFastPath, RegexNode,
+    };
+    use golda::input_budgets::BudgetErrorKind;
+
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = 0;
+    let budget = InvocationBudget::with_limits(limits);
+    assert!(compile_regex_with_budget("a*", &budget).is_err());
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::AllocationBytes)
+    );
+
+    let regex = CompiledRegex {
+        root: RegexNode::Repeat {
+            inner: Box::new(RegexNode::Empty),
+            min: usize::MAX,
+            max: None,
+        },
+        fast_path: RegexFastPath::General,
+    };
+    let budget = InvocationBudget::new();
+    let error = regex.find_first_with_budget("x", &budget).unwrap_err();
+    assert_eq!(error.kind, BudgetErrorKind::ArithmeticOverflow);
+}
+
+#[test]
+fn phase4b_perfect_hash_table_allocation_has_an_exact_boundary() {
+    use golda::comptime_mega::synthesize_perfect_hash_with_budget;
+    use golda::input_budgets::BudgetErrorKind;
+
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let measurement = InvocationBudget::new();
+    let expected = synthesize_perfect_hash_with_budget(&keys, &measurement).unwrap();
+    let total = measurement.snapshot().7;
+    assert!(total > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.allocation_bytes = total;
+    let budget = InvocationBudget::with_limits(exact);
+    let actual = synthesize_perfect_hash_with_budget(&keys, &budget).unwrap();
+    assert_eq!(actual.slots, expected.slots);
+    assert_eq!(budget.snapshot().7, total);
+
+    let mut over = InvocationBudgetLimits::default();
+    over.allocation_bytes = total - 1;
+    let budget = InvocationBudget::with_limits(over);
+    let error = synthesize_perfect_hash_with_budget(&keys, &budget).unwrap_err();
+    assert!(matches!(
+        error,
+        golda::comptime_mega::PerfectHashError::Resource(ref error)
+            if error.kind == BudgetErrorKind::AllocationBytes
+    ));
+}
+
+#[test]
+fn phase4b_struct_clone_charges_field_slots_and_payload() {
+    use golda::ast::ComptimeVal;
+    use golda::input_budgets::BudgetErrorKind;
+
+    let value = ComptimeVal::Struct(
+        "S".to_string(),
+        vec![("field".to_string(), ComptimeVal::Str("payload".to_string()))],
+    );
+    let measurement = InvocationBudget::new();
+    assert_eq!(value.clone_with_budget(&measurement).unwrap(), value);
+    let total = measurement.snapshot().7;
+    assert!(total > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.allocation_bytes = total;
+    assert!(value
+        .clone_with_budget(&InvocationBudget::with_limits(exact))
+        .is_ok());
+
+    let mut over = InvocationBudgetLimits::default();
+    over.allocation_bytes = total - 1;
+    let budget = InvocationBudget::with_limits(over);
+    let error = value.clone_with_budget(&budget).unwrap_err();
+    assert_eq!(error.kind, BudgetErrorKind::AllocationBytes);
+}
+
+#[test]
+fn phase4b_import_repeat_boundaries_share_the_invocation_budget() {
+    let dir = Phase4TempDir::new("phase4b-repeat");
+    let entry = dir.0.join("entry.gld");
+    let entry_source = "import \"a\"\nfn main() -> int { return 0 }\n";
+    let imported_source = "const A = [[1; 2]; 3]\n";
+    std::fs::write(&entry, entry_source).unwrap();
+    std::fs::write(dir.0.join("a.gld"), imported_source).unwrap();
+
+    let run = |limits: InvocationBudgetLimits| {
+        let budget = InvocationBudget::with_limits(limits);
+        let result = phase4_compile_file(&entry, budget.clone());
+        (result, budget.snapshot().7, budget.snapshot().0)
+    };
+    let (measurement, total, source) = run(phase4_file_limits());
+    let measurement = measurement.unwrap();
+    assert!(total > 0);
+    assert_eq!(source as usize, entry_source.len() + imported_source.len());
+
+    let mut exact = phase4_file_limits();
+    exact.allocation_bytes = total;
+    let (artifact, actual, _) = run(exact);
+    let artifact = artifact.unwrap();
+    assert_eq!(artifact.bytes.as_slice(), measurement.bytes.as_slice());
+    assert_eq!(actual, total);
+
+    let mut over = phase4_file_limits();
+    over.allocation_bytes = total - 1;
+    let (error, _, _) = run(over);
+    assert!(error.err().expect("over-limit import must fail").contains("E0905"));
+}
+
+#[test]
+fn phase4b_regex_compile_and_match_boundaries_are_exact() {
+    use golda::comptime_mega::{compile_regex, compile_regex_with_budget};
+    use golda::input_budgets::BudgetErrorKind;
+
+    let pattern = "^(ab|a)+b$";
+    let measurement = InvocationBudget::new();
+    let compiled = compile_regex_with_budget(pattern, &measurement).unwrap();
+    let compile_snapshot = measurement.snapshot();
+    assert!(compile_snapshot.6 > 0 && compile_snapshot.7 > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.ctfe_work = compile_snapshot.6;
+    exact.allocation_bytes = compile_snapshot.7;
+    let budget = InvocationBudget::with_limits(exact);
+    let exact_compiled = compile_regex_with_budget(pattern, &budget).unwrap();
+    assert_eq!(budget.snapshot().6, compile_snapshot.6);
+    assert_eq!(budget.snapshot().7, compile_snapshot.7);
+    assert_eq!(exact_compiled.find_first("abab"), compiled.find_first("abab"));
+
+    let mut over_work = exact;
+    over_work.ctfe_work -= 1;
+    let budget = InvocationBudget::with_limits(over_work);
+    assert!(compile_regex_with_budget(pattern, &budget).is_err());
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::CtfeWork)
+    );
+
+    let mut over_allocation = exact;
+    over_allocation.allocation_bytes -= 1;
+    let budget = InvocationBudget::with_limits(over_allocation);
+    assert!(compile_regex_with_budget(pattern, &budget).is_err());
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::AllocationBytes)
+    );
+
+    let match_measurement = InvocationBudget::new();
+    let expected = compiled
+        .find_first_with_budget("abab", &match_measurement)
+        .unwrap();
+    assert_eq!(expected, compiled.find_first("abab"));
+    let match_snapshot = match_measurement.snapshot();
+    assert!(match_snapshot.6 > 0 && match_snapshot.7 > 0);
+
+    let mut exact_match = InvocationBudgetLimits::default();
+    exact_match.ctfe_work = match_snapshot.6;
+    exact_match.allocation_bytes = match_snapshot.7;
+    let budget = InvocationBudget::with_limits(exact_match);
+    assert_eq!(
+        compiled.find_first_with_budget("abab", &budget).unwrap(),
+        expected
+    );
+    assert_eq!(budget.snapshot().6, match_snapshot.6);
+    assert_eq!(budget.snapshot().7, match_snapshot.7);
+
+    let mut over_match_work = exact_match;
+    over_match_work.ctfe_work -= 1;
+    let budget = InvocationBudget::with_limits(over_match_work);
+    assert!(compiled.find_first_with_budget("abab", &budget).is_err());
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::CtfeWork)
+    );
+
+    let mut over_match_allocation = exact_match;
+    over_match_allocation.allocation_bytes -= 1;
+    let budget = InvocationBudget::with_limits(over_match_allocation);
+    assert!(compiled.find_first_with_budget("abab", &budget).is_err());
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::AllocationBytes)
+    );
+
+    let mut sticky_limits = InvocationBudgetLimits::default();
+    sticky_limits.tokens = 0;
+    let budget = InvocationBudget::with_limits(sticky_limits);
+    let first = budget.charge_tokens(1).unwrap_err();
+    assert_eq!(
+        compiled.find_first_with_budget("abab", &budget).unwrap_err(),
+        first
+    );
+    assert_eq!(
+        compile_regex_with_budget(pattern, &budget).unwrap_err(),
+        first.message
+    );
+
+    // The two early semantic shape checks remain ahead of resource charging.
+    let mut no_resources = InvocationBudgetLimits::default();
+    no_resources.ctfe_work = 0;
+    no_resources.allocation_bytes = 0;
+    let budget = InvocationBudget::with_limits(no_resources);
+    assert_eq!(
+        compile_regex_with_budget(&"(".repeat(17), &budget).unwrap_err(),
+        "regex group nesting exceeds 16"
+    );
+    assert!(budget.failure().is_none());
+    assert_eq!(
+        compile_regex_with_budget(&"a".repeat(513), &budget).unwrap_err(),
+        "regex pattern exceeds 512-byte compile-time budget"
+    );
+    assert!(budget.failure().is_none());
+    assert_eq!(
+        compile_regex_with_budget("[bad", &InvocationBudget::new()).unwrap_err(),
+        compile_regex("[bad").unwrap_err()
+    );
+}
+
+#[test]
+fn phase4b_perfect_hash_work_boundaries_and_legacy_errors() {
+    use golda::comptime_mega::{
+        synthesize_perfect_hash, synthesize_perfect_hash_with_budget, PerfectHashError,
+    };
+    use golda::input_budgets::BudgetErrorKind;
+
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let measurement = InvocationBudget::new();
+    let expected = synthesize_perfect_hash_with_budget(&keys, &measurement).unwrap();
+    let snapshot = measurement.snapshot();
+    assert!(snapshot.6 > 0 && snapshot.7 > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.ctfe_work = snapshot.6;
+    exact.allocation_bytes = snapshot.7;
+    let budget = InvocationBudget::with_limits(exact);
+    let actual = synthesize_perfect_hash_with_budget(&keys, &budget).unwrap();
+    assert_eq!(actual.slots, expected.slots);
+    assert_eq!(budget.snapshot().6, snapshot.6);
+    assert_eq!(budget.snapshot().7, snapshot.7);
+
+    let mut over_work = exact;
+    over_work.ctfe_work -= 1;
+    let budget = InvocationBudget::with_limits(over_work);
+    assert!(matches!(
+        synthesize_perfect_hash_with_budget(&keys, &budget),
+        Err(PerfectHashError::Resource(ref error))
+            if error.kind == BudgetErrorKind::CtfeWork
+    ));
+
+    let mut over_allocation = exact;
+    over_allocation.allocation_bytes -= 1;
+    let budget = InvocationBudget::with_limits(over_allocation);
+    assert!(matches!(
+        synthesize_perfect_hash_with_budget(&keys, &budget),
+        Err(PerfectHashError::Resource(ref error))
+            if error.kind == BudgetErrorKind::AllocationBytes
+    ));
+
+    let duplicate = vec!["same".to_string(), "same".to_string()];
+    let legacy = synthesize_perfect_hash(&duplicate).unwrap_err();
+    assert!(legacy.contains("duplicate key"));
+    let budget = InvocationBudget::new();
+    assert!(matches!(
+        synthesize_perfect_hash_with_budget(&duplicate, &budget),
+        Err(PerfectHashError::Invalid(ref message)) if *message == legacy
+    ));
+    assert!(budget.failure().is_none());
+}
+
+#[test]
+fn phase4b_diagnostic_suggestions_preserve_legacy_api_and_sticky_errors() {
+    use golda::diag::{suggest_closest, suggest_closest_with_budget};
+    use golda::input_budgets::BudgetErrorKind;
+
+    let candidates = vec!["alpha", "beta"];
+    assert_eq!(suggest_closest("alp", candidates.clone()), Some("alpha"));
+    let measurement = InvocationBudget::new();
+    let expected = suggest_closest_with_budget(
+        "alp",
+        candidates.iter().copied(),
+        &measurement,
+    )
+    .unwrap();
+    assert_eq!(expected, suggest_closest("alp", candidates.clone()));
+    let snapshot = measurement.snapshot();
+    assert!(snapshot.6 > 0 && snapshot.7 > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.ctfe_work = snapshot.6;
+    exact.allocation_bytes = snapshot.7;
+    let budget = InvocationBudget::with_limits(exact);
+    assert_eq!(
+        suggest_closest_with_budget("alp", candidates.iter().copied(), &budget).unwrap(),
+        expected
+    );
+    assert_eq!(budget.snapshot().6, snapshot.6);
+    assert_eq!(budget.snapshot().7, snapshot.7);
+
+    let mut over_work = exact;
+    over_work.ctfe_work -= 1;
+    let budget = InvocationBudget::with_limits(over_work);
+    assert_eq!(
+        suggest_closest_with_budget("alp", candidates.iter().copied(), &budget)
+            .unwrap_err()
+            .kind,
+        BudgetErrorKind::CtfeWork
+    );
+
+    let mut sticky_limits = InvocationBudgetLimits::default();
+    sticky_limits.tokens = 0;
+    let budget = InvocationBudget::with_limits(sticky_limits);
+    let first = budget.charge_tokens(1).unwrap_err();
+    assert_eq!(
+        suggest_closest_with_budget("", std::iter::empty(), &budget).unwrap_err(),
+        first
+    );
+}
+
+#[test]
+fn phase4b_owned_token_payloads_have_exact_boundaries() {
+    use golda::lexer::{Lexer, TokenKind};
+    use golda::input_budgets::BudgetErrorKind;
+
+    for (source, expected) in [("abc", 3u64), ("@abc", 3u64), ("1_0.0", 4u64)] {
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = expected;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut lexer = Lexer::new_with_budget(source, budget.clone());
+        let token = lexer.next_token().unwrap();
+        assert!(matches!(
+            token.kind,
+            TokenKind::Ident(_) | TokenKind::Intrinsic(_) | TokenKind::FloatBits(_)
+        ));
+        assert_eq!(budget.snapshot().7, expected);
+
+        let mut over = InvocationBudgetLimits::default();
+        over.allocation_bytes = expected - 1;
+        let budget = InvocationBudget::with_limits(over);
+        let mut lexer = Lexer::new_with_budget(source, budget.clone());
+        assert_eq!(lexer.next_token().unwrap_err().code, "E0905");
+        assert_eq!(budget.snapshot().7, 0);
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(BudgetErrorKind::AllocationBytes)
+        );
+    }
+}
+
+#[test]
+fn phase4b_cursor_and_lexer_clones_cannot_bypass_allocation_budget() {
+    use golda::lexer::Lexer;
+    use golda::input_budgets::BudgetErrorKind;
+
+    let measurement = InvocationBudget::new();
+    let mut lexer = Lexer::new_with_budget("abc", measurement.clone());
+    assert!(lexer.peek().is_ok());
+    assert!(lexer.save_cursor_with_budget().is_ok());
+    assert_eq!(measurement.snapshot().7, 6);
+
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = 5;
+    let budget = InvocationBudget::with_limits(limits);
+    let mut lexer = Lexer::new_with_budget("abc", budget.clone());
+    assert!(lexer.peek().is_ok());
+    assert_eq!(lexer.save_cursor_with_budget().unwrap_err().code, "E0905");
+    assert_eq!(budget.snapshot().7, 3);
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::AllocationBytes)
+    );
+
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = 5;
+    let budget = InvocationBudget::with_limits(limits);
+    let mut lexer = Lexer::new_with_budget("abc", budget.clone());
+    assert!(lexer.peek().is_ok());
+    let mut cloned = lexer.clone();
+    assert_eq!(cloned.peek().unwrap_err().code, "E0905");
+    assert_eq!(
+        budget.failure().map(|error| error.kind),
+        Some(BudgetErrorKind::AllocationBytes)
+    );
+}
+
+#[test]
+fn phase4b_dynamic_regex_source_is_byte_identical_and_checked() {
+    use golda::comptime_mega::{
+        compile_regex, synthesize_regex_golda_fns,
+        synthesize_regex_golda_fns_with_budget, CompiledRegex, RegexFastPath, RegexNode,
+    };
+    use golda::input_budgets::BudgetErrorKind;
+
+    let compiled = compile_regex("^(ab|a)+b$").unwrap();
+    let expected = synthesize_regex_golda_fns("rx", &compiled.root);
+    let measurement = InvocationBudget::new();
+    let actual = synthesize_regex_golda_fns_with_budget("rx", &compiled.root, &measurement)
+        .unwrap();
+    assert_eq!(actual, expected);
+    let snapshot = measurement.snapshot();
+    assert!(snapshot.6 > 0 && snapshot.7 > 0);
+
+    let mut exact = InvocationBudgetLimits::default();
+    exact.ctfe_work = snapshot.6;
+    exact.allocation_bytes = snapshot.7;
+    let budget = InvocationBudget::with_limits(exact);
+    assert_eq!(
+        synthesize_regex_golda_fns_with_budget("rx", &compiled.root, &budget).unwrap(),
+        expected
+    );
+    assert_eq!(budget.snapshot().6, snapshot.6);
+    assert_eq!(budget.snapshot().7, snapshot.7);
+
+    let mut over_work = exact;
+    over_work.ctfe_work -= 1;
+    let budget = InvocationBudget::with_limits(over_work);
+    assert_eq!(
+        synthesize_regex_golda_fns_with_budget("rx", &compiled.root, &budget)
+            .unwrap_err()
+            .kind,
+        BudgetErrorKind::CtfeWork
+    );
+
+    let mut over_allocation = exact;
+    over_allocation.allocation_bytes -= 1;
+    let budget = InvocationBudget::with_limits(over_allocation);
+    assert_eq!(
+        synthesize_regex_golda_fns_with_budget("rx", &compiled.root, &budget)
+            .unwrap_err()
+            .kind,
+        BudgetErrorKind::AllocationBytes
+    );
+
+    let huge = CompiledRegex {
+        root: RegexNode::Repeat {
+            inner: Box::new(RegexNode::Empty),
+            min: usize::MAX,
+            max: None,
+        },
+        fast_path: RegexFastPath::General,
+    };
+    let budget = InvocationBudget::new();
+    assert_eq!(
+        synthesize_regex_golda_fns_with_budget("rx", &huge.root, &budget)
+            .unwrap_err()
+            .kind,
+        BudgetErrorKind::ArithmeticOverflow
+    );
 }

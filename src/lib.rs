@@ -117,15 +117,19 @@ fn preflight_source_budget(src: &str, budget: &InvocationBudget) -> Result<(), D
 }
 
 fn preflight_file_source_budget_with_budget(
-    name: &str,
+    path: &Path,
     budget: &InvocationBudget,
 ) -> Result<(), String> {
     if let Some(error) = budget.failure() {
         // Import ingestion has already charged every unique source buffer.
         // Do not charge the bundled copy again or clone it just to render an
-        // already-rejected diagnostic.
+        // already-rejected diagnostic.  Form the display name only on this
+        // error path; successful invocations must charge before path clones.
         let diagnostic = budget.resource_diagnostic(span::Span::new(0, 0), &error);
-        return Err(diagnostic.render(&SourceFile::new(name.to_string(), ""), true));
+        return Err(diagnostic.render(
+            &SourceFile::new(path.display().to_string(), ""),
+            true,
+        ));
     }
     Ok(())
 }
@@ -134,6 +138,39 @@ fn import_budget_error(budget: &InvocationBudget, error: BudgetError) -> String 
     budget
         .resource_diagnostic(span::Span::new(0, 0), &error)
         .render(&SourceFile::new(String::new(), String::new()), true)
+}
+
+/// Charge the owned source/path copy made for diagnostic rendering before any
+/// `SourceFile` allocation.  The path display conversion can expand invalid
+/// Unicode to three UTF-8 bytes per input byte, so use that conservative bound
+/// and checked arithmetic for the combined allocation.
+fn charge_source_file_clone(
+    budget: &InvocationBudget,
+    src: &str,
+    path: &Path,
+) -> Result<(), BudgetError> {
+    let path_bytes = path
+        .as_os_str()
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| BudgetError::overflow("source diagnostic path byte count overflow"))?;
+    let amount = src
+        .len()
+        .checked_add(path_bytes)
+        .ok_or_else(|| BudgetError::overflow("source diagnostic clone byte count overflow"))?;
+    budget.charge_allocation_bytes(amount)
+}
+
+fn charge_named_source_clone(
+    budget: &InvocationBudget,
+    src: &str,
+    name: &str,
+) -> Result<(), BudgetError> {
+    let amount = src
+        .len()
+        .checked_add(name.len())
+        .ok_or_else(|| BudgetError::overflow("source diagnostic clone byte count overflow"))?;
+    budget.charge_allocation_bytes(amount)
 }
 
 /// Compiles Golda source text into a standalone portable `x86-64` Linux ELF64, Windows PE32+,
@@ -390,6 +427,11 @@ fn compile_to_sir_with_tier_and_budget_policy(
     if let Err(diagnostic) = preflight_source_budget(src, &budget) {
         return Err(diagnostic.render(&SourceFile::new("<sir>".to_string(), ""), false));
     }
+    charge_named_source_clone(&budget, src, "<sir>").map_err(|error| {
+        budget
+            .resource_diagnostic(span::Span::new(0, 0), &error)
+            .render(&SourceFile::new("<sir>".to_string(), ""), false)
+    })?;
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
     let mut prog = SinglePassCompiler::with_cpu_and_tier_and_budget(
         src,
@@ -417,6 +459,11 @@ pub fn compile_to_sir_with_tier_and_report(
     if let Err(diagnostic) = preflight_source_budget(src, &budget) {
         return Err(diagnostic.render(&SourceFile::new("<sir>".to_string(), ""), false));
     }
+    charge_named_source_clone(&budget, src, "<sir>").map_err(|error| {
+        budget
+            .resource_diagnostic(span::Span::new(0, 0), &error)
+            .render(&SourceFile::new("<sir>".to_string(), ""), false)
+    })?;
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
     let mut prog =
         SinglePassCompiler::with_cpu_and_tier_and_budget(src, TargetOs::LinuxX86_64, cpu.clone(), tier, budget)
@@ -560,6 +607,29 @@ impl ImportState {
                 self.limits.output_bytes
             ));
         }
+        let needed = out
+            .len()
+            .checked_add(text.len())
+            .ok_or_else(|| "bundled import byte count overflow".to_string())?;
+        let grow = needed.saturating_sub(out.capacity());
+        if let Some(budget) = &self.budget {
+            // Charge the capacity which will actually be added, not the whole
+            // output again on every append.  The existing output_bytes guard
+            // remains a compatibility limit; this is the same invocation's
+            // shared allocation counter, not a second allowance.
+            budget
+                .charge_allocation_bytes(grow)
+                .map_err(|error| import_budget_error(budget, error))?;
+        }
+        out.try_reserve_exact(text.len()).map_err(|_| {
+            let error = BudgetError::allocation_failed("cannot grow bundled import output");
+            if let Some(budget) = &self.budget {
+                budget.record_failure(error.clone());
+                import_budget_error(budget, error)
+            } else {
+                error.message
+            }
+        })?;
         out.push_str(text);
         self.output_bytes = output_bytes;
         Ok(())
@@ -799,7 +869,9 @@ fn compile_file_with_options_policy_and_budget(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
-    preflight_file_source_budget_with_budget(&input_path.display().to_string(), &budget)?;
+    preflight_file_source_budget_with_budget(input_path, &budget)?;
+    charge_source_file_clone(&budget, &src, input_path)
+        .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     compile_source_with_symbols_and_budget_policy(
         &src, target, cpu, tier, pgo_weights, false, budget, policy, true,
@@ -860,7 +932,9 @@ pub fn compile_file_to_path_with_symbols_and_budget(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
-    preflight_file_source_budget_with_budget(&input_path.display().to_string(), &budget)?;
+    preflight_file_source_budget_with_budget(input_path, &budget)?;
+    charge_source_file_clone(&budget, &src, input_path)
+        .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     let artifact = compile_source_with_symbols_and_budget_policy(
         &src,
@@ -919,7 +993,9 @@ pub fn disassemble_file_with_budget(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
-    preflight_file_source_budget_with_budget(&input_path.display().to_string(), &budget)?;
+    preflight_file_source_budget_with_budget(input_path, &budget)?;
+    charge_source_file_clone(&budget, &src, input_path)
+        .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     disassemble_source_with_budget_and_source_charge(&src, cpu, tier, filter_fn, budget, true)
         .map_err(|d| d.render(&sf, true))
@@ -1020,7 +1096,9 @@ pub fn compile_tests_file_to_path_with_budget(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
-    preflight_file_source_budget_with_budget(&input_path.display().to_string(), &budget)?;
+    preflight_file_source_budget_with_budget(input_path, &budget)?;
+    charge_source_file_clone(&budget, &src, input_path)
+        .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     let artifact = compile_tests_source_with_budget_and_source_charge(
         &src, target, cpu, tier, filter, budget, true,
