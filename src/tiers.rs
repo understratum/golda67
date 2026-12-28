@@ -653,7 +653,7 @@ fn optimize_single_function_cached(
 
     // 7. STOKE-Inspired Bounded Machine Superoptimizer + 64-Bit Bitvector Equivalence Checker (`O3`)
     if tier == OptTier::O3 {
-        crate::stoke::run_stoke_pass(&mut func, cpu, &mut rep);
+        crate::stoke::run_stoke_pass(&mut func, cpu, policy, &mut rep);
     }
 
     // 8. Post-Superopt / Post-EGraph SSA Copy-Propagation, LICM & Dead-Store Cleanup (`O2`/`O3`):
