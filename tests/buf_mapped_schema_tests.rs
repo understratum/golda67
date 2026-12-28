@@ -457,7 +457,7 @@ fn admitted_mapped_programs_verify_on_aarch64_and_riscv64() {
     // Each program is a well-typed source program; the verdict is the verifier's cross-target
     // admission (D4 admitted set), not a codegen run.
     let src = format!(
-        "{CLEANUP}\nfn main() -> int {{\n    let mut status: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut status)\n    let n = std.mem.mapped_len(m)\n    let r = std.mem.mapped_read(m, 0)\n    let w = std.mem.mapped_write(m, 0, 42)\n    let p = std.mem.protect_pages(m, std.mem.PageAccess.Read, &mut status)\n    let k = cleanup_pages(p, &mut status) + n + r + w\n    return k\n}}\n"
+        "{CLEANUP}\nfn main() -> int {{\n    let mut status: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut status)\n    let n = std.mem.mapped_len(m)\n    let r = std.mem.mapped_read(m, 0)\n    let w = std.mem.mapped_write(m, 0, 42)\n    let p = std.mem.protect_pages(m, std.mem.PageAccess.Read, &mut status)\n    let _n = n\n    let _r = r\n    let _w = w\n    return cleanup_pages(p, &mut status)\n}}\n"
     );
     let p = golda::compile_to_sir_with_tier(&src, OptTier::O0).expect("admitted program compiles to SIR");
     // FINDING (recorded, not claimed as correct): the cross verdict on this source program is
