@@ -735,6 +735,7 @@ pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
     dst.sroa_scalarized_arrays += src.sroa_scalarized_arrays;
     dst.density_superoptimized_blocks += src.density_superoptimized_blocks;
     dst.density_instructions_saved += src.density_instructions_saved;
+    dst.closed_form_collapses_denied += src.closed_form_collapses_denied;
     dst.await_folds += src.await_folds;
     dst.estimated_cycles_saved += src.estimated_cycles_saved;
     for n in src.notes {

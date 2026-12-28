@@ -762,6 +762,27 @@ fn try_collapse_for_range(
         // Subcase 1a: `term` is linear in `iter_slot`: `a * i + b` (and does not reference `acc_slot`)!
         if !expr_mentions_slot(&term, *acc_slot) {
             if let Some((a, b)) = extract_linear_in_var(&term, iter_slot) {
+                // C4 identity gate (design §C4): the extractor above
+                // is a claim, not proof. Admission requires the exact
+                // identity checker to re-extract the pattern, verify
+                // the candidate node's coefficients/bounds, and
+                // discharge `start <= end` (+ codegen-parity domain)
+                // from recomputed intervals. Deny is structural:
+                // no node is emitted at any policy.
+                let candidate = SirExpr::ClosedFormLinearSum {
+                    start: Box::new(start.clone()),
+                    end: Box::new(end.clone()),
+                    coeff_a: a,
+                    coeff_b: b,
+                };
+                if crate::trust::check_closed_form_linear_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(format!(
@@ -793,15 +814,26 @@ fn try_collapse_for_range(
             if is_var_squared(&term, iter_slot)
                 && matches!(start, SirExpr::Int(0) | SirExpr::Int(1))
             {
+                // C4 identity gate (design §C4): Faulhaber identity
+                // re-verified and range discharged before emission.
+                let candidate = SirExpr::ClosedFormSquareSum {
+                    end: Box::new(end.clone()),
+                };
+                if crate::trust::check_closed_form_square_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(
                     "O(1) Faulhaber loop collapse: replaced `for` loop summing `i * i` with closed-form `(n-1)*n*(2n-1)/6`"
                         .to_string(),
                 );
-                let closed = SirExpr::ClosedFormSquareSum {
-                    end: Box::new(end.clone()),
-                };
+                let closed = candidate;
                 return Some(SirStmt::Assign {
                     slot: *acc_slot,
                     val: SirExpr::Binary {
@@ -835,6 +867,19 @@ fn try_collapse_for_range(
             if matches!(t, SirExpr::Var(s) if *s == iter_slot)
                 && matches!(start, SirExpr::Int(0) | SirExpr::Int(1))
             {
+                // C4 identity gate (design §C4): period-4 table and
+                // range re-verified before emission.
+                let candidate = SirExpr::ClosedFormXorZeroToN {
+                    end: Box::new(end.clone()),
+                };
+                if crate::trust::check_closed_form_xor_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(
@@ -846,9 +891,7 @@ fn try_collapse_for_range(
                     val: SirExpr::Binary {
                         op: BinOp::BitXor,
                         lhs: Box::new(SirExpr::Var(*acc_slot)),
-                        rhs: Box::new(SirExpr::ClosedFormXorZeroToN {
-                            end: Box::new(end.clone()),
-                        }),
+                        rhs: Box::new(candidate),
                         lhs_iv: Interval::full_i64(),
                         rhs_iv: Interval::full_i64(),
                     },
@@ -1306,6 +1349,23 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
             // Superoptimize `par_reduce(s..e, init, +, i => a*i + b)` to O(1)!
             if op == ReduceOp::Add {
                 if let Some((ca, cb)) = extract_linear_in_var(&b, iter_slot) {
+                    // C4 identity gate (design §C4): arbitrary
+                    // start/end here — range + codegen-parity domain
+                    // must be discharged from recomputed intervals
+                    // or the collapse is forbidden at any policy.
+                    let candidate = SirExpr::ClosedFormLinearSum {
+                        start: Box::new(s.clone()),
+                        end: Box::new(e.clone()),
+                        coeff_a: ca,
+                        coeff_b: cb,
+                    };
+                    if crate::trust::check_closed_form_linear_parreduce(
+                        &b, iter_slot, &s, &e, &candidate, func_ctx,
+                    )
+                    .is_err()
+                    {
+                        report.closed_form_collapses_denied += 1;
+                    } else {
                     report.loops_collapsed_o1 += 1;
                     report.estimated_cycles_saved += 1_000_000;
                     report.notes.push(format!(
@@ -1327,10 +1387,22 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
                         },
                         report, func_ctx,
                     );
+                    }
                 }
                 if is_var_squared(&b, iter_slot)
                     && matches!(s, SirExpr::Int(0) | SirExpr::Int(1))
                 {
+                    // C4 identity gate (design §C4).
+                    let candidate = SirExpr::ClosedFormSquareSum {
+                        end: Box::new(e.clone()),
+                    };
+                    if crate::trust::check_closed_form_square_parreduce(
+                        &b, iter_slot, &s, &e, &candidate, func_ctx,
+                    )
+                    .is_err()
+                    {
+                        report.closed_form_collapses_denied += 1;
+                    } else {
                     report.loops_collapsed_o1 += 1;
                     report.estimated_cycles_saved += 1_000_000;
                     report.notes.push(
@@ -1347,6 +1419,7 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
                         },
                         report, func_ctx,
                     );
+                    }
                 }
             }
 

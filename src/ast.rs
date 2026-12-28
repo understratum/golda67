@@ -1649,6 +1649,10 @@ pub struct SuperoptReport {
     // Density superoptimization (canonical-form search for loop-free sequences):
     pub density_superoptimized_blocks: usize,
     pub density_instructions_saved: u64,
+    // C4 closed-form identity gate (design §C4, S14 — additive
+    // field): collapses refused at every policy because the exact
+    // identity/range obligation was not discharged.
+    pub closed_form_collapses_denied: usize,
     // Phase-5 across-await superoptimizer:
     pub await_folds: usize,
     pub estimated_cycles_saved: u64,
