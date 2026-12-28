@@ -493,3 +493,73 @@ exactly as recorded in the S15 addendum (without the caveat
 the count is 8). Facilities: F2, F3, F5 built; F4-lite built
 (C14 consumer landed; C8/C11/C16 next), full F4 witness form
 unbuilt.
+
+Addendum S17 (C8 GVN scalar steps gated; F4 second consumer):
+
+Both scalar GVN steps in `rewrite_expr_gvn_mem` (src/ssa_opt.rs)
+are now gated: copy-alias (1b, `Var(slot)` -> `Var(src)`) via
+the `copy_alias` stmt rule and available-expression (2, key
+expr -> `Var(avail)`) via `gvn_available`, admitted through
+`admit_gvn_window` (src/trust.rs) -- hard deny at any policy,
+all obligations deterministic. The witness is the windowed
+stmt form [def, between..., use] (after = before with the use
+stmt's single recorded occurrence substituted); the checker
+replays it by position and never reads the site's u32 version
+counters: any write to a stable slot (avail + free slots of
+the key; {slot, src} for copy-alias) between def and use, or
+anywhere in the use stmt, denies; for load-bearing keys
+(index/buf reads inside the key) mem-base writes to the read
+bases and any Call in the between window deny (kill-all), as
+does a mem-base write inside the use stmt. The key's
+producible shape is re-derived independently (mirror of
+`value_key`: literal/Var keys and Call/effectful subexprs
+deny -- the site records those on other branches or not at
+all), key equality is modulo commutativity, and the replaced
+occurrence is located by exhaustive single-substitution
+search (occurrence identity is re-derived, never taken from
+site traversal bookkeeping). Type mirrors consult
+`func.locals`: copy-alias requires equal scalar types
+(Int/BitInt/Bool/Enum/Float/F32); gvn_available requires the
+avail slot non-Array/Struct/Str/Slice. Wiring records the
+post-rewrite def statement as provenance in both tables and
+consults before mutating, with the current block slice as
+window, a pre-rewrite snapshot of the use stmt, and the
+child-ordinal path of the occurrence; deny leaves the
+expression intact and uncounted (ssa_gvn_eliminations counts
+post-admission only). Fail-closed boundaries, recorded:
+cross-block defs find no provenance in the current block
+slice and deny (phase-3 precedent); CfgGraph terms are
+rewritten with no gate context and their fires deny -- the
+S15 CfgGraph inlining caveat below is unchanged and separate.
+Residual carried from S16: intra-expression call ordering
+inside the use stmt is not analysed (unreachable for the
+scalar-stable set; a Call there matters only to
+load-bearing keys). Tests: tests/gvn_scalar_tests.rs (33:
+clean accepts incl. commuted use, load-bearing clean window
+and call-between for scalar keys; stale-version denies
+incl. If/While-hidden writes and use-stmt writes; the three
+load-base kills IndexAssign/FieldAssign/Call; forged
+witnesses -- after-expr mismatch, altered def, missing
+occurrence, non-producible keys; type-mirror denies;
+repeated dep writes deny by position replay, the synthetic
+wrap-boundary case; admit counting; site-level fires and
+stale-value output pins). One pre-existing unit test needed
+its func_view to carry the body's locals (the checker
+type-mirror now consults them). Pins: 1 exact-p7_admitted
+assert in p7_integration_tests moves +1 (one S17 admission
+on the straight-line load-forward program; probe-measured,
+explained at the assert; rejected counters unchanged).
+Compile-time wall median 16.31s -> 16.61s (+1.9%, within the
+baseline run-to-run spread 15.35-16.96s; below the 10%
+escalation threshold for this hot path).
+
+Class-C remainder after S17: C3 popcnt, C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge, C13
+branch-chain load hoist, C16 len rematerialization -- 6 items
+(C1, C2, C4, C5, C6-stage-1, C7, C8, C9, C14 closed; C15
+closed inside B3; C6 stage-2 deferred), with the S15
+CfgGraph inlining residual carried explicitly exactly as
+recorded in the S15 addendum (without the caveat the count
+is 7). Facilities: F2, F3, F5 built; F4-lite built (C14 and
+C8 consumers landed; C11/C16 next), full F4 witness form
+unbuilt.
