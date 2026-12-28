@@ -413,7 +413,7 @@ fn eval_stmts(
     Flow::Next
 }
 
-fn eval_expr(
+pub(crate) fn eval_expr(
     e: &SirExpr,
     slots: &mut [InterpVal],
     func_map: &HashMap<&str, &SirFunc>,
@@ -555,9 +555,9 @@ fn eval_expr(
             if e <= s {
                 0
             } else {
-                let cnt = (e - s) as i128;
-                let sum_i = cnt * (i128::from(s) + i128::from(e) - 1) / 2;
-                (sum_i * i128::from(*coeff_a) + cnt * i128::from(*coeff_b)) as i64
+                let cnt = i128::from(e) - i128::from(s);
+                let sum_i = cnt.wrapping_mul(i128::from(s) + i128::from(e) - 1) / 2;
+                sum_i.wrapping_mul(i128::from(*coeff_a)).wrapping_add(cnt.wrapping_mul(i128::from(*coeff_b))) as i64
             }
         }
         SirExpr::ClosedFormSquareSum { end } => {
@@ -566,7 +566,7 @@ fn eval_expr(
                 0
             } else {
                 let n = e as i128;
-                (n * (n - 1) * (2 * n - 1) / 6) as i64
+                (n.wrapping_mul(n - 1).wrapping_mul(2 * n - 1) / 6) as i64
             }
         }
         SirExpr::ClosedFormXorZeroToN { end } => {
@@ -588,7 +588,7 @@ fn eval_expr(
         } => {
             let n = eval_expr(dividend, slots, func_map, strings, stdout, steps);
             let d = eval_expr(divisor, slots, func_map, strings, stdout, steps);
-            if d != 0 { n / d } else { 0 }
+            if d != 0 { n.wrapping_div(d) } else { 0 }
         }
         SirExpr::FloatBin { op, lhs, rhs, .. } => {
             let lf = f64::from_bits(eval_expr(lhs, slots, func_map, strings, stdout, steps) as u64);
