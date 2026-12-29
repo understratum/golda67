@@ -2869,3 +2869,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   агентом до правок, cold==warm во всех 320).
   Eager/lazy гэп B2 закрыт. Q1 закрыт замером
   (3f73faf); B6 отложен прежним решением.
+- 2026-12-29: агент 4 evaluator-срез 1 смержен как
+  PR #241 (cc11056) после 6/6; diff прочитан
+  координатором целиком (7 файлов +814/−200):
+  trust eval_expr→Result с Flow::Error и
+  InterpOutput.error, lazy Select/SafeGetOr,
+  trapping Div/Rem (ZeroDivisor/Overflow), total
+  SafeDiv, Index/IndexAssign/SliceGet/SliceSet
+  Bounds/Type ошибки во всех четырёх движках,
+  StrByteAt −1 (reference/VM — только StrId-литерал,
+  иначе Unsupported различимо), ForRange end ровно
+  раз в reference/trust(+memory уже был), VM replay
+  v2 со строковой таблицей. Запиненные расхождения
+  честно: VM ForRange re-eval (mutation-пин 100,
+  fuel-пин tree 94 vs VM 101 в p6) — отдельный
+  VM-leg пакет позже; RuntimeDivMagic сознательно
+  тотализован в обоих оракулах. Дополнение среза
+  по инвентарю агента 6 (DivOr/ModOr total+lazy в
+  reference/VM/memory вместо Unsupported) НЕ вошло
+  в #241 — отдельным срезом агента 4 (срез 1b)
+  после проверки достижимости stdcall-формы.
