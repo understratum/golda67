@@ -408,7 +408,21 @@ pub struct SinglePassCompiler {
     profile_items: bool,
 }
 
+/// Exact reuse identity of a Futamura target: kind, source name, static mask and
+/// the full static tuple. The 64-bit FNV hash is never used to decide reuse; it
+/// only seeds the readable target name (see `fresh_futamura_target_name`).
+fn futamura_value_key(kind: &str, name: &str, static_mask: &[bool], vals: &[crate::futamura::StaticVal]) -> String {
+    format!("{kind}:{name}:{static_mask:?}:{vals:?}")
+}
+
 impl SinglePassCompiler {
+    /// Base target name, suffixed only when a *different* static tuple already owns it.
+    fn fresh_futamura_target_name(&self, base: String) -> String {
+        let taken = |n: &str| self.fn_sigs.contains_key(n) || self.funcs.iter().any(|f| f.name == n);
+        if !taken(&base) { return base; }
+        (1u64..).map(|i| format!("{base}_{i}")).find(|n| !taken(n))
+            .expect("unbounded suffix search always finds a free name")
+    }
     pub fn new(src: &str, target: TargetOs) -> Self {
         Self::with_cpu(src, target, CpuFeatures::baseline())
     }
@@ -2246,13 +2260,13 @@ impl SinglePassCompiler {
     ) -> Result<String, Diagnostic> {
         self.materialize_prior_futamura_users()?;
         let hash = crate::futamura::StaticVal::fnv1a_hash_slice(static_vals);
-        let cache_key = format!("{interp_name}:{static_mask:?}:{hash:016x}");
+        let cache_key = futamura_value_key("fut1", interp_name, static_mask, static_vals);
         if let Some(existing) = self.futamura_cache.get(&cache_key) {
             return Ok(existing.clone());
         }
         let (interp_func, orig_sig, _) =
             self.resolve_interp_and_mask(interp_name, static_vals.len(), span)?;
-        let target_name = format!("__fut1_{interp_name}_{hash:016x}");
+        let target_name = self.fresh_futamura_target_name(format!("__fut1_{interp_name}_{hash:016x}"));
         let target_func = crate::futamura::futamura_project_1(
             &interp_func,
             static_mask,
@@ -2273,7 +2287,7 @@ impl SinglePassCompiler {
         static_vals: &[crate::futamura::StaticVal],
     ) -> Option<String> {
         let hash = crate::futamura::StaticVal::fnv1a_hash_slice(static_vals);
-        let cache_key = format!("auto:{interp_name}:{static_mask:?}:{hash:016x}");
+        let cache_key = futamura_value_key("auto", interp_name, static_mask, static_vals);
         if let Some(existing) = self.futamura_cache.get(&cache_key) {
             return Some(existing.clone());
         }
@@ -2295,7 +2309,7 @@ impl SinglePassCompiler {
             self.futamura_compilers.insert(comp_key, c.clone());
             c
         };
-        let target_name = format!("__autofut_{interp_name}_{hash:016x}");
+        let target_name = self.fresh_futamura_target_name(format!("__autofut_{interp_name}_{hash:016x}"));
         let spec_fn = gen_ext.compile_program(
             target_name.clone(),
             static_vals,
@@ -5883,8 +5897,7 @@ impl SinglePassCompiler {
                 && !matches!(&arg.kind, TokenKind::Ident(n) if params.contains(n) || scopes.iter().rev().any(|s| s.contains(n))) { return false; }
         }
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
-        let hash = StaticVal::fnv1a_hash_slice(&[static_value]);
-        let key = format!("{interp}:{mask:?}:{hash:016x}");
+        let key = futamura_value_key("fut1", &interp, &mask, &[static_value]);
         let Some(target) = self.futamura_cache.get(&key) else { return false; };
         if !self.fn_sigs.contains_key(target) || !self.funcs.iter().any(|f| f.name == *target) { return false; }
         scan.restore_cursor(look.save_cursor());
@@ -5932,9 +5945,12 @@ impl SinglePassCompiler {
                 && !matches!(&arg.kind, TokenKind::Ident(n) if params.contains(n) || scopes.iter().rev().any(|s| s.contains(n))) { return false; }
         }
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
-        let hash = StaticVal::fnv1a_hash_slice(&[static_value]);
-        let target = format!("__fut2_{}_{hash:016x}", sig.name);
-        if !self.fn_sigs.contains_key(&target) { return false; }
+        // Second-projection identity: static_param_indices == [0] (checked above),
+        // so the static mask is exactly [true, false, ...] over the signature.
+        let fut2_mask: Vec<bool> = (0..sig.params.len()).map(|i| i == 0).collect();
+        let key = futamura_value_key("fut2", &sig.name, &fut2_mask, &[static_value]);
+        let Some(target) = self.futamura_cache.get(&key) else { return false; };
+        if !self.fn_sigs.contains_key(target) { return false; }
         constants.extend(captured);
         scan.restore_cursor(look.save_cursor());
         true
@@ -8142,8 +8158,7 @@ impl SinglePassCompiler {
             // Mixed calls normally generate a visible Futamura function. A
             // lazy caller may only reuse a projection created earlier, so it
             // cannot change declaration order or @has_fn results.
-            let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_values);
-            let key = format!("{runtime}:{static_mask:?}:{hash:016x}");
+            let key = futamura_value_key("fut1", &runtime, &static_mask, &static_values);
             let target = self.futamura_cache.get(&key)?;
             if !self.fn_sigs.contains_key(target) { return None; }
         }
@@ -17306,17 +17321,25 @@ impl SinglePassCompiler {
                         dyn_sir_args.push(arg.sir);
                     }
                 }
-                let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
-                let target_fn = format!("__fut2_{}_{hash:016x}", orig_sig.name);
-                if !self.fn_sigs.contains_key(&target_fn) {
-                    let tf = gen_ext.compile_program(
-                        target_fn.clone(),
-                        &static_vals,
-                        &mut self.strings,
-                        &mut self.report,
-                    );
-                    self.register_futamura_target(tf, &orig_sig, &static_mask);
-                }
+                let fut2_key = futamura_value_key("fut2", &orig_sig.name, &static_mask, &static_vals);
+                let target_fn = match self.futamura_cache.get(&fut2_key).cloned() {
+                    Some(existing) if self.fn_sigs.contains_key(&existing) => existing,
+                    _ => {
+                        let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
+                        let target_fn = self.fresh_futamura_target_name(
+                            format!("__fut2_{}_{hash:016x}", orig_sig.name),
+                        );
+                        let tf = gen_ext.compile_program(
+                            target_fn.clone(),
+                            &static_vals,
+                            &mut self.strings,
+                            &mut self.report,
+                        );
+                        self.register_futamura_target(tf, &orig_sig, &static_mask);
+                        self.futamura_cache.insert(fut2_key, target_fn.clone());
+                        target_fn
+                    }
+                };
                 ExprOut::simple(
                     SirExpr::Call {
                         func_name: target_fn,
@@ -17391,17 +17414,25 @@ impl SinglePassCompiler {
                 let gen_ext =
                     cogen.generate_compiler(&interp_func, &static_mask, &mut self.report);
                 self.futamura_cogens.insert(cogen_key, cogen);
-                let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
-                let target_fn = format!("__fut3_{interp_name}_{hash:016x}");
-                if !self.fn_sigs.contains_key(&target_fn) {
-                    let tf = gen_ext.compile_program(
-                        target_fn.clone(),
-                        &static_vals,
-                        &mut self.strings,
-                        &mut self.report,
-                    );
-                    self.register_futamura_target(tf, &orig_sig, &static_mask);
-                }
+                let fut3_key = futamura_value_key("fut3", &interp_name, &static_mask, &static_vals);
+                let target_fn = match self.futamura_cache.get(&fut3_key).cloned() {
+                    Some(existing) if self.fn_sigs.contains_key(&existing) => existing,
+                    _ => {
+                        let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
+                        let target_fn = self.fresh_futamura_target_name(
+                            format!("__fut3_{interp_name}_{hash:016x}"),
+                        );
+                        let tf = gen_ext.compile_program(
+                            target_fn.clone(),
+                            &static_vals,
+                            &mut self.strings,
+                            &mut self.report,
+                        );
+                        self.register_futamura_target(tf, &orig_sig, &static_mask);
+                        self.futamura_cache.insert(fut3_key, target_fn.clone());
+                        target_fn
+                    }
+                };
                 ExprOut::simple(
                     SirExpr::Call {
                         func_name: target_fn,

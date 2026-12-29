@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::ast::{CompiledProgram, OptTier, SirFunc, StructDef, SuperoptReport};
 use crate::cpu::CpuFeatures;
+use crate::trust::Policy;
 
 /// Compilation Budget Tiers (`-O0`..`-O3`) + Incremental Function-Hash Cache +
 /// Deterministic Scoped-Thread Parallel Optimizer (`src/tiers.rs`, Item #28).
@@ -29,6 +30,7 @@ struct CacheEntry {
     structs: Vec<StructDef>,
     tier: OptTier,
     cpu: CpuFeatures,
+    policy: Policy,
     output: SirFunc,
     report: SuperoptReport,
 }
@@ -311,10 +313,16 @@ impl FunctionCache {
     fn with_limits(entry_cap: usize, byte_cap: usize) -> Self {
         Self { entry_cap, byte_cap, ..Self::default() }
     }
+    /// Test-only shorthand for the Legacy policy; production uses `lookup_with_policy`.
+    #[cfg(test)]
     fn lookup(&self, hash:u64, input:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures)
         -> Option<(SirFunc,SuperoptReport)> {
+        self.lookup_with_policy(hash,input,structs,tier,cpu,Policy::Legacy)
+    }
+    fn lookup_with_policy(&self, hash:u64, input:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures, policy:Policy)
+        -> Option<(SirFunc,SuperoptReport)> {
         self.buckets.get(&hash)?.iter().find(|slot|
-            slot.entry.tier==tier && slot.entry.cpu==*cpu
+            slot.entry.tier==tier && slot.entry.cpu==*cpu && slot.entry.policy==policy
             && slot.entry.structs==structs && slot.entry.input==*input)
             .map(|slot|(slot.entry.output.clone(),slot.entry.report.clone()))
     }
@@ -601,7 +609,7 @@ fn optimize_single_function_cached(
     let key = if policy.is_certified() { key ^ 0x9E37_79B9_7F4A_7C15 } else { key };
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
-            if let Some((cached_f,cached_rep)) = map.lookup(key,&func,structs,tier,cpu) {
+            if let Some((cached_f,cached_rep)) = map.lookup_with_policy(key,&func,structs,tier,cpu,policy) {
                 return (cached_f,cached_rep,true);
             }
         }
@@ -645,7 +653,7 @@ fn optimize_single_function_cached(
 
     // 7. STOKE-Inspired Bounded Machine Superoptimizer + 64-Bit Bitvector Equivalence Checker (`O3`)
     if tier == OptTier::O3 {
-        crate::stoke::run_stoke_pass(&mut func, cpu, &mut rep);
+        crate::stoke::run_stoke_pass(&mut func, cpu, policy, &mut rep);
     }
 
     // 8. Post-Superopt / Post-EGraph SSA Copy-Propagation, LICM & Dead-Store Cleanup (`O2`/`O3`):
@@ -672,7 +680,7 @@ fn optimize_single_function_cached(
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
         let map = guard.get_or_insert_with(FunctionCache::default);
         map.insert(key,CacheEntry { input:original,structs:structs.to_vec(),tier,
-            cpu:cpu.clone(),output:func.clone(),report:rep.clone() });
+            cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() });
     }
 
     (func, rep, false)
@@ -769,7 +777,7 @@ mod cache_regressions {
     }
     fn entry(f:&SirFunc, structs:&[StructDef], cpu:&CpuFeatures)->CacheEntry {
         CacheEntry { input:f.clone(),structs:structs.to_vec(),tier:OptTier::O2,
-            cpu:cpu.clone(),output:f.clone(),report:SuperoptReport::default() }
+            cpu:cpu.clone(),policy:Policy::Legacy,output:f.clone(),report:SuperoptReport::default() }
     }
     #[test]
     fn separate_scoped_optimizer_fence_rejects_before_any_mutation() {
@@ -855,6 +863,21 @@ mod cache_regressions {
         b.name="other".into();
         assert!(cache.lookup(7,&b,&[],OptTier::O2,&cpu).is_none());
         assert!(cache.lookup(7,&a,&[],OptTier::O3,&cpu).is_none());
+    }
+    #[test]
+    fn forced_collision_across_policies_never_substitutes() {
+        let a=input(); let mut b=a.clone();
+        b.body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::Int(19)))];
+        let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        // Same input and same forced bucket hash; only the admission policy differs.
+        cache.insert(7,entry(&a,&[],&cpu));
+        assert!(cache.lookup_with_policy(7,&a,&[],OptTier::O2,&cpu,Policy::Certified).is_none());
+        assert!(cache.lookup_with_policy(7,&a,&[],OptTier::O2,&cpu,Policy::Experimental).is_none());
+        assert!(cache.lookup_with_policy(7,&a,&[],OptTier::O2,&cpu,Policy::Legacy).is_some());
+        let mut certified=entry(&a,&[],&cpu); certified.policy=Policy::Certified; certified.output=b.clone();
+        cache.insert(7,certified);
+        assert_eq!(cache.lookup_with_policy(7,&a,&[],OptTier::O2,&cpu,Policy::Legacy).unwrap().0,a);
+        assert_eq!(cache.lookup_with_policy(7,&a,&[],OptTier::O2,&cpu,Policy::Certified).unwrap().0,b);
     }
     #[test]
     fn layouts_and_cpu_bits_are_exact_dependencies() {

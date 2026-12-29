@@ -736,3 +736,97 @@ explicitly exactly as recorded in the S15 addendum
 without the caveat the count is 4; its accounted status
 is unchanged). Facilities: F2, F3, F5 built; F4-lite built
 (C14/C8 consumers; C16 next), full F4 witness form unbuilt.
+
+## Addendum S22 (C12: CFG block merge)
+
+`cfg_block_merge` stmt rule gates `dedup_identical_cfg_blocks`
+(`ssa_opt.rs` GVN-walker CfgGraph arm): before/after are the
+whole CfgGraph. **Checker (`trust.rs`):** re-derives the
+first-occurrence partition by literal structural equality of
+(stmts, term) -- term targets are block ids, so `Jump(self)`
+with different ids never group (self-loops with distinct ids
+are NOT merged, exactly as the site's key behaves); builds
+the expected after from the one group in the witness (site
+representative preference incl. fallthrough, entry remap,
+edge remap over Jump/Branch targets, retain, dense reindex)
+and accepts iff after equals it exactly; entry must be
+preserved or remapped exactly as the site does, everything
+outside the group identical. Hard deny. **Wiring:** per-group
+admission (S21 pattern): signature snapshots per pass,
+witnesses built from live blocks, applied rewrite is the
+site's own operations for the admitted group only; a deny
+leaves that group untouched without rolling back admitted
+neighbours -- the batch semantics change is pinned by site
+tests (`site_batch_two_pairs_both_merge`,
+`site_distinct_selfloops_not_merged`). Counters
+post-admission (per-group removed summed into
+`ssa_gvn_eliminations`). Up to 4 passes as before. Site
+reachability on plain sources: zero (probe -- no CfgGraph in
+final bodies at O1-O3; CfgGraph bodies come from futamura
+supercompilation). Tests: 16 cases in
+`tests/cfg_block_merge_tests.rs` (site hand-built SIR through
+the owner + oracle execution; checker accepts/denies incl.
+entry theft, fallthrough representative, distinct self-loops,
+equal stmts with different term targets, forged partial edge
+rewrites / wrong representative / stale entry / extra changed
+block / two groups in one witness). Pins: zero moves. A/B
+median 17.70s -> 17.14s (both medians inside the warm spread;
+gate fires only on CfgGraph bodies). **Residual: 2** (C13,
+C16), plus the S15 CfgGraph inlining residual unchanged.
+
+## Addendum S23 (C13: CFG branch-chain load hoisting)
+
+`cfg_branch_load_hoist` stmt rule gates
+`hoist_cfg_branch_chain_loads` + `extract_pure_cfg_load_in_cmp`
+(`ssa_opt.rs` GVN-walker CfgGraph arm, calls before the S22
+block merge). **Checker (`trust.rs`):** whole-CfgGraph
+witness, one hoist per admission; re-derives the extractable
+load (helper mirrored arm-for-arm incl. the mutated-base
+scan with slot-64 call-kill mirror), the root-skip rule and
+the else-first single-pred chain walk; builds the expected
+after (append `Assign{dest, load}` at the root's stmt end +
+exact subexpr replacement in root/chain conds) and requires
+exact equality. Obligations beyond the mirror:
+droppable index expression; window write-scan (F4-lite
+rules) over base+index reads covering chain statements
+**and** root/chain conditions (a Call in the root cond
+evaluating before the load operand would feed the original
+load the post-call value) plus an explicit expr-store scan
+(`ArrayLit`/`ArrayRepeat`/`StructLit` slot stores are
+invisible to the F4-lite scan -- checker strengthening);
+destination freshness for the site's shared `__cfg_ch` slot
+(later hoist overwriting it while earlier `Var(dest)` reads
+stay reachable without reset denies -- a latent site hazard
+recorded here). **Trap exposure (core):** form totality
+verified in codegen -- `Index` is an unchecked load (never
+traps; oracle OOB reads 0), `StrByteAt` returns the -1
+sentinel OOB in both VM and oracle; `SliceGet` **traps** in
+the VM (panic 102; oracle returns 0 -- pre-existing
+divergence, gate judges by VM behavior) and is admitted
+only with a BCE in-bounds proof re-derived from dominating
+guard edges in the witness (`idx >= 0` via guard or literal
+interval, `idx < SliceLen(base)` via guard, no writes to
+read slots between guard and root; annotations never
+trusted). Note vs. design text: the helper accepts
+`Index`/`StrByteAt`/`SliceGet` (no `SafeGetOr` reaches it);
+totality judged per actual form. **Wiring:** per-application
+admission (S21/S22 pattern); deny leaves the chain
+untouched, admitted neighbours unaffected (batch semantics
+change pinned by `site_batch_strbyte_accepts_slicegget_denies`);
+counters post-admission. Reachability on plain sources:
+zero (probe: strbyte chain / regex DFA / array chain at
+O1-O3 leave no CfgGraph in final bodies, `gvn_elim=0`), so
+site tests are hand-built SIR through the owner + oracle
+(dense block ids == positions -- oracle dispatches
+positionally; `Let`-init `ArrayLit` / `SliceFromArray`
+materialize array/slice bases). Tests: 23 cases in
+`tests/cfg_load_hoist_tests.rs` (checker accepts/denies incl.
+OOB-unproven SliceGet, partial guards, store-between-guards,
+cond-Call, forged insert/substitution/root-skip, freshness;
+site: StrByteAt/Index chains hoist + oracle, guarded
+SliceGet hoists + oracle on matched and skipping paths,
+unguarded SliceGet denied with original semantics pinned by
+output). Pins: zero moves. A/B median 16.98s -> 17.16s
+(warm spread; gate fires only on CfgGraph bodies).
+**Residual: 1** (C16), plus the S15 CfgGraph inlining
+residual unchanged.

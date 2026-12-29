@@ -638,3 +638,38 @@ hand-built SIR through the public owner + oracle execution.
 Pins: zero moves. Compile-time wall median 19.03s -> 17.98s
 (within session warm spread; checker runs only on qualified
 fold candidates).
+
+## Addendum S22: cfg_block_merge (C12)
+
+Site: `dedup_identical_cfg_blocks`, GVN-walker CfgGraph arm
+(`ssa_opt.rs`), after `hoist_cfg_branch_chain_loads`, up to
+4 passes. Rule `CfgBlockMerge` (whole-graph): exact
+first-occurrence partition by literal (stmts, term) equality
+(`Jump(self)` with distinct ids never groups) +
+expected-after built by mirroring the site (representative
+with fallthrough preference, entry/edge remap, retain, dense
+reindex). Per-group admission; deny leaves the group, admitted
+neighbours stay (pinned). 16 tests; pins zero moved; A/B
+17.70s -> 17.14s median (warm-spread noise; gate fires only on
+CfgGraph bodies, unreachable from plain sources per probe).
+Residual C: 2 (C13, C16).
+
+## Addendum S23: cfg_branch_load_hoist (C13)
+
+Site: `hoist_cfg_branch_chain_loads` +
+`extract_pure_cfg_load_in_cmp` (GVN-walker CfgGraph arm,
+ssa_opt.rs). Rule `CfgBranchLoadHoist` (whole-graph): helper
+mirrored arm-for-arm (mutated-base scan, root-skip,
+else-first chain walk) + checker-built expected-after
+exact equality. Trap discharge by actual form (verified in
+codegen): `Index` total (unchecked VM load), `StrByteAt`
+total (-1 sentinel), `SliceGet` traps (VM panic 102;
+oracle 0) -> admitted only with BCE proof from dominating
+guards (`idx>=0`, `idx<SliceLen(base)`, write-free span).
+Plus: droppable index, window write-scan incl. conds and
+expr-store scan, shared-`__cfg_ch`-slot freshness (latent
+site hazard gated). Per-application admission; deny leaves
+the chain, neighbours unaffected (pinned). 23 tests; pins
+zero moved; A/B 16.98s -> 17.16s median (warm-spread noise;
+gate fires only on CfgGraph bodies, unreachable from plain
+sources per probe). Residual C: 1 (C16).
