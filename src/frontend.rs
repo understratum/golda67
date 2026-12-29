@@ -12713,6 +12713,89 @@ impl SinglePassCompiler {
         }
     }
 
+    fn lower_select_with_preludes(
+        &mut self,
+        cond: SirExpr,
+        then_v: ExprOut,
+        else_v: ExprOut,
+        then_pre: Vec<SirStmt>,
+        else_pre: Vec<SirStmt>,
+        joined_ty: Type,
+    ) -> Result<ExprOut, Diagnostic> {
+        if let Type::Struct(ref rs) = joined_ty {
+            let res_slot = self.alloc_local_checked("__select_struct".into(), joined_ty.clone())?;
+            let zero_fields = self
+                .structs
+                .iter()
+                .find(|s| s.name == *rs)
+                .map(|s| {
+                    s.fields
+                        .iter()
+                        .map(|(_, ft)| crate::adt_generics::default_zero_sir_for_scalar(ft))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![SirExpr::Int(0)]);
+            self.pending_stmts.push(SirStmt::Let {
+                slot: res_slot,
+                init: SirExpr::StructLit {
+                    slot: res_slot,
+                    fields: zero_fields,
+                },
+            });
+            let mut tb = then_pre;
+            let t_leaves = self.extract_value_leaf_exprs(then_v.sir, &joined_ty, &mut tb)?;
+            for (q, le) in t_leaves.into_iter().enumerate() {
+                tb.push(SirStmt::FieldAssign {
+                    base_slot: res_slot,
+                    offset_slots: q,
+                    val: le,
+                });
+            }
+            let mut eb = else_pre;
+            let e_leaves = self.extract_value_leaf_exprs(else_v.sir, &joined_ty, &mut eb)?;
+            for (q, le) in e_leaves.into_iter().enumerate() {
+                eb.push(SirStmt::FieldAssign {
+                    base_slot: res_slot,
+                    offset_slots: q,
+                    val: le,
+                });
+            }
+            self.pending_stmts.push(SirStmt::If {
+                cond,
+                then_body: tb,
+                else_body: eb,
+            });
+            return Ok(ExprOut::simple(SirExpr::Var(res_slot), joined_ty, None));
+        }
+        let slot = self.alloc_local_checked("__select_effect".into(), joined_ty.clone())?;
+        self.pending_stmts.push(SirStmt::Let {
+            slot,
+            init: crate::adt_generics::default_zero_sir_for_scalar(&joined_ty),
+        });
+        if self.type_contains_slice(&joined_ty)
+            && (Self::expr_uses_local_frame_slice(&then_v.sir, &self.local_slice_tainted_slots)
+                || Self::expr_uses_local_frame_slice(&else_v.sir, &self.local_slice_tainted_slots))
+        {
+            self.local_slice_tainted_slots.insert(slot);
+        }
+        let mut tb = then_pre;
+        tb.push(SirStmt::Assign {
+            slot,
+            val: then_v.sir,
+        });
+        let mut eb = else_pre;
+        eb.push(SirStmt::Assign {
+            slot,
+            val: else_v.sir,
+        });
+        self.pending_stmts.push(SirStmt::If {
+            cond,
+            then_body: tb,
+            else_body: eb,
+        });
+        Ok(ExprOut::simple(SirExpr::Var(slot), joined_ty, None))
+    }
+
     fn lower_overflow_runtime(
         &mut self,
         name: &str,
@@ -12916,6 +12999,55 @@ impl SinglePassCompiler {
                 val: edge_value,
             }],
             normal_body,
+        );
+        self.pending_stmts.extend(Self::if_body(
+            bin(BinOp::Ne, bv, SirExpr::Int(0)),
+            edge_body,
+            Vec::new(),
+        ));
+        Ok(ExprOut::simple(
+            SirExpr::Var(result_slot),
+            Type::int(),
+            None,
+        ))
+    }
+
+    fn lower_trunc_runtime(
+        &mut self,
+        mut a: ExprOut,
+        mut b: ExprOut,
+        b_start: usize,
+    ) -> Result<ExprOut, Diagnostic> {
+        self.snapshot_ordered_operands(&mut a, &mut b, b_start)?;
+        let bin = Self::binary_sir;
+        let av = a.sir;
+        let bv = b.sir;
+        let result_slot = self.alloc_local_checked("__trunc_result".into(), Type::int())?;
+        self.pending_stmts.push(SirStmt::Let {
+            slot: result_slot,
+            init: SirExpr::Int(0),
+        });
+        let normal = SirStmt::Assign {
+            slot: result_slot,
+            val: SirExpr::StdCall {
+                func: StdFn::DivOr,
+                args: vec![av.clone(), bv.clone(), SirExpr::Int(0)],
+            },
+        };
+        // Match constant wrapping_div: zero divisor yields zero and MIN/-1
+        // yields MIN. Keep DivOr out of both hardware edge cases.
+        let signed_overflow = bin(
+            BinOp::And,
+            bin(BinOp::Eq, av.clone(), SirExpr::Int(i64::MIN)),
+            bin(BinOp::Eq, bv.clone(), SirExpr::Int(-1)),
+        );
+        let edge_body = Self::if_body(
+            signed_overflow,
+            vec![SirStmt::Assign {
+                slot: result_slot,
+                val: SirExpr::Int(i64::MIN),
+            }],
+            vec![normal],
         );
         self.pending_stmts.extend(Self::if_body(
             bin(BinOp::Ne, bv, SirExpr::Int(0)),
@@ -16060,11 +16192,29 @@ impl SinglePassCompiler {
             "select" => {
                 let cond = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
+                let branch_start = self.pending_stmts.len();
                 let t_val = self.parse_expr()?;
+                let then_pre = self.pending_stmts.split_off(branch_start);
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let f_val = self.parse_expr()?;
+                let else_pre = self.pending_stmts.split_off(branch_start);
+                let joined_ty = if t_val.ty.is_int() {
+                    Type::Int(t_val.ty.interval().join(f_val.ty.interval()))
+                } else {
+                    t_val.ty.clone()
+                };
                 if let Some(ComptimeVal::Bool(b)) = cond.comptime {
+                    self.pending_stmts.extend(if b { then_pre } else { else_pre });
                     if b { t_val } else { f_val }
+                } else if !then_pre.is_empty() || !else_pre.is_empty() {
+                    self.lower_select_with_preludes(
+                        cond.sir,
+                        t_val,
+                        f_val,
+                        then_pre,
+                        else_pre,
+                        joined_ty,
+                    )?
                 } else {
                     let ty = t_val.ty.clone();
                     ExprOut::simple(
@@ -16118,14 +16268,7 @@ impl SinglePassCompiler {
                 } else if matches!(name, "div_floor" | "mod_floor") {
                     self.lower_floor_runtime(name, a, b, b_start)?
                 } else {
-                    ExprOut::simple(
-                        SirExpr::StdCall {
-                            func: StdFn::DivOr,
-                            args: vec![a.sir, b.sir, SirExpr::Int(0)],
-                        },
-                        Type::int(),
-                        None,
-                    )
+                    self.lower_trunc_runtime(a, b, b_start)?
                 }
             }
             _ => unreachable!("numeric intrinsic dispatcher"),
@@ -19258,6 +19401,58 @@ impl SinglePassCompiler {
         ))
     }
 
+    fn pending_div_or_fallback(
+        &mut self,
+        func: StdFn,
+        mut args: Vec<ExprOut>,
+        mut fallback_pre: Vec<SirStmt>,
+    ) -> Result<ExprOut, Diagnostic> {
+        // The first two operands were snapshotted while parsing; only the
+        // fallback expression and its preludes remain conditional.
+        let a = args.remove(0);
+        let b = args.remove(0);
+        let fallback = args.remove(0);
+        let av = a.sir;
+        let bv = b.sir;
+        let bin = Self::binary_sir;
+        let signed_overflow = bin(
+            BinOp::And,
+            bin(BinOp::Eq, av.clone(), SirExpr::Int(i64::MIN)),
+            bin(BinOp::Eq, bv.clone(), SirExpr::Int(-1)),
+        );
+        let fallback_cond = bin(
+            BinOp::Or,
+            bin(BinOp::Eq, bv.clone(), SirExpr::Int(0)),
+            signed_overflow,
+        );
+        let result_slot = self.alloc_local_checked("__div_or_fallback".into(), Type::int())?;
+        self.pending_stmts.push(SirStmt::Let {
+            slot: result_slot,
+            init: SirExpr::Int(0),
+        });
+        let normal = SirStmt::Assign {
+            slot: result_slot,
+            val: SirExpr::StdCall {
+                func,
+                args: vec![av, bv, SirExpr::Int(0)],
+            },
+        };
+        fallback_pre.push(SirStmt::Assign {
+            slot: result_slot,
+            val: fallback.sir,
+        });
+        self.pending_stmts.extend(Self::if_body(
+            fallback_cond,
+            fallback_pre,
+            vec![normal],
+        ));
+        Ok(ExprOut::simple(
+            SirExpr::Var(result_slot),
+            Type::int(),
+            None,
+        ))
+    }
+
     fn pending_fallback_read(&mut self,mut target:ExprOut,index:ExprOut,fallback:ExprOut,mut pre:Vec<SirStmt>,len:Option<usize>,ty:Type)->Result<ExprOut,Diagnostic>{
         if !matches!(target.sir,SirExpr::Var(_)){
             let slot=self.alloc_local_checked("__read_target".into(),target.ty.clone())?;let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
@@ -19576,7 +19771,22 @@ impl SinglePassCompiler {
         while self.lexer.peek()?.kind != TokenKind::RParen {
             let argument_start=self.pending_stmts.len();
             let argument=self.parse_expr()?;
-            if matches!(func,StdFn::BufRead|StdFn::GetOr)&&args.len()==2{fallback_pre=self.pending_stmts.split_off(argument_start);}
+            let div_or_mod=matches!(func,StdFn::DivOr|StdFn::ModOr);
+            if matches!(func,StdFn::BufRead|StdFn::GetOr|StdFn::DivOr|StdFn::ModOr)&&args.len()==2{
+                let pre=self.pending_stmts.split_off(argument_start);
+                if !div_or_mod||!pre.is_empty(){
+                    fallback_pre=pre;
+                    if div_or_mod{
+                        // Preserve source order before the conditional fallback.
+                        // Earlier arguments may already have been snapshotted by
+                        // the generic capture above; snapshotting those slots again
+                        // is harmless and keeps this path simple and deterministic.
+                        for value in &mut args{
+                            self.snapshot_pending_operand(value)?;
+                        }
+                    }
+                }
+            }
             else if self.pending_stmts.len()!=argument_start{
                 let pre=self.pending_stmts.split_off(argument_start);
                 for value in &mut args{
@@ -20429,6 +20639,16 @@ impl SinglePassCompiler {
             let tys: Vec<&Type> = args.iter().map(|a| &a.ty).collect();
             Self::reject_bitint_scalar_operand(&format!("{func:?}"), &tys, span)?;
         }
+        // Effectful fallback operands must remain conditional even when the
+        // divisor literals would otherwise permit CTFE. Without this split,
+        // a valid constant divisor silently runs (or drops) fallback effects.
+        if !fallback_pre.is_empty()
+            && matches!(func, StdFn::DivOr | StdFn::ModOr)
+            && args.len() == 3
+        {
+            return self.pending_div_or_fallback(func, args, fallback_pre);
+        }
+
         // General Comptime evaluation for any pure std function!
         if func.is_pure() {
             if let Some(ct_args) = self.clone_comptime_args(&args, span)? {

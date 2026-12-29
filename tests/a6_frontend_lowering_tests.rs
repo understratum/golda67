@@ -102,6 +102,8 @@ fn runtime_numeric_operands_execute_once_in_source_order() {
         ("overflow_mul", "5, 0", "5\n0\n0\n"),
         ("div_floor", "-7, 3", "-7\n3\n-3\n"),
         ("mod_floor", "-7, 3", "-7\n3\n2\n"),
+        ("div_trunc", "-7, 3", "-7\n3\n-2\n"),
+        ("div_exact", "10, 2", "10\n2\n5\n"),
     ] {
         let body = if name.starts_with("overflow_") {
             format!("if @{name}(effect(a), effect(b)) {{ return 1 }} return 0")
@@ -233,6 +235,124 @@ fn runtime_floor_lowering_compiles_for_all_targets() {
         for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
             golda::compile_source_with_options(src, target, Default::default(), tier, None)
                 .unwrap_or_else(|error| panic!("{target:?} {tier:?}: {error:?}"));
+        }
+    }
+}
+
+#[test]
+fn runtime_truncating_division_edges_match_constant_path() {
+    let src = r#"
+        fn trunc(a: int, b: int) -> int { return @div_trunc(a, b) }
+        fn exact(a: int, b: int) -> int { return @div_exact(a, b) }
+        fn main() -> int {
+            println(trunc(5, 0)); println(@div_trunc(5, 0))
+            println(trunc(MIN_I64, -1)); println(@div_trunc(MIN_I64, -1))
+            println(exact(5, 0)); println(@div_exact(5, 0))
+            println(exact(MIN_I64, -1)); println(@div_exact(MIN_I64, -1))
+            println(trunc(-7, 3)); println(@div_trunc(-7, 3))
+            println(exact(10, 2)); println(@div_exact(10, 2))
+            return 0
+        }
+    "#;
+    let program = compile_program(src);
+    golda::sir_verify::verify_program(&program).unwrap();
+    for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+        let (code, out) = run_native(src, "truncating_edges", tier);
+        assert_eq!(code, 0, "{tier:?}");
+        assert_eq!(out, "0\n0\n-9223372036854775808\n-9223372036854775808\n0\n0\n-9223372036854775808\n-9223372036854775808\n-2\n-2\n5\n5\n", "{tier:?}");
+    }
+}
+
+#[test]
+fn select_preludes_are_lazy_for_runtime_and_constant_conditions() {
+    for (index, (condition, expected)) in [
+        ("black_box(true)", "true"),
+        ("black_box(false)", "false"),
+        ("true", "true"),
+        ("false", "false"),
+    ].into_iter().enumerate() {
+        let src = r#"
+            struct Flag { ok: bool }
+            fn step(s: &mut [int], value: bool) -> Flag {
+                s[0] = s[0] + 1
+                return Flag::{ok:value}
+            }
+            fn main() -> int {
+                let mut a = [0]
+                let selected = @select(CONDITION, step(&mut a, true).ok, step(&mut a, false).ok)
+                let selected_struct = @select(CONDITION, step(&mut a, true), step(&mut a, false))
+                println(selected)
+                println(selected_struct.ok)
+                println(a[0])
+                return 0
+            }
+        "#.replace("CONDITION", condition);
+        let program = compile_program(&src);
+        golda::sir_verify::verify_program(&program).unwrap();
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            let (code, out) = run_native(&src, &format!("select_prelude_{index}"), tier);
+            assert_eq!(code, 0, "{condition} {tier:?}");
+            assert_eq!(out, format!("{expected}\n{expected}\n2\n"), "{condition} {tier:?}");
+        }
+    }
+}
+
+#[test]
+fn generic_fallback_capture_preserves_operand_order() {
+    for func in ["div_or", "mod_or"] {
+        let normal = if func == "div_or" { 3 } else { 1 };
+        let src = format!(r#"
+            fn effect(x:int)->int {{ println(x); return x }}
+            fn calc(a:int,b:int)->int {{ return {func}(effect(a),effect(b),effect(7)) }}
+            fn main()->int {{
+                println(calc(7,2))
+                println(calc(7,0))
+                println(calc(MIN_I64,-1))
+                return 0
+            }}
+        "#);
+        let program = compile_program(&src);
+        golda::sir_verify::verify_program(&program).unwrap();
+        let expected = format!("7\n2\n{normal}\n7\n0\n7\n7\n-9223372036854775808\n-1\n7\n7\n");
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            let (code, out) = run_native(&src, &format!("fallback_order_{func}"), tier);
+            assert_eq!(code, 0, "{func} {tier:?}");
+            assert_eq!(out, expected, "{func} {tier:?}");
+        }
+    }
+}
+
+#[test]
+fn generic_div_or_mod_or_fallback_preludes_are_lazy() {
+    for func in ["div_or", "mod_or"] {
+        for (a, b, expected, count) in [
+            (7, 2, if func == "div_or" { 3 } else { 1 }, 0),
+            (7, 0, 7, 1),
+            (i64::MIN, -1, 7, 1),
+        ] {
+            let a_literal = if a == i64::MIN { "MIN_I64".to_string() } else { a.to_string() };
+            let src = format!(r#"
+                struct Boxed {{ value:int }}
+                fn step(s:&mut[int])->Boxed {{
+                    s[0]=s[0]+1
+                    return Boxed::{{value:7}}
+                }}
+                fn calc(a:int,b:int,s:&mut[int])->int {{ return {func}(a,b,step(s).value) }}
+                fn main()->int {{
+                    let mut a=[0]
+                    let x=calc(black_box({a_literal}),black_box({b}),&mut a)
+                    println(x)
+                    println(a[0])
+                    return 0
+                }}
+            "#);
+            let program = compile_program(&src);
+            golda::sir_verify::verify_program(&program).unwrap();
+            for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+                let (code, out) = run_native(&src, &format!("fallback_{func}_{a}_{b}"), tier);
+                assert_eq!(code, 0, "{func} {a} {b} {tier:?}");
+                assert_eq!(out, format!("{expected}\n{count}\n"), "{func} {a} {b} {tier:?}");
+            }
         }
     }
 }
