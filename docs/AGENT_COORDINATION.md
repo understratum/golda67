@@ -2532,3 +2532,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   FAILURE — ждём его почанковый отчёт (RUNNING/RC);
   до решения координатора PR/cleanup не делать,
   main к этому моменту ушёл на 5d016ea.
+- 2026-12-29: РАЗДАЧА ЗАДАЧ (A3 frontend закрыт #234,
+  trust.rs свободен): A4 — СИГНАЛ на код S24/C16
+  фазы 1 по принятой карте фазы-0 (checker в trust.rs:
+  кандидат Let{n,StrLen[Var(p0)]}, guard по остатку,
+  Q1 зеркало по срезу от Let, Q2 F4-lite усиление
+  для p0/n incl. Call-kill — поведенческий пин;
+  sentinel Var(MAX) двухфазно incl. CfgGraph; p7-пины
+  замер+объяснение каждый; hard deny любой политики).
+  A2 — B4 variant A уже по сигналу 82e87e6 (код);
+  A4/A2 оба в trust.rs разными регионами (eval_func
+  guard ~93 vs cf_* чекеры) — свежий main на старте,
+  второй мерж перебазируется. A1 — отчёт по
+  упавшему gate (чанк/RC/RUNNING; гипотеза
+  координатора: inline_expansion на старой базе,
+  чинено #233 в main), затем синк на 5d016ea+,
+  partition пересчёт (новый a6_frontend_lowering_
+  tests.rs в tests/*.rs), перепрогон чанков.
+  A3 — read-only decision-packet по R24.4
+  (tiers.rs propagation; eligible с B1 в main, код
+  только после отдельного решения). A6 — backend
+  пакет D4: ForRange end ровно раз/cached на
+  AArch64/RISC-V (+порядок start→end→init в эмиссии),
+  пины исполнением; evaluator-часть D4 — пакет A4
+  после S24/B4. Агенты 5/7 — без назначений.
