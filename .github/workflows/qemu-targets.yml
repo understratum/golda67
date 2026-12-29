@@ -41,6 +41,12 @@ jobs:
           GOLDA_QEMU_TARGET: ${{ matrix.target }}
           GOLDA_QEMU: ${{ matrix.qemu }}
         run: cargo test --test backend_evaluation_order_tests -- --nocapture
+      - name: Run inline expansion pins
+        shell: bash
+        env:
+          GOLDA_QEMU_TARGET: ${{ matrix.target }}
+          GOLDA_QEMU: ${{ matrix.qemu }}
+        run: cargo test --test inline_expansion_tests -- --nocapture
       - name: Run affected native order regressions
         if: matrix.name == 'aarch64'
         shell: bash
