@@ -3663,4 +3663,35 @@ mod forced_collision_tests {
         assert_eq!(code, 1213, "a hash-only reuse would return 1212");
         assert_eq!(targets, 2);
     }
+
+    /// Automatic (call-site) projection of a `while` interpreter (`__autofut_`, frontend
+    /// `try_auto_futamura_target`). Two static programs of equal length and different
+    /// contents share one forced hash. Expected values: PROG_A = [1,3,2,5] gives (x+3)*5 = 65,
+    /// PROG_B = [2,5,1,3] gives x*5+3 = 53 at x = 10. The third call repeats PROG_A and must
+    /// reuse its target, so exactly two `__autofut_run_vm_` targets exist.
+    #[test]
+    fn forced_collision_auto_projection_compares_static_values() {
+        use crate::ast::OptTier;
+        use crate::cpu::CpuFeatures;
+        let _forced = ForcedStaticHash::force(0xC0_111D_E3);
+        let src = "fn run_vm(prog: &[int], x: int) -> int {
+                let mut acc = x
+                let mut pc = 0
+                while pc < 4 {
+                    if prog[pc] == 1 { acc = acc + prog[pc + 1] } else { acc = acc * prog[pc + 1] }
+                    pc = pc + 2
+                }
+                return acc
+            }
+            const PROG_A: [int; 4] = [1, 3, 2, 5]
+            const PROG_B: [int; 4] = [2, 5, 1, 3]
+            fn main() -> int { return run_vm(&PROG_A, 10) * 10000 + run_vm(&PROG_B, 10) * 100 + run_vm(&PROG_A, 10) }";
+        let prog = SinglePassCompiler::with_cpu_and_tier(src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), OptTier::O3)
+            .compile_unoptimized()
+            .unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+        let targets = prog.funcs.iter().filter(|f| f.name.starts_with("__autofut_run_vm_")).count();
+        let code = eval_sir_program(&prog, 1_000_000).return_code;
+        assert_eq!(code, 655_365, "a hash-only reuse would return 65 for PROG_B");
+        assert_eq!(targets, 2, "expected one auto target per distinct static program");
+    }
 }
