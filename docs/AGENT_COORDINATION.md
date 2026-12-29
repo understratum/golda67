@@ -2996,3 +2996,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   остаток. Пины: частичный spawn failure, смерть
   ребёнка сигналом; неинжектируемое рантаймно —
   emission-пин честно.
+- 2026-12-29: агент 4 срез 1b смержен как PR #244
+  (abc2d5d) после 6/6: DivOr/ModOr total+lazy в
+  reference/memory/VM (VM — hidden-local делитель,
+  replay v3 с валидацией hidden в decode; trust/
+  CTFE eager расхождение запинено, не тронуто).
+  Попутно закрыт VM-leg долг среза 1: VM ForRange
+  кэширует end в hidden local после start (fuel
+  паритет 94==94 замерен, Δ7-пин coverage→0,
+  mutation-пин в паритет, corpus differential снова
+  полное равенство) и slice_writes пин под Bounds.
+  Оба красных сьюта на cc11056 подтверждены агентом
+  бейзлайном до правок (латентный долг #241, не
+  регрессия среза 1b). Остаток evaluator-семантики:
+  VM-leg закрыт; trust DivOr/CTFE-авторитет —
+  отдельное решение; срез 2 (checker droppable/
+  C14/DCE) следующим пакетом агента 4.
