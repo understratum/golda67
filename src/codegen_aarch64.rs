@@ -133,6 +133,14 @@ impl<'a> Aarch64Emitter<'a> {
         self.call_fixups.push(CallFixupA64 { instr_byte_offset: call_off, target: func_name.to_string() });
     }
 
+    fn emit_exit_102(&mut self) {
+        // Linux exit_group(102), matching the x86 SliceGet trap contract.
+        self.emit_mov64_imm(0, 102);
+        self.emit_mov64_imm(8, 94);
+        self.emit32(0xD400_0001); // SVC #0
+        self.emit32(0xD420_0000); // BRK #0 if the syscall unexpectedly returns
+    }
+
     fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
         if elem_size != 8 {
             self.failure = Some("AArch64 target SliceGet currently supports 64-bit elements only".into());
@@ -153,7 +161,7 @@ impl<'a> Aarch64Emitter<'a> {
         self.emit32(0xD340_0000 | (61 << 16) | (60 << 10) | (2 << 5) | 2); // LSL X2, X2, #3
         self.emit32(0xF862_6800); // LDR X0, [X0, X2]
         let skip_invalid = self.code.len(); self.emit32(0x1400_0000);
-        let invalid = self.code.len(); self.emit_mov64_imm(0, u64::MAX - 21);
+        let invalid = self.code.len(); self.emit_exit_102();
         let end = self.code.len();
         for (at, cond) in [(negative, 0xB_u32), (out_of_bounds, 0x2_u32)] {
             let rel = ((invalid as isize - at as isize) / 4) as i32;
@@ -843,16 +851,27 @@ impl<'a> Aarch64Emitter<'a> {
                 then_val,
                 else_val,
             } => {
-                self.emit_expr(then_val);
-                self.emit_push_x0();
-                self.emit_expr(else_val);
-                self.emit_push_x0();
+                // Condition first, then evaluate only the selected arm. This
+                // preserves lazy Select traps and effects on AArch64.
                 self.emit_expr(cond);
-                self.emit_pop_reg(2); // `X2 = else`
-                self.emit_pop_reg(1); // `X1 = then`
-                self.emit32(0xF100_001F); // `CMP X0, #0`
-                // `CSEL X0, X1, X2, NE` (`9A821020`)
-                self.emit32(0x9A82_1020);
+                self.emit32(0xF100_001F); // CMP X0, #0
+                let else_branch = self.code.len();
+                self.emit32(0x5400_0000); // B.EQ else (patched below)
+                self.emit_expr(then_val);
+                let end_jump = self.code.len();
+                self.emit32(0x1400_0000); // B end (patched below)
+                let else_pos = self.code.len();
+                self.emit_expr(else_val);
+                let end_pos = self.code.len();
+
+                let rel = ((else_pos as isize - else_branch as isize) / 4) as i32;
+                self.code[else_branch..else_branch + 4].copy_from_slice(
+                    &(0x5400_0000 | (((rel as u32) & 0x7FFFF) << 5)).to_le_bytes(),
+                );
+                let rel = ((end_pos as isize - end_jump as isize) / 4) as i32;
+                self.code[end_jump..end_jump + 4].copy_from_slice(
+                    &(0x1400_0000 | ((rel as u32) & 0x03FF_FFFF)).to_le_bytes(),
+                );
             }
             SirExpr::Lea {
                 base,
@@ -860,7 +879,15 @@ impl<'a> Aarch64Emitter<'a> {
                 scale,
                 disp,
             } => {
-                self.emit_expr(index);
+                // Evaluate base first when present, then index. Keep the base
+                // on the stack while the index is computed and scaled.
+                if let Some(b) = base {
+                    self.emit_expr(b);
+                    self.emit_push_x0();
+                    self.emit_expr(index);
+                } else {
+                    self.emit_expr(index);
+                }
                 let sh = match scale {
                     2 => 1u32,
                     4 => 2u32,
@@ -873,10 +900,8 @@ impl<'a> Aarch64Emitter<'a> {
                     let imms = 63 - sh;
                     self.emit32(0xD340_0000 | (immr << 16) | (imms << 10));
                 }
-                if let Some(b) = base {
-                    self.emit_push_x0();
-                    self.emit_expr(b);
-                    self.emit_pop_reg(1);
+                if base.is_some() {
+                    self.emit_pop_reg(1); // X1 = base, X0 = scaled index
                     self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
                 }
                 if *disp != 0 {

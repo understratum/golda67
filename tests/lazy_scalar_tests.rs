@@ -6179,8 +6179,9 @@ fn typed_existing_runtime_inside_direct_call_keeps_effect_order() {
     let out = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(out.status.code(), Some(8));
-    // Existing backend evaluates these argument expressions right-to-left.
-    assert_eq!(out.stdout, b"4\n3\n9\n");
+    // General user calls materialize arguments from left to right before
+    // marshaling them into the ABI registers/stack.
+    assert_eq!(out.stdout, b"3\n4\n9\n");
 }
 
 #[test]
