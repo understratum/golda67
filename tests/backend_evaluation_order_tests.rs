@@ -407,9 +407,14 @@ fn slice_set_order_program() -> CompiledProgram {
 
 fn slice_set_computed_base_order_program() -> CompiledProgram {
     let array = Type::Array(Box::new(Type::int()), 1);
-    let computed_base = SirExpr::StdCall {
+    let view = || SirExpr::StdCall {
         func: StdFn::SliceFromArray,
-        args: vec![v(0), call("mark", vec![i(40)])],
+        args: vec![v(0), i(1)],
+    };
+    let computed_base = SirExpr::Select {
+        cond: Box::new(call("condition", vec![])),
+        then_val: Box::new(view()),
+        else_val: Box::new(view()),
     };
     let set = SirExpr::StdCall {
         func: StdFn::SliceSet {
@@ -441,6 +446,7 @@ fn slice_set_computed_base_order_program() -> CompiledProgram {
         ],
     );
     let mut program = program(vec![main]);
+    program.funcs.push(condition_function());
     program.funcs.push(mark_function());
     program
 }
@@ -537,7 +543,7 @@ fn fixtures() -> Vec<(&'static str, CompiledProgram, i32)> {
         ("slice_set_oob", slice_set_program(i(1), i(99), false), 102),
         ("slice_set_roundtrip", slice_set_program(i(0), i(91), true), 91),
         ("slice_set_index_before_value", slice_set_order_program(), 41),
-        ("slice_set_computed_base_first", slice_set_computed_base_order_program(), 40),
+        ("slice_set_computed_base_first", slice_set_computed_base_order_program(), 43),
     ]
 }
 
