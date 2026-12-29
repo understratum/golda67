@@ -172,7 +172,7 @@ fn for_range_drains_direct_and_aggregate_bound_preludes() {
 }
 
 #[test]
-fn for_range_captures_pure_start_before_effectful_end() {
+fn for_range_captures_pure_bounds_around_effectful_bounds() {
     let src = r#"
         fn set(a: &mut [int], x: int) -> int { a[0] = x; return x }
         fn main() -> int {
@@ -181,14 +181,33 @@ fn for_range_captures_pure_start_before_effectful_end() {
             for i in values[0]..set(&mut values, 3) { total += i }
             println(total)
             println(values[0])
+            values[0] = 3
+            let mut reverse_total = 0
+            for i in set(&mut values, 0)..values[0] { reverse_total += i }
+            println(reverse_total)
+            println(values[0])
             return 0
         }
     "#;
     let program = compile_program(src);
     golda::sir_verify::verify_program(&program).unwrap();
+    let main = program.funcs.iter().find(|f| f.name == "main").unwrap();
+    let ranges = main
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            golda::ast::SirStmt::ForRange { start, end, .. } => Some((start, end)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    for (start, end) in ranges {
+        assert!(matches!(start, golda::ast::SirExpr::Var(_)));
+        assert!(matches!(end, golda::ast::SirExpr::Var(_)));
+    }
     for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
         let (code, out) = run_native(src, "for_mutable_start", tier);
         assert_eq!(code, 0, "{tier:?}");
-        assert_eq!(out, "3\n3\n", "{tier:?}");
+        assert_eq!(out, "3\n3\n0\n0\n", "{tier:?}");
     }
 }
