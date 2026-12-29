@@ -1,0 +1,44 @@
+name: TEMP bins-examples-doc diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: bins-examples-doc (no-run first)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --bins --examples --no-run > gate-logs/nr.log 2>&1
+          echo "nr_rc=$?" > gate-logs/nr.rc
+          cat gate-logs/nr.rc
+      - name: annotate no-run errors
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          cat gate-logs/nr.rc
+          grep -nE "^error|^ *--> |could not compile|aborting" gate-logs/nr.log | head -60 | while IFS= read -r l; do echo "::error title=nr::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: doc tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --doc > gate-logs/doc.log 2>&1
+          echo "doc_rc=$?" > gate-logs/doc.rc
+          cat gate-logs/doc.rc
+      - name: annotate doc
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          cat gate-logs/doc.rc
+          grep -E "^test result|FAILED$|^error" gate-logs/doc.log | head -20 | while IFS= read -r l; do echo "::error title=doc::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
