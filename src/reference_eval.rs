@@ -415,6 +415,17 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                         _=>return Err(EvalError::Unsupported),
                     }
                 },
+                DivOr|ModOr=>{
+                    if args.len()!=3{return Err(EvalError::Arity);}
+                    // Total with lazy fallback (evaluator slice 2, audit
+                    // finding 5): evaluate a, then b; the fallback
+                    // executes only on b==0 or MIN_I64/-1 and is never
+                    // evaluated on a valid divisor.
+                    let a=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
+                    let b=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    if b==0||(a==i64::MIN&&b==-1){ expression(&args[2],env,p,fuel,depth,obs,heap)? }
+                    else { Value::Int(if matches!(func,DivOr) { a.wrapping_div(b) } else { a.wrapping_rem(b) }) }
+                },
                 _=>{
                     let arity=match func{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,crate::stdlib::StdFn::Fma=>3,_=>return Err(EvalError::Unsupported)};
                     if args.len()!=arity{return Err(EvalError::Arity);}

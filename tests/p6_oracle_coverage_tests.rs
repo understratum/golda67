@@ -172,14 +172,17 @@ fn p6_forrange_and_break_continue_tree_vm_native_agree() {
     // exactly once): the tree oracle caches `end` before the loop, while
     // the VM head still re-evaluates it on every check (i=0..7 -> 8 evals).
     // Outcome/observations agree exactly; fuel_used differs by exactly the
-    // 7 extra literal-node evaluations (measured: tree 94, VM 101; the
-    // pre-fix pin asserted full-record equality). VM head caching is a
-    // separate VM-leg change, out of slice-1 scope.
+    // Fuel parity restored (measured: tree 94, VM 94): the VM now caches
+    // the ForRange end in a hidden local, evaluating it once after start
+    // like the tree evaluators. Slice 1 pinned the old +7 divergence
+    // (VM re-evaluated the end literal per head check) and deferred the
+    // VM leg; the corpus differential suite asserted full-record equality
+    // throughout and stayed red on that pin until this fix.
     assert_eq!(tree.outcome, replay.outcome);
     assert_eq!(tree.observations, replay.observations);
     // 0+1+2+4+5+6 = 18 (3 skipped by continue, 7 stops via break)
     assert_eq!(tree.outcome, Ok(Value::Int(18)));
-    assert_eq!(replay.fuel_used, tree.fuel_used + 7, "VM re-evaluates end per head check; tree evaluates once");
+    assert_eq!(replay.fuel_used, tree.fuel_used, "VM caches the ForRange end in a hidden local; fuel parity with tree");
     assert_eq!(native_exit(src, "forrange"), 18);
 }
 

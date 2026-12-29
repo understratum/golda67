@@ -99,7 +99,7 @@ fn slice_writes_agree_across_three_engines() {
         e(c(StdFn::SliceSet { elem_size: 8, is_f32: false }, vec![v(1), i(0), i(77)])),
         e(c(StdFn::SliceSet { elem_size: 1, is_f32: false }, vec![v(1), i(0), i(300)])),
         bind(2, c(StdFn::SliceGet { elem_size: 1, signed: false, bits: 8, is_f32: false }, vec![v(1), i(0)])),
-        e(c(StdFn::SliceSet { elem_size: 1, is_f32: false }, vec![v(1), i(7), i(1)])), // OOB index: silent no-op
+        e(c(StdFn::SliceSet { elem_size: 1, is_f32: false }, vec![v(1), i(7), i(1)])), // OOB index: Bounds error (slice 1; was a silent no-op)
         e(c(StdFn::FreeBuf, vec![v(0)])),
         ret(v(2)),
     ], vec![]);
@@ -108,16 +108,18 @@ fn slice_writes_agree_across_three_engines() {
         Observation::HeapWrite { buffer: 3, offset: 0, value: Value::Int(44) }, // 300 truncated to u8
     ];
     let tree = evaluate_observed(&p, "main", &[], &mut { FUEL });
-    assert_eq!(tree.outcome, Ok(Value::Int(44)));
+    // Slice 1 made OOB SliceSet a trapping Bounds error in reference/VM
+    // (Invalid in memory_oracle) instead of the old silent no-op; the two
+    // in-bounds writes still precede the trap.
+    assert_eq!(tree.outcome, Err(EvalError::Bounds));
     assert_eq!(tree.observations, expected);
     let vm = PreparedProgram::new(&p).unwrap();
     assert_eq!(vm.replay_record("main", &[], FUEL, &mut Scratch::default()), tree);
     // VM portable replay roundtrip carries the heap ops faithfully.
     let back = PreparedProgram::from_bytes(&vm.to_bytes()).unwrap();
     assert_eq!(back.replay_record("main", &[], FUEL, &mut Scratch::default()), tree);
-    let exec = execute(&p, &[], Limits::default()).unwrap();
-    assert_eq!(exec.return_code, 44);
-    assert_eq!(exec.observations, expected);
+    assert!(matches!(execute(&p, &[], Limits::default()), Err(OracleError::Invalid(_))),
+        "memory oracle traps OOB SliceSet as Invalid (slice 1)");
 }
 
 #[test]

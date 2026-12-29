@@ -72,6 +72,11 @@ struct Instruction { fuel: usize, op: Op }
 #[derive(Debug)]
 struct Function {
     code: Vec<Instruction>, params: Vec<(Ty, usize)>, ret: Ty, locals: usize,
+    /// Extra frame slots past the SIR locals (VM-internal temporaries,
+    /// e.g. DivOr's parked divisor). Frame sizing counts them; heap
+    /// ordinal reservation and SIR-slot validation do not (parity
+    /// with reference_eval's reserve(SIR locals) ordinal scheme).
+    hidden: usize,
 }
 #[derive(Debug)]
 pub struct PreparedProgram {
@@ -98,7 +103,7 @@ enum Task<'a> {
 }
 struct Builder<'a> {
     tasks: Vec<Task<'a>>, code: Vec<Instruction>, pending_fuel: usize, labels: Vec<Option<usize>>,
-    names: &'a HashMap<String, usize>, strings: &'a [String], limits: Limits, remaining: &'a mut usize,
+    names: &'a HashMap<String, usize>, strings: &'a [String], sir_locals: usize, hidden_locals: usize, limits: Limits, remaining: &'a mut usize,
 }
 impl<'a> Builder<'a> {
     fn label(&mut self) -> Result<usize, EvalError> {
@@ -126,7 +131,7 @@ impl<'a> Builder<'a> {
     fn room(&self, n: usize) -> Result<(), EvalError> {
         if n > self.limits.preparation_tasks.saturating_sub(self.tasks.len()) { Err(EvalError::ResourceLimit) } else { Ok(()) }
     }
-    fn build(mut self, body: &'a [SirStmt]) -> Result<Vec<Instruction>, EvalError> {
+    fn build(mut self, body: &'a [SirStmt]) -> Result<(Vec<Instruction>, usize), EvalError> {
         self.body(body, 0, None)?;
         while let Some(task) = self.tasks.pop() {
             // Every expansion is bounded before allocating its children.
@@ -232,6 +237,48 @@ impl<'a> Builder<'a> {
                                     if args.len()!=2||string==usize::MAX{self.emit(Op::Fail(EvalError::Unsupported))?;continue;}
                                     self.task(Task::Emit(Op::StrByteAt{string}))?;
                                     self.task(Task::Expr(&args[1],next))?;
+                                },
+                                DivOr|ModOr=>{
+                                    // Total with lazy fallback (evaluator slice 2,
+                                    // audit finding 5): evaluate a, then b; the
+                                    // fallback executes only on b==0 or
+                                    // (a==MIN && b==-1), never on a valid
+                                    // divisor. b is parked in a hidden local
+                                    // (past the SIR slots) so both edge tests
+                                    // can read it without consuming a.
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    let hidden=self.sir_locals+self.hidden_locals; self.hidden_locals+=1;
+                                    let l_nonzero=self.label()?; let l_div=self.label()?; let l_div2=self.label()?; let l_end=self.label()?;
+                                    let op=if matches!(func,crate::stdlib::StdFn::DivOr){BinOp::Div}else{BinOp::Rem};
+                                    self.task(Task::Label(l_end))?;
+                                    self.task(Task::Emit(Op::Binary(op)))?;
+                                    self.task(Task::Label(l_div))?;
+                                    self.task(Task::Emit(Op::Load(hidden)))?;
+                                    self.task(Task::Label(l_div2))?;
+                                    self.task(Task::Emit(Op::Jump(l_end)))?;
+                                    self.task(Task::Expr(&args[2],next))?;
+                                    self.task(Task::Emit(Op::Drop))?;
+                                    self.task(Task::Emit(Op::BranchFalse(l_div2)))?;
+                                    self.task(Task::Emit(Op::Binary(BinOp::Eq)))?;
+                                    self.task(Task::Emit(Op::Const(Value::Int(i64::MIN))))?;
+                                    self.task(Task::Emit(Op::Dup))?;
+                                    self.task(Task::Emit(Op::Drop))?;
+                                    self.task(Task::Emit(Op::BranchFalse(l_div)))?;
+                                    self.task(Task::Emit(Op::Binary(BinOp::Eq)))?;
+                                    self.task(Task::Emit(Op::Const(Value::Int(-1))))?;
+                                    self.task(Task::Emit(Op::Dup))?;
+                                    self.task(Task::Emit(Op::Load(hidden)))?;
+                                    self.task(Task::Label(l_nonzero))?;
+                                    self.task(Task::Emit(Op::Jump(l_end)))?;
+                                    self.task(Task::Expr(&args[2],next))?;
+                                    self.task(Task::Emit(Op::Drop))?;
+                                    self.task(Task::Emit(Op::BranchFalse(l_nonzero)))?;
+                                    self.task(Task::Emit(Op::Binary(BinOp::Eq)))?;
+                                    self.task(Task::Emit(Op::Const(Value::Int(0))))?;
+                                    self.task(Task::Emit(Op::Store(hidden)))?;
+                                    self.task(Task::Emit(Op::Dup))?;
+                                    self.task(Task::Expr(&args[1],next))?;
+                                    self.task(Task::Expr(&args[0],next))?;
                                 },
                                 _=>{
                                     if let Some(arity)=fp_arity(*func){
@@ -361,14 +408,22 @@ impl<'a> Builder<'a> {
                             self.task(Task::Expr(scrut, next))?;
                         }
                         SirStmt::ForRange { iter_slot, start, end, body, .. } => {
-                            // Layout: start -> Store(iter); head: Load(iter),
-                            // end-expr, Lt, BranchFalse(end); body (Break->
-                            // end, Continue->incr); incr: iter+=1 (admin fuel,
-                            // matching the tree oracle's internal increment);
-                            // Jump(head); end:
+                            // Layout: start-expr, end-expr -> Store(hidden
+                            // end slot), Store(iter); head: Load(iter),
+                            // Load(hidden end), Lt, BranchFalse(end); body
+                            // (Break->end, Continue->incr); incr: iter+=1
+                            // (admin fuel, matching the tree oracle's
+                            // internal increment); Jump(head); end:. The end
+                            // is evaluated exactly once, after start and
+                            // before the iterator is written -- the same
+                            // order as the tree evaluators (audit finding 4,
+                            // slice 1); re-evaluating per iteration would
+                            // observe body mutations of the end expression.
                             let head = self.label()?;
                             let incr = self.label()?;
                             let end_label = self.label()?;
+                            let end_slot = self.sir_locals + self.hidden_locals;
+                            self.hidden_locals += 1;
                             self.task(Task::Label(end_label))?;
                             self.task(Task::Emit(Op::Jump(head)))?;
                             self.task(Task::Emit(Op::Store(*iter_slot)))?;
@@ -379,10 +434,12 @@ impl<'a> Builder<'a> {
                             self.body(body, next, Some((end_label, incr)))?;
                             self.task(Task::Emit(Op::BranchFalse(end_label)))?;
                             self.task(Task::Emit(Op::Binary(BinOp::Lt)))?;
-                            self.task(Task::Expr(end, next))?;
+                            self.task(Task::Emit(Op::Load(end_slot)))?;
                             self.task(Task::Emit(Op::Load(*iter_slot)))?;
                             self.task(Task::Label(head))?;
                             self.task(Task::Emit(Op::Store(*iter_slot)))?;
+                            self.task(Task::Emit(Op::Store(end_slot)))?;
+                            self.task(Task::Expr(end, next))?;
                             self.task(Task::Expr(start, next))?;
                         }
                         SirStmt::CfgGraph { entry, blocks } => {
@@ -440,7 +497,7 @@ impl<'a> Builder<'a> {
             };
             *target = self.labels.get(*target).and_then(|x| *x).ok_or(EvalError::Unsupported)?;
         }
-        Ok(self.code)
+        Ok((self.code, self.hidden_locals))
     }
 }
 /// A region slice is closed when no Return/Break/Continue escapes it and
@@ -494,7 +551,7 @@ impl PreparedProgram {
                 region_used = true;
                 let slice = f.body.get(range.0..range.1).ok_or(EvalError::Bounds)?;
                 if !region_slice_closed(slice) { return Err(EvalError::Unsupported); }
-                let mut code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, limits, remaining: &mut remaining }.build(slice)?;
+                let (mut code, hidden) = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, sir_locals: f.locals.len(), hidden_locals: 0, limits, remaining: &mut remaining }.build(slice)?;
                 // build() appends a fall-off-the-end Fail; drop exactly that
                 // terminal instruction and end the slice with our own return.
                 if matches!(code.last().map(|i| &i.op), Some(Op::Fail(EvalError::Unsupported))) { code.pop(); }
@@ -505,10 +562,10 @@ impl PreparedProgram {
                     let local = f.locals.get(*slot).ok_or(EvalError::Bounds)?;
                     params.push((Ty::from_sir(&local.ty), *slot));
                 }
-                functions.push(Function { code, params, ret: Ty::Void, locals: f.locals.len() });
+                functions.push(Function { code, params, ret: Ty::Void, locals: f.locals.len(), hidden });
             } else {
-                let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, limits, remaining: &mut remaining }.build(&f.body)?;
-                functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len() });
+                let (code, hidden) = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, sir_locals: f.locals.len(), hidden_locals: 0, limits, remaining: &mut remaining }.build(&f.body)?;
+                functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len(), hidden });
             }
         }
         if region.is_some() && !region_used { return Err(EvalError::MissingFunction); }
@@ -559,12 +616,14 @@ impl PreparedProgram {
         tick(fuel)?;
         let f = self.functions.get(function).ok_or(EvalError::MissingFunction)?;
         if count != f.params.len() { return Err(EvalError::Arity); }
-        if s.frames.len() >= self.limits.frames || f.locals > self.limits.live_locals.saturating_sub(s.locals.len()) {
+        if s.frames.len() >= self.limits.frames || f.locals.saturating_add(f.hidden) > self.limits.live_locals.saturating_sub(s.locals.len()) {
             return Err(EvalError::ResourceLimit);
         }
         let base = s.locals.len();
         let values_base = s.values.len().checked_sub(count).ok_or(EvalError::Bounds)?;
-        s.locals.resize(base + f.locals, None);
+        // Frame includes hidden temporaries; heap ordinal reservation
+        // stays at the SIR local count (allocation-ordinal parity).
+        s.locals.resize(base + f.locals + f.hidden, None);
         s.heap.reserve(f.locals);
         for ((ty, slot), value) in f.params.iter().zip(&s.values[values_base..]) {
             ty.check(value)?;
@@ -601,12 +660,12 @@ impl PreparedProgram {
                 Op::Tick => return Err(EvalError::Unsupported), // eliminated during preparation
                 Op::Const(v) => push(&mut s.values, v.clone(), self.limits.values)?,
                 Op::Load(slot) => {
-                    if *slot >= f.locals { return Err(EvalError::Bounds); }
+                    if *slot >= f.locals + f.hidden { return Err(EvalError::Bounds); }
                     let v = s.locals[frame.locals_base + slot].clone().ok_or(EvalError::Uninitialized)?;
                     push(&mut s.values, v, self.limits.values)?;
                 }
                 Op::Store(slot) => {
-                    if *slot >= f.locals { return Err(EvalError::Bounds); }
+                    if *slot >= f.locals + f.hidden { return Err(EvalError::Bounds); }
                     s.locals[frame.locals_base + slot] = Some(pop(&mut s.values, frame.values_base)?);
                 }
                 Op::Drop => { pop(&mut s.values, frame.values_base)?; }
@@ -942,7 +1001,7 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
 // length before allocation; jump/call/local references are validated.
 // Decoding never panics on malformed input, it returns Err.
 const REPLAY_MAGIC: &[u8; 4] = b"GVMP";
-const REPLAY_VERSION: u8 = 2; // v2: program string table (StrByteAt) + Op::StrByteAt(33)
+const REPLAY_VERSION: u8 = 3; // v3: per-function hidden-local count (DivOr temporaries); v2 added string table + Op::StrByteAt(33)
 
 fn w_u8(out: &mut Vec<u8>, v: u8) { out.push(v); }
 fn w_u64(out: &mut Vec<u8>, v: u64) { out.extend_from_slice(&v.to_le_bytes()); }
@@ -1148,6 +1207,7 @@ impl PreparedProgram {
             w_usize(&mut out, name.len());
             out.extend_from_slice(name.as_bytes());
             w_usize(&mut out, f.locals);
+            w_usize(&mut out, f.hidden);
             w_ty(&mut out, &f.ret);
             w_usize(&mut out, f.params.len());
             for (t, slot) in &f.params { w_ty(&mut out, t); w_usize(&mut out, *slot); }
@@ -1197,6 +1257,8 @@ impl PreparedProgram {
             if names.insert(name, index).is_some() { return Err(EvalError::Unsupported); }
             let locals = c.usize()?;
             if locals > limits.locals_per_frame { return Err(EvalError::ResourceLimit); }
+            let hidden = c.usize()?;
+            if locals.saturating_add(hidden) > limits.locals_per_frame { return Err(EvalError::ResourceLimit); }
             let ret = c.ty(0)?;
             let n_params = c.usize()?;
             c.bounded(n_params, limits.locals_per_frame)?;
@@ -1217,7 +1279,7 @@ impl PreparedProgram {
                 let op = c.op()?;
                 code.push(Instruction { fuel, op });
             }
-            functions.push(Function { code, params, ret, locals });
+            functions.push(Function { code, params, ret, locals, hidden });
         }
         if c.pos != bytes.len() { return Err(EvalError::Unsupported); }
         for f in &functions {
@@ -1229,7 +1291,10 @@ impl PreparedProgram {
                     Op::Call { function, .. } => {
                         if *function >= functions.len() { return Err(EvalError::Bounds); }
                     }
-                    Op::Load(s) | Op::Store(s) | Op::IndexLoad(s) | Op::IndexStore(s) => {
+                    Op::Load(s) | Op::Store(s) => {
+                        if *s >= f.locals + f.hidden { return Err(EvalError::Bounds); }
+                    }
+                    Op::IndexLoad(s) | Op::IndexStore(s) => {
                         if *s >= f.locals { return Err(EvalError::Bounds); }
                     }
                     Op::IndexLoadOr { slot, target, .. } => {

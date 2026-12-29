@@ -280,6 +280,17 @@ impl Machine<'_>{
             if index<0||index as usize>=n{return self.expr(f,frame,&args[2],depth);}
             let at=self.offset(&p,index as usize*8)?;return self.raw_read(&at,8,None);
         }
+        if matches!(func,DivOr|ModOr){
+            // Total with lazy fallback (evaluator slice 2, audit finding
+            // 5): evaluate a, then b; the fallback executes only on
+            // b==0 or MIN_I64/-1 and is never evaluated on a valid
+            // divisor. Must precede the generic eager argument vector.
+            if args.len()!=3{return Err(invalid("div_or/mod_or arity"));}
+            let a=self.expr(f,frame,&args[0],depth)?.word()?;
+            let b=self.expr(f,frame,&args[1],depth)?.word()?;
+            if b==0||(a==i64::MIN&&b==-1){return self.expr(f,frame,&args[2],depth);}
+            return Ok(Value::Word(if matches!(func,DivOr){a.wrapping_div(b)}else{a.wrapping_rem(b)}));
+        }
         let mut a=Vec::new();for e in args{a.push(self.expr(f,frame,e,depth)?);}
         let get=|i:usize|a.get(i).cloned().ok_or_else(||invalid("intrinsic arity"));
         match func{

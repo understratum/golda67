@@ -18,6 +18,10 @@
 //! - StrByteAt with a non-StrId-literal base: reference/VM scalar
 //!   zones hold no string values -> Unsupported (distinguishable
 //!   from the total -1).
+//! - DivOr/ModOr (slice 2): total+lazy in reference/memory/VM;
+//!   trust delegates to CTFE with eager arguments (separate
+//!   decision, untouched) -- pinned divergence: a trapping
+//!   fallback on a valid divisor errors in trust only.
 //! - VM ForRange head re-evaluates `end` per iteration (its
 //!   pre-existing fuel-parity layout; slice 1 scoped the caching
 //!   fix to reference/trust -- see the mutation pin below and the
@@ -27,7 +31,7 @@ use golda::ast::{
     BinOp, CompiledProgram, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport, Type,
 };
 use golda::oracle_vm::{PreparedProgram, Scratch};
-use golda::reference_eval::{self, EvalError, Value as RefValue};
+use golda::reference_eval::{self, EvalError, Observation, Value as RefValue};
 use golda::span::Span;
 use golda::stdlib::StdFn;
 
@@ -257,6 +261,37 @@ fn parity_matrix() {
     check_row("div_normal", &expr_prog(bin(BinOp::Div, int(-7), int(2))), V(-3), V(-3), V(-3), V(-3));
     check_row("rem_normal", &expr_prog(bin(BinOp::Rem, int(-7), int(2))), V(-1), V(-1), V(-1), V(-1));
 
+    // Slice 2 (audit finding 5): DivOr/ModOr total with LAZY
+    // fallback. Trust column: eager args + CTFE delegation
+    // (untouched, separate decision) -- same values on pure
+    // fallbacks, ZeroDivisor on a trapping fallback even
+    // when the divisor is valid (divergence pinned).
+    let div_or = |a: SirExpr, b: SirExpr, fb: SirExpr| SirExpr::StdCall {
+        func: StdFn::DivOr,
+        args: vec![a, b, fb],
+    };
+    let mod_or = |a: SirExpr, b: SirExpr, fb: SirExpr| SirExpr::StdCall {
+        func: StdFn::ModOr,
+        args: vec![a, b, fb],
+    };
+    let div0 = || bin(BinOp::Div, int(1), int(0));
+    check_row("divor_zero_fb42", &expr_prog(div_or(int(10), int(0), int(42))), V(42), V(42), V(42), V(42));
+    check_row("divor_min_neg1_fb42", &expr_prog(div_or(int(i64::MIN), int(-1), int(42))), V(42), V(42), V(42), V(42));
+    check_row("divor_valid_fb42", &expr_prog(div_or(int(10), int(2), int(42))), V(5), V(5), V(5), V(5));
+    check_row("divor_valid_fb_div0_not_executed", &expr_prog(div_or(int(10), int(2), div0())), E(ZeroDivisor), V(5), V(5), V(5));
+    check_row("divor_zero_fb_div0_taken", &expr_prog(div_or(int(10), int(0), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
+    check_row("divor_min_fb_div0_taken", &expr_prog(div_or(int(i64::MIN), int(-1), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
+    check_row("modor_zero_fb42", &expr_prog(mod_or(int(10), int(0), int(42))), V(42), V(42), V(42), V(42));
+    check_row("modor_min_neg1_fb42", &expr_prog(mod_or(int(i64::MIN), int(-1), int(42))), V(42), V(42), V(42), V(42));
+    check_row("modor_valid_fb42", &expr_prog(mod_or(int(10), int(3), int(42))), V(1), V(1), V(1), V(1));
+    check_row("modor_valid_fb_div0_not_executed", &expr_prog(mod_or(int(10), int(3), div0())), E(ZeroDivisor), V(1), V(1), V(1));
+    check_row("modor_zero_fb_div0_taken", &expr_prog(mod_or(int(10), int(0), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
+    check_row(
+        "divor_arity2",
+        &expr_prog(SirExpr::StdCall { func: StdFn::DivOr, args: vec![int(10), int(0)] }),
+        U, E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity),
+    );
+
     // Item 1: Select lazy -- untaken div-by-zero is NOT an error.
     let sel = |cond: bool| SirExpr::Select {
         cond: Box::new(SirExpr::Bool(cond)),
@@ -397,8 +432,8 @@ fn forrange_end_evaluated_once_mutation_pin() {
         .and_then(|pp| pp.execute("main", &[], &mut 1_000_000, &mut Scratch::default()));
     assert_eq!(
         vv,
-        Ok(RefValue::Int(100)),
-        "VM re-evaluates end per head check (known VM-leg divergence)"
+        Ok(RefValue::Int(3)),
+        "VM caches end in a hidden local (evaluated once, like the other engines)"
     );
 }
 
@@ -465,4 +500,99 @@ fn forrange_start_then_end_once_effect_pin() {
     assert_eq!(out0.error, None);
     assert_eq!(out0.return_code, 0);
     assert_eq!(out0.stdout, "S\nE\n", "end evaluated once even on empty range");
+}
+
+fn array_writes(obs: &[Observation]) -> Vec<i64> {
+    obs.iter()
+        .filter_map(|o| match o {
+            Observation::ArrayWrite { value: RefValue::Int(x), .. } => Some(*x),
+            _ => None,
+        })
+        .collect()
+}
+
+/// DivOr lazy-fallback effect order (slice 2): a and b evaluate
+/// left-to-right; the fallback (a call writing a marker through an
+/// array observation) executes iff the divisor is an edge (0 here),
+/// and never on a valid divisor. Pinned via ArrayWrite observation
+/// sequences in reference/memory/VM; trust's outcome values agree
+/// (its eager CTFE path is pinned in the matrix rows above).
+#[test]
+fn divor_lazy_fallback_effect_order() {
+    let bump = SirFunc {
+        name: "bump".to_string(),
+        params: vec![
+            ("a".to_string(), Type::Array(Box::new(Type::int()), 1), 0),
+            ("v".to_string(), Type::int(), 1),
+        ],
+        ret_ty: Type::int(),
+        is_pure: false,
+        is_async: false,
+        locals: vec![local_arr("a", 1), local_int("v")],
+        body: vec![
+            SirStmt::IndexAssign { base_slot: 0, idx: int(0), val: var(1) },
+            ret_stmt(var(1)),
+        ],
+        span: Span::default(),
+    };
+    let call_bump = |v: i64| SirExpr::Call {
+        func_name: "bump".to_string(),
+        args: vec![var(0), int(v)],
+    };
+    let mk = |bval: i64| {
+        let main = func(
+            "main",
+            vec![local_arr("a", 1), local_int("x"), local_int("y"), local_int("r")],
+            vec![
+                let_stmt(0, SirExpr::ArrayLit { slot: 0, elems: vec![int(0)] }),
+                let_stmt(1, call_bump(10)),
+                let_stmt(2, call_bump(bval)),
+                let_stmt(
+                    3,
+                    SirExpr::StdCall {
+                        func: StdFn::DivOr,
+                        args: vec![var(1), var(2), call_bump(42)],
+                    },
+                ),
+                ret_stmt(var(3)),
+            ],
+        );
+        prog(vec![main, bump.clone()], Vec::new())
+    };
+    // Edge (b == 0): fallback executes last -> writes [10, 0, 42], value 42.
+    let p = mk(0);
+    let rec = reference_eval::evaluate_observed(&p, "main", &[], &mut 1_000_000);
+    assert_eq!(rec.outcome, Ok(RefValue::Int(42)), "reference edge outcome");
+    assert_eq!(array_writes(&rec.observations), vec![10, 0, 42], "reference edge order");
+    let mm = golda::memory_oracle::execute(&p, &[], golda::memory_oracle::Limits::default())
+        .expect("memory edge");
+    assert_eq!(mm.return_code, 42, "memory edge outcome");
+    assert_eq!(array_writes(&mm.observations), vec![10, 0, 42], "memory edge order");
+    let prep = PreparedProgram::new(&p).expect("vm prepare");
+    let (vv, vobs) = prep.execute_observed("main", &[], &mut 1_000_000, &mut Scratch::default());
+    assert_eq!(vv, Ok(RefValue::Int(42)), "vm edge outcome");
+    assert_eq!(array_writes(&vobs), vec![10, 0, 42], "vm edge order");
+    let out = golda::trust::eval_sir_program(&p, 1_000_000);
+    // Trust zone limit (not DivOr): Call arguments scalarize array
+    // Vars (first element), so bump's IndexAssign hits a Scalar slot
+    // -> Type error. DivOr lazy semantics are pinned above via
+    // reference/memory/VM observations; trust's DivOr values are
+    // pinned in the matrix rows (eager CTFE delegation).
+    assert_eq!((out.return_code, out.error), (-1, Some(EvalError::Type)), "trust zone: no array-by-value calls");
+    // Valid divisor (b == 2): fallback NOT executed -> writes [10, 2], value 5.
+    let p2 = mk(2);
+    let rec2 = reference_eval::evaluate_observed(&p2, "main", &[], &mut 1_000_000);
+    assert_eq!(rec2.outcome, Ok(RefValue::Int(5)), "reference valid outcome");
+    assert_eq!(array_writes(&rec2.observations), vec![10, 2], "reference: fallback skipped");
+    let mm2 = golda::memory_oracle::execute(&p2, &[], golda::memory_oracle::Limits::default())
+        .expect("memory valid");
+    assert_eq!(mm2.return_code, 5, "memory valid outcome");
+    assert_eq!(array_writes(&mm2.observations), vec![10, 2], "memory: fallback skipped");
+    let prep2 = PreparedProgram::new(&p2).expect("vm prepare valid");
+    let (vv2, vobs2) =
+        prep2.execute_observed("main", &[], &mut 1_000_000, &mut Scratch::default());
+    assert_eq!(vv2, Ok(RefValue::Int(5)), "vm valid outcome");
+    assert_eq!(array_writes(&vobs2), vec![10, 2], "vm: fallback skipped");
+    let out2 = golda::trust::eval_sir_program(&p2, 1_000_000);
+    assert_eq!((out2.return_code, out2.error), (-1, Some(EvalError::Type)), "trust zone: same Type limit");
 }
