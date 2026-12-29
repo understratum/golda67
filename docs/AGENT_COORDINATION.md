@@ -2714,3 +2714,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Host, P2 реализация, P4 Option-B пункты, P5
   B6/eager-lazy, P9 breadth, P10 релиз, P8 owner.
   ETA без P8 прежняя 2–3 недели / 4 pessimistic.
+- 2026-12-29: НАЗНАЧЕНИЯ агентам 2/3/6 (код-очередей
+  нет; все read-only decision/closure-пакеты, код
+  только после сигнального решения): A6 — после
+  мержа #238, backend closure inventory по аудиту
+  (каждый backend-пункт категорий 1–5/bounds:
+  закрыт с file:line-свидетельством на current main
+  или остаток с владельцем); A2 — eager/lazy гэп:
+  почему в B2-корпусе нет валидного шаблона
+  (read-only разбор с вариантами закрытия и ценой),
+  заодно закрыть Q1-хвост (traffic-volume замер
+  как бюджетное измерение B4 — в отчёте B4 его не
+  было); B6 остаётся отложенным (эталон — холодный
+  дочерний процесс) без изменений. A3 — следующий
+  Option-B срез: decision-packet по revision-адаптеру
+  (optimize_revision_with_tier + verified.rs clone
+  accounting: сайты/варианты/риски/diff/тесты),
+  verifier/workers/cache — следующими пакетами
+  после решения по revision.
