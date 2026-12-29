@@ -398,3 +398,72 @@ fn site_if_branch_hazard_not_forwarded() {
     let (out, _report) = run_src(src, "hazard");
     assert_eq!(out, "16\n10\n");
 }
+
+/// Slice-2 checker alignment (audit finding 6): forwarding a
+/// trapping init is a hard deny -- the C14 gate has no policy
+/// parameter, so this denies under Legacy and Certified alike.
+/// `1/d` forwarded past the effect call would run the effect
+/// before the trap; forwarded adjacently it still denies (the
+/// droppable obligation is unconditional, so paths that bypass
+/// the use can never skip the trap either).
+#[test]
+fn deny_trapping_div_init() {
+    let init = bin(BinOp::Div, int(1), var(2));
+    let w = witness(
+        vec![let_(5, init.clone()), expr(call("effect", vec![])), ret(var(5))],
+        vec![expr(call("effect", vec![])), ret(init.clone())],
+    );
+    assert_eq!(verdict(&w), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "Div moved across an effect");
+    let w = witness(vec![let_(5, init.clone()), ret(var(5))], vec![ret(init)]);
+    assert_eq!(verdict(&w), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "Div init never forwards");
+}
+
+/// A trapping branch makes the whole Select non-droppable even
+/// though the other arm is clean (lazy Select: the trapping arm
+/// is the evaluated one on some path, and forwarding would drop
+/// or move that evaluation).
+#[test]
+fn deny_select_with_trapping_branch_init() {
+    let init = SirExpr::Select {
+        cond: Box::new(SirExpr::Bool(true)),
+        then_val: Box::new(bin(BinOp::Div, int(1), var(2))),
+        else_val: Box::new(int(7)),
+    };
+    let w = witness(vec![let_(5, init.clone()), ret(var(5))], vec![ret(init)]);
+    assert_eq!(verdict(&w), WitnessVerdict::Deny(WitnessDeny::DroppedTrap));
+}
+
+/// Float division can error (NaN result rejected by the
+/// reference evaluator's fp_result): forwarding it across an
+/// early return would skip the error on the returned path.
+/// droppable denies FloatBin wholesale, so this hard-denies.
+#[test]
+fn deny_float_div_init_across_early_return() {
+    let init = SirExpr::FloatBin {
+        op: BinOp::Div,
+        lhs: Box::new(var(1)),
+        rhs: Box::new(var(2)),
+        fast_math: false,
+    };
+    let early = if_(SirExpr::Bool(true), vec![ret(SirExpr::FloatBits(1.0f64.to_bits()))], vec![]);
+    let w = witness(
+        vec![let_(5, init.clone()), early.clone(), ret(var(5))],
+        vec![early, ret(init)],
+    );
+    assert_eq!(verdict(&w), WitnessVerdict::Deny(WD_E));
+}
+
+/// Total forms still forward: SafeDiv cannot trap (slice 1:
+/// 0 on both division edges), so moving it across an effect is
+/// unobservable and the droppable obligation passes it.
+#[test]
+fn accept_total_safediv_init() {
+    let init = bin(BinOp::SafeDiv, var(1), var(2));
+    let w = witness(
+        vec![let_(5, init.clone()), expr(call("effect", vec![])), ret(var(5))],
+        vec![expr(call("effect", vec![])), ret(init.clone())],
+    );
+    assert_eq!(verdict(&w), WitnessVerdict::Accept, "SafeDiv across an effect");
+    let w = witness(vec![let_(5, init.clone()), ret(var(5))], vec![ret(init)]);
+    assert_eq!(verdict(&w), WitnessVerdict::Accept, "SafeDiv adjacent");
+}
