@@ -229,6 +229,52 @@ fn p7_dead_store_rules_positive_and_negatives() {
         vec![assign(x, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a))), assign(x, SirExpr::Int(0))],
         vec![assign(x, SirExpr::Int(0))]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping first RHS");
+    // Slice-2 droppable alignment (slices 1/1b semantics): total
+    // forms accept when every evaluating subexpression droppable;
+    // a trapping subexpression anywhere evaluating denies.
+    // SafeDiv is total (0 on 0/-1 edges).
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::SafeDiv, SirExpr::Var(a), SirExpr::Var(a))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "SafeDiv total");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::SafeDiv, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a)), SirExpr::Int(2))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "SafeDiv of trapping operand");
+    // SafeGetOr is total with a lazy fallback: pure fallback
+    // accepts, trapping/effectful fallback denies (the fallback
+    // evaluates on a miss, so it is part of the dropped expr).
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, sgo(arr, 4, SirExpr::Var(a), SirExpr::Int(-1))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "SafeGetOr pure fallback");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, sgo(arr, 4, SirExpr::Var(a), bin(BinOp::Div, SirExpr::Int(1), SirExpr::Var(a)))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "SafeGetOr trapping fallback");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, sgo(arr, 4, SirExpr::Var(a), call_f())), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "SafeGetOr effectful fallback");
+    // DivOr/ModOr are total with lazy fallbacks (slice 1b):
+    // droppable iff arity is exact and all args droppable.
+    let div_or = |args: Vec<SirExpr>| SirExpr::StdCall { func: StdFn::DivOr, args };
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, div_or(vec![SirExpr::Var(a), SirExpr::Var(a), SirExpr::Int(9)])), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "DivOr pure");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, SirExpr::StdCall { func: StdFn::ModOr, args: vec![SirExpr::Var(a), SirExpr::Var(a), SirExpr::Int(9)] }), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "ModOr pure");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, div_or(vec![SirExpr::Var(a), SirExpr::Var(a), bin(BinOp::Div, SirExpr::Int(1), SirExpr::Var(a))])), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "DivOr trapping fallback");
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, div_or(vec![SirExpr::Var(a), SirExpr::Var(a)])), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "DivOr wrong arity errors, not droppable");
     let _ = Type::int();
 }
 
