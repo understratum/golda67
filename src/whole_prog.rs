@@ -5548,6 +5548,15 @@ mod r24_budget_tests {
         ])
     }
 
+    fn growing_window_fixture() -> CompiledProgram {
+        let mut p = optimization_fixture();
+        p.funcs[0].body = vec![SirStmt::Return(Some(call(
+            "foo",
+            vec![call("foo", vec![SirExpr::Int(4)])],
+        )))];
+        p
+    }
+
     fn nested_callgraph_fixture() -> CompiledProgram {
         let add = |lhs, rhs| SirExpr::Binary {
             op: crate::ast::BinOp::Add,
@@ -6384,6 +6393,171 @@ mod r24_budget_tests {
                 }
             }
         }
+    }
+
+    fn growing_window_replay_events() -> (
+        WpTemplate,
+        Vec<(WpRoot, SirExpr)>,
+        Vec<SirStmt>,
+        Vec<WpEvent>,
+        SirFunc,
+    ) {
+        let p = growing_window_fixture();
+        let foo = p.funcs[1].clone();
+        let binary = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let inner = binary(SirExpr::Int(4), SirExpr::Int(1));
+        let original = match &p.funcs[0].body[0] {
+            SirStmt::Return(Some(expr)) => expr.clone(),
+            _ => unreachable!(),
+        };
+        let prelude = vec![SirStmt::Let {
+            slot: 0,
+            init: inner.clone(),
+        }];
+        let events = vec![
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![WpStep::CallArg(0)],
+                callee: foo.clone(),
+                seg_start: 0,
+                seg_end: 0,
+                locals_base: 0,
+                substituted: inner,
+            },
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![],
+                callee: foo,
+                seg_start: 0,
+                seg_end: 1,
+                locals_base: 0,
+                substituted: binary(SirExpr::Var(0), SirExpr::Int(1)),
+            },
+        ];
+        let mut caller = p.funcs[0].clone();
+        caller.params.clear();
+        caller.body.clear();
+        caller.locals = vec![LocalSlot {
+            name: "__inl_arg_0".into(),
+            ty: Type::int(),
+            qword_count: 1,
+        }];
+        (
+            WpTemplate::Return,
+            vec![(WpRoot::Main, original)],
+            prelude,
+            events,
+            caller,
+        )
+    }
+
+    #[test]
+    fn r24_3_growing_window_second_event_is_charged() {
+        // Boundary derivation for main -> foo(foo(4)) on the current code:
+        // every fixture function has a one-statement body, so the old
+        // program-wide max_function_nodes is this fixture's maximum body
+        // node count, also recorded as callgraph_nodes (4).  R24.2's initial
+        // callgraph reservation was call_sites * callgraph_nodes *
+        // (max_function_nodes + 1) = 2 * 4 * (4 + 1) = 40 work.  An
+        // unlimited current transaction measures 48,949 work (the second
+        // checker's reservation ends at 48,848), hence 40 < 40,000 < 48,949.
+        let original = growing_window_fixture();
+        let analysis = WpAccounting::new(None, Span::default())
+            .analyze_program(&original, &SuperoptReport::default())
+            .unwrap();
+        let old_initial_estimate =
+            analysis.call_sites * analysis.callgraph_nodes * (analysis.callgraph_nodes + 1);
+        assert_eq!(old_initial_estimate, 40);
+        let ctfe_work = 40_000;
+
+        let mut measured_program = growing_window_fixture();
+        let mut measured_report = SuperoptReport::default();
+        let measured_budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(
+            &mut measured_program,
+            &mut measured_report,
+            &measured_budget,
+        )
+        .unwrap();
+        let new_path_boundary = measured_budget.snapshot().6;
+        assert!(
+            old_initial_estimate < ctfe_work && ctfe_work < new_path_boundary,
+            "old={old_initial_estimate}, limit={ctfe_work}, new={new_path_boundary}"
+        );
+
+        // Replay the two events recorded for this exact nested-call fixture.
+        // The second event starts from the root rebuilt after the first
+        // admission; it is not charged against the original main body.
+        let (template, roots, prelude, events, caller) = growing_window_replay_events();
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = ctfe_work;
+        let replay_budget = InvocationBudget::with_limits(limits);
+        let mut ac = WpAccounting::new(Some(&replay_budget), Span::default());
+        let mut locals = caller.locals.clone();
+        let mut replay_report = SuperoptReport::default();
+        let mut count = 0;
+        let error = wp_gate_events_budgeted(
+            &template,
+            roots,
+            &prelude,
+            &events,
+            &mut locals,
+            &mut replay_report,
+            &caller,
+            &mut count,
+            &mut ac,
+        )
+        .expect_err("the second rebuilt witness must exceed the shared work budget");
+        assert_eq!(error.kind, crate::input_budgets::BudgetErrorKind::CtfeWork);
+        assert_eq!(replay_budget.failure(), Some(error.clone()));
+        assert_eq!(
+            ac.resource(error).code,
+            crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+        );
+        assert_eq!(count, 1, "the first event must already be admitted");
+        assert_eq!(
+            replay_report.p7_admitted, 1,
+            "the first admission must have published its counter"
+        );
+
+        // The public transaction must roll back both caller objects and keep
+        // the first failure sticky across another invocation with this budget.
+        let mut rejected = growing_window_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        rejected_report
+            .notes
+            .push("preserve growing-window report".into());
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = ctfe_work;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+            .expect_err("the second event must fail the transaction");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(
+            budget.failure().unwrap().kind,
+            crate::input_budgets::BudgetErrorKind::CtfeWork
+        );
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+
+        let first_snapshot = budget.snapshot();
+        let first_failure = budget.failure().unwrap();
+        let second =
+            run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+                .expect_err("the failed invocation budget must remain sticky");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.snapshot(), first_snapshot);
+        assert_eq!(budget.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
     }
 
     fn nested_replay_events() -> (
