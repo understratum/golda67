@@ -70,6 +70,20 @@ fn corpus() -> Vec<(String, String)> {
         "pure fn sq(x:int)->int{return x*x}\nfn main()->int{\nlet mut s=0\nlet mut i=0\nwhile i<20 {\ns=s+sq(i)\ni=i+1\n}\nreturn s\n}\n"
             .into(),
     ));
+    // Eager/lazy pair (coordinator decision, option A): a comptime `@fn`
+    // specialised by an eagerly compiled caller and by a deferred scalar body,
+    // in both declaration orders. Exercises the I-12 reuse path
+    // (`capture_existing_typed_runtime_call`) that `order_rev` cannot reach.
+    out.push((
+        "ct_seed_then_lazy".into(),
+        "@fn add(comptime n: int, x: int) -> int { return n + x }\nfn seed(x: int) -> int { return @add(2, x) }\nfn lazy(x: int) -> int { return @add(2, x) }\nfn main() -> int { return seed(3) * 100 + lazy(4) }\n"
+            .into(),
+    ));
+    out.push((
+        "ct_lazy_then_seed".into(),
+        "@fn add(comptime n: int, x: int) -> int { return n + x }\nfn lazy(x: int) -> int { return @add(2, x) }\nfn seed(x: int) -> int { return @add(2, x) }\nfn main() -> int { return lazy(4) * 100 + seed(3) }\n"
+            .into(),
+    ));
     out
 }
 
@@ -171,6 +185,11 @@ fn p5_cold_child_equals_in_process_warm_over_matrix() {
     println!("P5MATRIX configs={configs} ok={ok} err={err} (each: 1 cold child + 2 in-process compiles)");
     // Guard against a vacuous matrix: most configurations must produce bytes.
     assert!(ok * 2 > configs, "matrix is mostly diagnostics: ok={ok} err={err}");
+    // Pinned counts. Shift history (measured, release, N=5 runs each identical):
+    //   256/204/52 -> 320/268/52: the two eager/lazy `ct_*` programs add
+    //   2 programs x 4 tiers x 2 policies x 2 cpus x 2 pgo = 64 configs, all of
+    //   which produce bytes (+64 ok); `order_rev` (E0012, 32 err) is unchanged.
+    assert_eq!((configs, ok, err), (320, 268, 52), "matrix pins moved: configs={configs} ok={ok} err={err}");
 }
 
 fn many_functions_source(n: usize) -> String {
