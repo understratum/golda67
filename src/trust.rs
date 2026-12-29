@@ -90,6 +90,35 @@ pub fn eval_pure_sir_func(
     }
 }
 
+std::thread_local! {
+    static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII owner of one `CALL_DEPTH` level (I-21, B4). `enter` records the depth seen
+/// on entry and raises it by one; `Drop` restores that value on every exit path,
+/// including a panic that unwinds out of `eval_stmts`. Same pattern as
+/// `CtfeCallGuard` in `frontend.rs`. Replaces the two manual restores that
+/// could be skipped by an unwind.
+struct CallDepthGuard {
+    prev: usize,
+}
+
+impl CallDepthGuard {
+    fn enter() -> Self {
+        CALL_DEPTH.with(|d| {
+            let prev = d.get();
+            d.set(prev + 1);
+            Self { prev }
+        })
+    }
+}
+
+impl Drop for CallDepthGuard {
+    fn drop(&mut self) {
+        CALL_DEPTH.with(|d| d.set(self.prev));
+    }
+}
+
 fn eval_func(
     func: &SirFunc,
     args: &[i64],
@@ -98,19 +127,11 @@ fn eval_func(
     stdout: &mut String,
     steps: &mut usize,
 ) -> i64 {
-    std::thread_local! {
-        static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
     if CALL_DEPTH.with(|d| d.get()) == 0 {
         clear_interp_slice_heap();
     }
-    let cur_depth = CALL_DEPTH.with(|d| {
-        let v = d.get();
-        d.set(v + 1);
-        v
-    });
-    if cur_depth > 96 {
-        CALL_DEPTH.with(|d| d.set(cur_depth));
+    let depth_guard = CallDepthGuard::enter();
+    if depth_guard.prev > 96 {
         *steps = 0;
         return 0;
     }
@@ -147,7 +168,6 @@ fn eval_func(
             Flow::Break | Flow::Continue => break 0,
         }
     };
-    CALL_DEPTH.with(|d| d.set(cur_depth));
     result
 }
 

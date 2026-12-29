@@ -7,7 +7,7 @@
 //! cache). No seam in `src/` is needed for this comparison.
 //!
 //! Design: benchmarks/p5_incremental_design.md (sections 4 and 8).
-//! Known FAIL kept as a fact (not fixed in B2): `p5_unwind_...` (I-21).
+//! I-21 (unwind leaks `CALL_DEPTH`): fixed in B4 by an RAII guard; see `p5_unwind_state_tests`.
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -330,9 +330,8 @@ fn p5_control_clean_chain_evaluates_without_unwind() {
 /// trust interpreter leaves `CALL_DEPTH` elevated for the thread. Afterwards a
 /// clean evaluation of depth 20 must still return 19 but returns None, because
 /// the leaked depth (~90) plus 20 exceeds the cap of 96.
-/// Fix belongs to B4 (RAII guard).
+/// Fixed in B4 by `CallDepthGuard` (RAII in `trust::eval_func`); now a passing test.
 #[test]
-#[ignore = "known FAIL (P5 I-21): CALL_DEPTH not restored after unwind; fix in B4"]
 fn p5_unwind_in_interpreter_does_not_poison_thread() {
     let poisoned = chain_program(90, true);
     let r = catch_unwind(AssertUnwindSafe(|| eval_chain(&poisoned)));
