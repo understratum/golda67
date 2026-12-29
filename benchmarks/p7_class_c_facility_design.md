@@ -597,7 +597,7 @@ now gated). Wiring admits per application; batch-semantics
 change pinned. Probe: site unreachable from plain sources,
 site tests hand-built SIR + oracle. 23 tests; pins zero;
 A/B 16.98s -> 17.16s median (warm spread). Residual class
-C: 1 (C16), S15 CfgGraph inlining residual unchanged.
+C: 0 (S24 closed C16), S15 CfgGraph inlining residual unchanged.
 
 ### C14. Single-use let forwarding
 
@@ -647,7 +647,25 @@ slice + a debug assertion path: in Certified builds, a
 `trust`-side recomputation… deferred; record as F1 obligation, 0 h here,
 audit folded into B3 (2 h).
 
-### C16. `len(text)` rematerialization (rescan find)
+### C16. `len(text)` rematerialization (rescan find) — CLOSED (S24)
+
+LANDED: `len_rematerialization` stmt rule (src/trust.rs) +
+per-candidate admission in owner step 3b (src/ssa_opt.rs).
+Witness = body slice from the defining Let; frame snapshot
+in callee (params.first() == (Str, p0), n != p0); checker
+mirrors the site two passes (sentinel marking + subst incl.
+CfgGraph terms; Let kept) into a self-built expected-after,
+structural equality. Window: F4-lite (no writes to n/p0,
+Call-kill mentions, all_mems, mem writes) + expr-store scan
+(Q2) -- strictly stronger than the site guard
+(count_slot_writes blind to Call mentions; site-admitted
+Call-between shape checker-denied, pinned delta). Slice-only
+judgment per Q1. StrLen total/pure. 21 tests
+(tests/len_rematerialization_tests.rs: checker + site incl.
+batch pin; plain sources reach step 3b per probe; pins
+zero). A/B 19.67s -> 19.83s warm-noise. **Class C remainder
+0** (C1-C16; C6 stage-2 deferred), S15 CfgGraph inlining
+residual unchanged.
 
 Site: owner step 3b (`ssa_opt.rs` ~181-210; substitution at `:204`
 `replace_slot_with_expr_in_stmts`): reads of the slot holding

@@ -830,3 +830,51 @@ output). Pins: zero moves. A/B median 16.98s -> 17.16s
 (warm spread; gate fires only on CfgGraph bodies).
 **Residual: 1** (C16), plus the S15 CfgGraph inlining
 residual unchanged.
+
+## Addendum S24 (C16: len(text) rematerialization)
+
+`len_rematerialization` stmt rule gates owner step 3b in
+`run_ssa_mem_licm_dce` (len-of-str-param rematerialization:
+reads of the `Let{n = StrLen[Var(p0)]}` slot are replaced
+by fresh `StrLen[Var(p0)]` computations, Let kept). Witness
+= body slice from the defining Let; frame snapshot in
+`callee` (S15 pattern: precondition
+`params.first() == (_, Str, p0)`, `n != p0`). The checker
+mirrors the site's two passes (exact-subexpr sentinel
+marking on top exprs, then sentinel subst incl. nested
+If/While/ForRange/Switch bodies and CfgGraph block stmts +
+Branch conds + Return terms; Let kept) into a self-built
+expected-after and compares structurally; reads before the
+Let are outside the slice (Q1 -- judged on the slice only).
+Window obligations per Q2 (F4-lite): neither n nor p0
+written in the window (direct Let/Assign, Call-kill by
+mention of Var(n)/Var(p0), `all_mems`, mem-based writes)
+plus an explicit expr-store scan (`ArrayLit`/`ArrayRepeat`
+slot stores invisible to both F4-lite and the site guard).
+This is strictly stronger than the site guard
+(`count_slot_writes` is 0/1 membership in the scalars set:
+blind to Call mentions and mem/expr stores) -- the
+Call-between-Let-and-use shape the site admits is
+checker-denied, pinned as a behavioral delta with
+identical semantics. `StrLen` is total/pure (oracle:
+unknown handle -> 0; VM: length field of the fat pointer),
+so no trap obligation. **Wiring:** per-candidate admission
+on the live slice; deny leaves the candidate untouched,
+admitted neighbours unaffected (batch semantics pinned by
+`site_batch_first_denied_second_admits`); counters
+post-admission (step 3b counted nothing before). The site
+IS reachable from plain sources (probe: repeated
+`len(text)` at O1/O2), so site tests drive the public owner
+on hand-built SIR + oracle execution, and the full
+pipeline fires (probe: plain admitted 1/3 at O1/O2;
+callpin rej_de=1). Tests: 21 cases in
+`tests/len_rematerialization_tests.rs` (checker
+accepts/denies; site naive + Call-deny pin + batch pin +
+p0-written guard pin with executions). Pins: zero moves
+(p7 exact asserts unmoved by probe+test runs). A/B median
+19.67s -> 19.83s (warm spread). **Residual: 0** -- class C
+proper closed (C1-C16; C6 stage-2 deferred), with the S15
+CfgGraph inlining residual carried explicitly exactly as
+recorded in the S15 addendum (without the caveat the
+count is 0 as well -- the S15 residual is separate class-B
+accounting, unchanged here).

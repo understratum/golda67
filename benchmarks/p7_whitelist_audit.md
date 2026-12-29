@@ -673,3 +673,18 @@ the chain, neighbours unaffected (pinned). 23 tests; pins
 zero moved; A/B 16.98s -> 17.16s median (warm-spread noise;
 gate fires only on CfgGraph bodies, unreachable from plain
 sources per probe). Residual C: 1 (C16).
+
+Addendum S24 (C16 len rematerialization): `LenRematerialization`
+stmt rule gates owner step 3b per-candidate (slice witness from
+the defining Let, frame snapshot in callee; checker mirrors the
+sentinel two passes incl. CfgGraph terms into a self-built
+expected-after; Q1 slice-only). Window = F4-lite no-write for
+n and p0 (Call-kill Var(n)/Var(p0), all_mems) + expr-store scan
+(Q2) -- strictly stronger than the site's count_slot_writes
+guard (Call-mention shape site-admits / checker-denies, pinned
+delta, semantics identical). StrLen total/pure. Per-candidate
+deny leaves neighbours unaffected (batch semantics pinned).
+21 tests (checker + site via owner + oracle); plain sources
+reach step 3b (probe: admitted 1/3, callpin rej_de=1); pins
+zero moved; A/B 19.67s -> 19.83s median (warm spread).
+Residual C: 0 (S15 CfgGraph inlining residual unchanged).
