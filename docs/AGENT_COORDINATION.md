@@ -2751,3 +2751,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   по трём осям + sticky, baseline неизменен/usable,
   exact публикует только revalidated, differential
   O0-O3 vs legacy. Отдельный PR без merge.
+- 2026-12-29: PR #239 (агент 3, revision-адаптер
+  Option 1) координатором проверен по diff и смержен
+  (f7b57e4, 6/6 на 0f62f25): ensure до edit(), budgeted
+  tier, ensure перед commit(); legacy body байт-в-байт
+  прежний, verified.rs не тронут; тесты по трём осям
+  (k−1 E0905 kind, sticky без новых зарядов, baseline
+  неизменен/usable, exact — только revalidated со
+  stats-сверкой, differential O0–O3). Residual
+  deep clone/commit verifier вне бюджета — в PR-body;
+  Option 2 (deep-size measurement design) — позже.
+  PR #238 (агент 6, backend D4) следом смержен после
+  6/6 (426800c; QEMU обе цели pass): ForRange end
+  cached на AArch64/RISC-V, ParReduce start→end→init
+  ровно раз + aligned fallback frame + INIT-алгебра
+  combine (identity у воркеров, init один раз) —
+  diff проверялся координатором перед этим.
+  Backend closure inventory агента 6 разблокирована.
