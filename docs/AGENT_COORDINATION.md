@@ -2076,3 +2076,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   остаточный гэп B1 §10.4). Ожидаемые счётчики после фикса
   по диагнозу: корпус 7/0/0, сьют 2908/0/1, матрица 204/52
   без изменений — подтверждению на коде.
+- 2026-12-29: агент 4 сдал S23 PR #225 (head d5ec5d3, 6 файлов
+  +2110/−14), смержен самим агентом (merge 635fbaa; координатор
+  сверил вживую one-shot: MERGED, чеки 6/6). C13 checker
+  cfg_branch_load_hoist: whole-CfgGraph, один hoist/admission;
+  trap-exposure по ФАКТУ VM, не тексту дизайна — Index unchecked
+  тотален, StrByteAt сентинел −1, SliceGet трапит panic(102) и
+  требует BCE-доказательства из witness (idx≥0 + idx<SliceLen,
+  доминирующее ребро, без записей между гардом и корнем;
+  аннотациям сайта не верим) либо deny DroppedTrap. Усиления
+  чекера сверх зеркала приняты (safe-deny): expr-store скан
+  (ArrayLit/ArrayRepeat/StructLit сторы) и destination freshness
+  — найдена латентная опасность сайта: общий __cfg_ch слот на
+  граф, поздний hoist перезаписывает живой Var(dest); чекер
+  такие witness deny'ит. Wiring per-application (паттерн
+  S21/S22), batch-смена запинена. Записано как предсуществующее
+  (не регрессия S23): SliceGet OOB расходится VM panic(102) vs
+  oracle 0 — в evidence-карту дивергенций агента 6. Plain
+  sources сайт не достигают (пробник) — hand-built SIR + oracle
+  (позиционная диспетчеризация CfgGraph уроком в тест-файл).
+  23 теста, пины 0, A/B 16.98s→17.16s warm-разброс. Остаток
+  класса C: 1 (только C16). Следующий срез агента 4: S24/C16
+  len rematerialization — сначала карта+пробник без кода;
+  код (trust.rs) только после мержа API агента 3 (сигнал
+  координатора, один писатель в trust.rs).
