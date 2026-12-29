@@ -408,14 +408,22 @@ impl<'a> Builder<'a> {
                             self.task(Task::Expr(scrut, next))?;
                         }
                         SirStmt::ForRange { iter_slot, start, end, body, .. } => {
-                            // Layout: start -> Store(iter); head: Load(iter),
-                            // end-expr, Lt, BranchFalse(end); body (Break->
-                            // end, Continue->incr); incr: iter+=1 (admin fuel,
-                            // matching the tree oracle's internal increment);
-                            // Jump(head); end:
+                            // Layout: start-expr, end-expr -> Store(hidden
+                            // end slot), Store(iter); head: Load(iter),
+                            // Load(hidden end), Lt, BranchFalse(end); body
+                            // (Break->end, Continue->incr); incr: iter+=1
+                            // (admin fuel, matching the tree oracle's
+                            // internal increment); Jump(head); end:. The end
+                            // is evaluated exactly once, after start and
+                            // before the iterator is written -- the same
+                            // order as the tree evaluators (audit finding 4,
+                            // slice 1); re-evaluating per iteration would
+                            // observe body mutations of the end expression.
                             let head = self.label()?;
                             let incr = self.label()?;
                             let end_label = self.label()?;
+                            let end_slot = self.sir_locals + self.hidden_locals;
+                            self.hidden_locals += 1;
                             self.task(Task::Label(end_label))?;
                             self.task(Task::Emit(Op::Jump(head)))?;
                             self.task(Task::Emit(Op::Store(*iter_slot)))?;
@@ -426,10 +434,12 @@ impl<'a> Builder<'a> {
                             self.body(body, next, Some((end_label, incr)))?;
                             self.task(Task::Emit(Op::BranchFalse(end_label)))?;
                             self.task(Task::Emit(Op::Binary(BinOp::Lt)))?;
-                            self.task(Task::Expr(end, next))?;
+                            self.task(Task::Emit(Op::Load(end_slot)))?;
                             self.task(Task::Emit(Op::Load(*iter_slot)))?;
                             self.task(Task::Label(head))?;
                             self.task(Task::Emit(Op::Store(*iter_slot)))?;
+                            self.task(Task::Emit(Op::Store(end_slot)))?;
+                            self.task(Task::Expr(end, next))?;
                             self.task(Task::Expr(start, next))?;
                         }
                         SirStmt::CfgGraph { entry, blocks } => {
