@@ -21,6 +21,15 @@ fn div(lhs: SirExpr, rhs: SirExpr) -> SirExpr {
         rhs_iv: Interval::full_i64(),
     }
 }
+fn binop(op: BinOp, lhs: SirExpr, rhs: SirExpr) -> SirExpr {
+    SirExpr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        lhs_iv: Interval::full_i64(),
+        rhs_iv: Interval::full_i64(),
+    }
+}
 fn add(lhs: SirExpr, rhs: SirExpr) -> SirExpr {
     SirExpr::Binary {
         op: BinOp::Add,
@@ -220,6 +229,33 @@ fn c9_licm_let_trapping_init_denied() {
     };
     let body = vec![let_stmt(Q, init.clone()), assign(0, var(Q))];
     assert!(!check_licm_let_admissible(&body, Q, &init), "Index init traps on zero-trip");
+}
+
+/// Slice-2 droppable alignment: total forms (SafeDiv, SafeGetOr
+/// with droppable parts) hoist cleanly -- evaluating them in the
+/// preheader gains no trap and loses no effect; a trapping
+/// SafeGetOr fallback still denies (it evaluates on a miss).
+#[test]
+fn c9_licm_let_total_init_admits() {
+    let init = binop(BinOp::SafeDiv, var(1), var(2));
+    let body = vec![let_stmt(Q, init.clone()), assign(0, var(Q))];
+    assert!(check_licm_let_admissible(&body, Q, &init), "SafeDiv total: hoist gains no trap");
+    let init = SirExpr::SafeGetOr {
+        base_slot: BASE,
+        len: 4,
+        idx: Box::new(var(1)),
+        fallback: Box::new(int(-1)),
+    };
+    let body = vec![let_stmt(Q, init.clone()), assign(0, var(Q))];
+    assert!(check_licm_let_admissible(&body, Q, &init), "SafeGetOr total with pure fallback");
+    let init = SirExpr::SafeGetOr {
+        base_slot: BASE,
+        len: 4,
+        idx: Box::new(var(1)),
+        fallback: Box::new(div(int(1), var(2))),
+    };
+    let body = vec![let_stmt(Q, init.clone()), assign(0, var(Q))];
+    assert!(!check_licm_let_admissible(&body, Q, &init), "SafeGetOr trapping fallback denies");
 }
 
 #[test]
