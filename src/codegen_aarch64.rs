@@ -84,6 +84,42 @@ impl<'a> Aarch64Emitter<'a> {
         self.code.extend_from_slice(&insn.to_le_bytes());
     }
 
+    fn emit_cond_branch(&mut self, _cond: u32) -> usize {
+        let at = self.code.len();
+        self.emit32(0x5400_0000); // B.cond placeholder
+        at
+    }
+
+    fn patch_cond_branch(&mut self, at: usize, target: usize, cond: u32) {
+        let rel = (target as isize - at as isize) / 4;
+        if !(-(1isize << 18)..(1isize << 18)).contains(&rel) {
+            self.failure = Some(
+                "AArch64 conditional branch displacement exceeds signed 19-bit word range".into(),
+            );
+            return;
+        }
+        let insn = 0x5400_0000 | (((rel as u32) & 0x7FFFF) << 5) | cond;
+        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    fn emit_jump(&mut self) -> usize {
+        let at = self.code.len();
+        self.emit32(0x1400_0000); // B placeholder
+        at
+    }
+
+    fn patch_jump(&mut self, at: usize, target: usize) {
+        let rel = (target as isize - at as isize) / 4;
+        if !(-(1isize << 25)..(1isize << 25)).contains(&rel) {
+            self.failure = Some(
+                "AArch64 branch displacement exceeds signed 26-bit word range".into(),
+            );
+            return;
+        }
+        let insn = 0x1400_0000 | ((rel as u32) & 0x03FF_FFFF);
+        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
     // `MOVZ Xd, #imm16, LSL #(hw*16)`
     fn emit_mov64_imm(&mut self, rd: u8, val: u64) {
         let rd = u32::from(rd & 31);
@@ -141,10 +177,135 @@ impl<'a> Aarch64Emitter<'a> {
         self.emit32(0xD420_0000); // BRK #0 if the syscall unexpectedly returns
     }
 
-    fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
-        if elem_size != 8 {
+    /// Division with the same explicit trap contract as the x86 backend.
+    /// On entry X0 is the dividend and X1 is the divisor.
+    fn emit_division(&mut self, op: BinOp) {
+        debug_assert!(matches!(op, BinOp::Div | BinOp::Rem));
+        self.emit32(0xF100_003F); // CMP X1, #0
+        let zero = self.emit_cond_branch(0); // B.EQ trap
+        self.emit_mov64_imm(3, u64::MAX);
+        self.emit32(0xEB03_003F); // CMP X1, X3
+        let not_minus_one = self.emit_cond_branch(1); // B.NE divide
+        self.emit_mov64_imm(3, i64::MIN as u64);
+        self.emit32(0xEB03_001F); // CMP X0, X3
+        let not_overflow = self.emit_cond_branch(1); // B.NE divide
+
+        let trap = self.code.len();
+        self.patch_cond_branch(zero, trap, 0);
+        self.emit_exit_102();
+        let divide = self.code.len();
+        self.patch_cond_branch(not_minus_one, divide, 1);
+        self.patch_cond_branch(not_overflow, divide, 1);
+        if op == BinOp::Div {
+            self.emit32(0x9AC1_0C00); // SDIV X0, X0, X1
+        } else {
+            self.emit32(0x9AC1_0C02); // SDIV X2, X0, X1
+            self.emit32(0x9B01_8040); // MSUB X0, X2, X1, X0
+        }
+    }
+
+    fn emit_safe_division(&mut self) {
+        self.emit32(0xF100_003F); // CMP X1, #0
+        let zero = self.emit_cond_branch(0); // B.EQ zero
+        self.emit_mov64_imm(3, u64::MAX);
+        self.emit32(0xEB03_003F); // CMP X1, X3
+        let not_minus_one = self.emit_cond_branch(1); // B.NE divide
+        self.emit_mov64_imm(3, i64::MIN as u64);
+        self.emit32(0xEB03_001F); // CMP X0, X3
+        let not_overflow = self.emit_cond_branch(1); // B.NE divide
+
+        let zero_value = self.code.len();
+        self.patch_cond_branch(zero, zero_value, 0);
+        self.emit_mov64_imm(0, 0);
+        let done_jump = self.emit_jump();
+        let divide = self.code.len();
+        self.patch_cond_branch(not_minus_one, divide, 1);
+        self.patch_cond_branch(not_overflow, divide, 1);
+        self.emit32(0x9AC1_0C00); // SDIV X0, X0, X1
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
+    fn emit_div_or_mod_or(&mut self, args: &[SirExpr], rem: bool) {
+        self.emit_expr(&args[0]);
+        self.emit_push_x0();
+        self.emit_expr(&args[1]);
+        self.emit_mov_reg(1, 0); // X1 = b
+        self.emit_pop_reg(0); // X0 = a
+        self.emit32(0xF100_003F); // CMP X1, #0
+        let zero_fallback = self.emit_cond_branch(0); // B.EQ fallback
+        self.emit_mov64_imm(3, u64::MAX);
+        self.emit32(0xEB03_003F); // CMP X1, X3
+        let not_minus_one = self.emit_cond_branch(1); // B.NE divide
+        self.emit_mov64_imm(3, i64::MIN as u64);
+        self.emit32(0xEB03_001F); // CMP X0, X3
+        let not_overflow = self.emit_cond_branch(1); // B.NE divide
+
+        // Both invalid cases fall through here; valid cases jump over it.
+        let fallback = self.code.len();
+        self.patch_cond_branch(zero_fallback, fallback, 0);
+        self.emit_expr(&args[2]);
+        let done_jump = self.emit_jump();
+        let divide = self.code.len();
+        self.patch_cond_branch(not_minus_one, divide, 1);
+        self.patch_cond_branch(not_overflow, divide, 1);
+        if rem {
+            self.emit32(0x9AC1_0C02); // SDIV X2, X0, X1
+            self.emit32(0x9B01_8040); // MSUB X0, X2, X1, X0
+        } else {
+            self.emit32(0x9AC1_0C00); // SDIV X0, X0, X1
+        }
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
+    fn emit_slice_set(&mut self, args: &[SirExpr], elem_size: u8, is_f32: bool) {
+        if elem_size != 8 || is_f32 {
+            // The target capability verifier rejects this form with E0902.
+            // Keep a failure receipt as a second line of defense; never turn
+            // an unsupported store into a silent no-op or a fake value.
+            self.failure = Some("AArch64 target SliceSet currently supports 64-bit integer elements only".into());
+            self.emit_mov64_imm(0, 0);
+            return;
+        }
+        // Materialize base -> index -> value in that order. Keep all three
+        // values on the stack while later operands are evaluated.
+        self.emit_expr(&args[0]);
+        self.emit_push_reg(0); // ptr
+        self.emit_push_reg(1); // len
+        self.emit_expr(&args[1]);
+        self.emit_push_reg(0); // index
+        self.emit_expr(&args[2]);
+        self.emit_mov_reg(3, 0); // value
+        self.emit_pop_reg(2); // index
+        self.emit_pop_reg(1); // len
+        self.emit_pop_reg(0); // ptr
+        self.emit32(0xEB01_005F); // CMP X2, X1
+        let out_of_bounds = self.emit_cond_branch(2); // B.HS trap (unsigned)
+        self.emit32(0xD340_0000 | (61 << 16) | (60 << 10) | (2 << 5) | 2); // LSL X2, X2, #3
+        self.emit32(0x8B02_0000); // ADD X0, X0, X2
+        self.emit32(0xF900_0003); // STR X3, [X0]
+        let done_jump = self.emit_jump();
+        let trap = self.code.len();
+        self.patch_cond_branch(out_of_bounds, trap, 2);
+        self.emit_exit_102();
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
+    fn emit_slice_get(
+        &mut self,
+        args: &[SirExpr],
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+        is_f32: bool,
+    ) {
+        if elem_size != 8 || !signed || bits != 64 || is_f32 {
             self.failure = Some("AArch64 target SliceGet currently supports 64-bit elements only".into());
-            self.emit_mov64_imm(0, u64::MAX - 21);
+            // emit_verified returns this failure as E0902; do not expose a
+            // fabricated -22 result if an invalid form reaches this helper.
+            self.emit_mov64_imm(0, 0);
             return;
         }
         self.emit_expr(&args[0]);
@@ -155,20 +316,17 @@ impl<'a> Aarch64Emitter<'a> {
         self.emit_pop_reg(1);
         self.emit_pop_reg(0);
         self.emit32(0xF100_005F); // CMP X2, #0
-        let negative = self.code.len(); self.emit32(0x5400_000B); // B.LT invalid
+        let negative = self.emit_cond_branch(0xB); // B.LT invalid
         self.emit32(0xEB01_005F); // CMP X2, X1
-        let out_of_bounds = self.code.len(); self.emit32(0x5400_0002); // B.HS invalid
+        let out_of_bounds = self.emit_cond_branch(0x2); // B.HS invalid
         self.emit32(0xD340_0000 | (61 << 16) | (60 << 10) | (2 << 5) | 2); // LSL X2, X2, #3
         self.emit32(0xF862_6800); // LDR X0, [X0, X2]
-        let skip_invalid = self.code.len(); self.emit32(0x1400_0000);
+        let skip_invalid = self.emit_jump();
         let invalid = self.code.len(); self.emit_exit_102();
         let end = self.code.len();
-        for (at, cond) in [(negative, 0xB_u32), (out_of_bounds, 0x2_u32)] {
-            let rel = ((invalid as isize - at as isize) / 4) as i32;
-            self.code[at..at + 4].copy_from_slice(&(0x5400_0000 | (((rel as u32) & 0x7FFFF) << 5) | cond).to_le_bytes());
-        }
-        let rel = ((end as isize - skip_invalid as isize) / 4) as i32;
-        self.code[skip_invalid..skip_invalid + 4].copy_from_slice(&(0x1400_0000 | ((rel as u32) & 0x03FF_FFFF)).to_le_bytes());
+        self.patch_cond_branch(negative, invalid, 0xB);
+        self.patch_cond_branch(out_of_bounds, invalid, 0x2);
+        self.patch_jump(skip_invalid, end);
     }
 
     fn emit_page_runtime_call(&mut self, func: StdFn, args: &[SirExpr]) {
@@ -821,11 +979,8 @@ impl<'a> Aarch64Emitter<'a> {
                     BinOp::Add => self.emit32(0x8B01_0000), // `ADD X0, X0, X1`
                     BinOp::Sub => self.emit32(0xCB01_0000), // `SUB X0, X0, X1`
                     BinOp::Mul => self.emit32(0x9B01_7C00), // `MUL X0, X0, X1`
-                    BinOp::Div | BinOp::SafeDiv => self.emit32(0x9AC1_0C00), // `SDIV X0, X0, X1` (returns 0 on div-by-0 on AArch64!)
-                    BinOp::Rem => {
-                        self.emit32(0x9AC1_0C02); // `SDIV X2, X0, X1`
-                        self.emit32(0x9B01_8040); // `MSUB X0, X2, X1, X0`
-                    }
+                    BinOp::Div | BinOp::Rem => self.emit_division(*op),
+                    BinOp::SafeDiv => self.emit_safe_division(),
                     BinOp::BitAnd | BinOp::And => self.emit32(0x8A01_0000), // `AND X0, X0, X1`
                     BinOp::BitOr | BinOp::Or => self.emit32(0xAA01_0000),   // `ORR X0, X0, X1`
                     BinOp::BitXor => self.emit32(0xCA01_0000),              // `EOR X0, X0, X1`
@@ -948,7 +1103,16 @@ impl<'a> Aarch64Emitter<'a> {
                         self.emit_mov64_imm(1, 0);
                     }
                 }
-                StdFn::SliceGet { elem_size, .. } => self.emit_slice_get(args, *elem_size),
+                StdFn::DivOr => self.emit_div_or_mod_or(args, false),
+                StdFn::ModOr => self.emit_div_or_mod_or(args, true),
+                StdFn::SliceGet { elem_size, signed, bits, is_f32 } => self.emit_slice_get(
+                    args,
+                    *elem_size,
+                    *signed,
+                    *bits,
+                    *is_f32,
+                ),
+                StdFn::SliceSet { elem_size, is_f32 } => self.emit_slice_set(args, *elem_size, *is_f32),
                 StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite => {
                     self.emit_page_runtime_call(*func, args);
                 }

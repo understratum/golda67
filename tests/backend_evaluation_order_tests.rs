@@ -244,6 +244,213 @@ fn slice_get_oob_program() -> CompiledProgram {
     program(vec![main])
 }
 
+fn identity_function(name: &str) -> SirFunc {
+    function(
+        name,
+        vec![Type::int()],
+        vec![],
+        Type::int(),
+        vec![ret(v(0))],
+    )
+}
+
+/// Raw-SIR arithmetic helpers deliberately contain an initialized aggregate
+/// local. The range pass documents that aggregate functions are outside its
+/// partial coverage; this lets the execution pins exercise runtime traps while
+/// still requiring every other verifier check to pass. Operands arrive through
+/// calls, never through a constant `1/0` fixture.
+fn runtime_binary_function(op: BinOp) -> SirFunc {
+    let array = Type::Array(Box::new(Type::int()), 1);
+    function(
+        "runtime_binary",
+        vec![Type::int(), Type::int()],
+        vec![array],
+        Type::int(),
+        vec![
+            bind(
+                2,
+                SirExpr::ArrayRepeat {
+                    slot: 2,
+                    val: Box::new(i(0)),
+                    len: 1,
+                },
+            ),
+            ret(binary(op, v(0), v(1))),
+        ],
+    )
+}
+
+fn runtime_std_function(func: StdFn, fallback: SirExpr) -> SirFunc {
+    let array = Type::Array(Box::new(Type::int()), 1);
+    let call = SirExpr::StdCall {
+        func,
+        args: vec![v(0), v(1), fallback],
+    };
+    function(
+        "runtime_std",
+        vec![Type::int(), Type::int()],
+        vec![array],
+        Type::int(),
+        vec![
+            bind(
+                2,
+                SirExpr::ArrayRepeat {
+                    slot: 2,
+                    val: Box::new(i(0)),
+                    len: 1,
+                },
+            ),
+            ret(call),
+        ],
+    )
+}
+
+fn runtime_binary_program(op: BinOp, lhs: i64, rhs: i64, addend: i64) -> CompiledProgram {
+    let value = binary(
+        BinOp::Add,
+        call(
+            "runtime_binary",
+            vec![call("value", vec![i(lhs)]), call("value", vec![i(rhs)])],
+        ),
+        i(addend),
+    );
+    with_main(
+        value,
+        vec![identity_function("value"), runtime_binary_function(op)],
+    )
+}
+
+fn runtime_std_program(
+    func: StdFn,
+    lhs: i64,
+    rhs: i64,
+    fallback: SirExpr,
+    addend: i64,
+    helpers: Vec<SirFunc>,
+) -> CompiledProgram {
+    let value = binary(
+        BinOp::Add,
+        call(
+            "runtime_std",
+            vec![call("value", vec![i(lhs)]), call("value", vec![i(rhs)])],
+        ),
+        i(addend),
+    );
+    let mut all_helpers = vec![identity_function("value"), runtime_std_function(func, fallback)];
+    all_helpers.extend(helpers);
+    with_main(value, all_helpers)
+}
+
+fn slice_set_program(index: SirExpr, value: SirExpr, readback: bool) -> CompiledProgram {
+    let array = Type::Array(Box::new(Type::int()), 1);
+    let slice = Type::Slice {
+        elem: Box::new(Type::int()),
+        mutable: true,
+    };
+    let set = SirExpr::StdCall {
+        func: StdFn::SliceSet {
+            elem_size: 8,
+            is_f32: false,
+        },
+        args: vec![v(1), index, value],
+    };
+    let result = if readback {
+        SirExpr::StdCall {
+            func: StdFn::SliceGet {
+                elem_size: 8,
+                signed: true,
+                bits: 64,
+                is_f32: false,
+            },
+            args: vec![v(1), i(0)],
+        }
+    } else {
+        i(0)
+    };
+    let main = function(
+        "main",
+        vec![],
+        vec![array, slice],
+        Type::int(),
+        vec![
+            bind(
+                0,
+                SirExpr::ArrayRepeat {
+                    slot: 0,
+                    val: Box::new(i(7)),
+                    len: 1,
+                },
+            ),
+            bind(
+                1,
+                SirExpr::StdCall {
+                    func: StdFn::SliceFromArray,
+                    args: vec![v(0), i(1)],
+                },
+            ),
+            expr(set),
+            ret(result),
+        ],
+    );
+    program(vec![main])
+}
+
+fn slice_set_order_program() -> CompiledProgram {
+    let mut program = slice_set_program(
+        call("mark", vec![i(41)]),
+        call("mark", vec![i(42)]),
+        false,
+    );
+    program.funcs.push(mark_function());
+    program
+}
+
+fn slice_set_computed_base_order_program() -> CompiledProgram {
+    let array = Type::Array(Box::new(Type::int()), 1);
+    let view = || SirExpr::StdCall {
+        func: StdFn::SliceFromArray,
+        args: vec![v(0), i(1)],
+    };
+    let computed_base = SirExpr::Select {
+        cond: Box::new(call("condition", vec![])),
+        then_val: Box::new(view()),
+        else_val: Box::new(view()),
+    };
+    let set = SirExpr::StdCall {
+        func: StdFn::SliceSet {
+            elem_size: 8,
+            is_f32: false,
+        },
+        args: vec![
+            computed_base,
+            call("mark", vec![i(41)]),
+            call("mark", vec![i(42)]),
+        ],
+    };
+    let main = function(
+        "main",
+        vec![],
+        vec![array],
+        Type::int(),
+        vec![
+            bind(
+                0,
+                SirExpr::ArrayRepeat {
+                    slot: 0,
+                    val: Box::new(i(7)),
+                    len: 1,
+                },
+            ),
+            expr(set),
+            ret(i(0)),
+        ],
+    );
+    let mut program = program(vec![main]);
+    program.funcs.push(condition_function());
+    program.funcs.push(mark_function());
+    program
+}
+
 fn fixtures() -> Vec<(&'static str, CompiledProgram, i32)> {
     vec![
         ("argument_order", argument_order_program(), 41),
@@ -252,6 +459,91 @@ fn fixtures() -> Vec<(&'static str, CompiledProgram, i32)> {
         ("select_condition", select_condition_program(), 43),
         ("select_untouched_branch", select_untouched_branch_program(), 42),
         ("slice_get_oob", slice_get_oob_program(), 102),
+        ("div_zero", runtime_binary_program(BinOp::Div, 1, 0, 42), 102),
+        ("div_overflow", runtime_binary_program(BinOp::Div, i64::MIN, -1, 42), 102),
+        ("rem_zero", runtime_binary_program(BinOp::Rem, 1, 0, 42), 102),
+        ("rem_overflow", runtime_binary_program(BinOp::Rem, i64::MIN, -1, 42), 102),
+        ("div_valid", runtime_binary_program(BinOp::Div, -7, 2, 42), 39),
+        ("rem_valid", runtime_binary_program(BinOp::Rem, -7, 2, 42), 41),
+        ("safe_div_zero", runtime_binary_program(BinOp::SafeDiv, 1, 0, 42), 42),
+        ("safe_div_overflow", runtime_binary_program(BinOp::SafeDiv, i64::MIN, -1, 42), 42),
+        ("safe_div_valid", runtime_binary_program(BinOp::SafeDiv, 7, 2, 42), 45),
+        (
+            "div_or_zero",
+            runtime_std_program(
+                StdFn::DivOr,
+                1,
+                0,
+                call("fallback_value", vec![i(73)]),
+                42,
+                vec![identity_function("fallback_value")],
+            ),
+            115,
+        ),
+        (
+            "div_or_overflow",
+            runtime_std_program(
+                StdFn::DivOr,
+                i64::MIN,
+                -1,
+                call("fallback_value", vec![i(74)]),
+                42,
+                vec![identity_function("fallback_value")],
+            ),
+            116,
+        ),
+        (
+            "div_or_valid_lazy",
+            runtime_std_program(
+                StdFn::DivOr,
+                7,
+                2,
+                call("mark", vec![i(99)]),
+                42,
+                vec![mark_function()],
+            ),
+            45,
+        ),
+        (
+            "mod_or_zero",
+            runtime_std_program(
+                StdFn::ModOr,
+                1,
+                0,
+                call("fallback_value", vec![i(75)]),
+                42,
+                vec![identity_function("fallback_value")],
+            ),
+            117,
+        ),
+        (
+            "mod_or_overflow",
+            runtime_std_program(
+                StdFn::ModOr,
+                i64::MIN,
+                -1,
+                call("fallback_value", vec![i(76)]),
+                42,
+                vec![identity_function("fallback_value")],
+            ),
+            118,
+        ),
+        (
+            "mod_or_valid_lazy",
+            runtime_std_program(
+                StdFn::ModOr,
+                7,
+                2,
+                call("mark", vec![i(99)]),
+                42,
+                vec![mark_function()],
+            ),
+            43,
+        ),
+        ("slice_set_oob", slice_set_program(i(1), i(99), false), 102),
+        ("slice_set_roundtrip", slice_set_program(i(0), i(91), true), 91),
+        ("slice_set_index_before_value", slice_set_order_program(), 41),
+        ("slice_set_computed_base_first", slice_set_computed_base_order_program(), 43),
     ]
 }
 
@@ -305,6 +597,96 @@ fn raw_fixtures_verify_and_emit_for_cross_targets() {
                 u16::from_le_bytes([bytes[18], bytes[19]]),
                 machine,
                 "{label} {target:?} ELF machine"
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_slice_set_shape_is_e0902_for_cross_targets() {
+    // Keep the slice itself in the cross-target ABI subset. The store descriptor
+    // is deliberately unsupported, so this exercises the intrinsic capability
+    // gate rather than being masked by an earlier element-type rejection.
+    let elem = Type::int();
+    let array = Type::Array(Box::new(elem.clone()), 1);
+    let slice = Type::Slice {
+        elem: Box::new(elem),
+        mutable: true,
+    };
+    let main = function(
+        "main",
+        vec![array, slice],
+        vec![],
+        Type::int(),
+        vec![
+            expr(SirExpr::StdCall {
+                func: StdFn::SliceSet {
+                    elem_size: 4,
+                    is_f32: false,
+                },
+                args: vec![v(1), i(0), i(7)],
+            }),
+            ret(i(0)),
+        ],
+    );
+    let program = program(vec![main]);
+    // This is intentionally a raw target-gate input: the descriptor does not
+    // describe the slice's eight-byte elements and therefore must not be
+    // required to pass the general logical verifier first.
+    for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
+        let error = golda::sir_verify::verify_target(&program, target).unwrap_err();
+        assert_eq!(error.code, "E0902", "{target:?}: {}", error.title);
+        assert!(
+            error.title.contains("SliceSet") && error.title.contains("not implemented"),
+            "{target:?}: {}",
+            error.title
+        );
+    }
+}
+
+#[test]
+fn unsupported_slice_get_descriptor_is_e0902_for_cross_targets() {
+    let elem = Type::int();
+    let array = Type::Array(Box::new(elem.clone()), 1);
+    let slice = Type::Slice {
+        elem: Box::new(elem),
+        mutable: true,
+    };
+    for func in [
+        StdFn::SliceGet {
+            elem_size: 8,
+            signed: false,
+            bits: 64,
+            is_f32: false,
+        },
+        StdFn::SliceGet {
+            elem_size: 8,
+            signed: true,
+            bits: 64,
+            is_f32: true,
+        },
+    ] {
+        let main = function(
+            "main",
+            vec![array.clone(), slice.clone()],
+            vec![],
+            Type::int(),
+            vec![
+                expr(SirExpr::StdCall {
+                    func,
+                    args: vec![v(1), i(0)],
+                }),
+                ret(i(0)),
+            ],
+        );
+        let program = program(vec![main]);
+        for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
+            let error = golda::sir_verify::verify_target(&program, target).unwrap_err();
+            assert_eq!(error.code, "E0902", "{func:?} {target:?}: {}", error.title);
+            assert!(
+                error.title.contains("SliceGet") && error.title.contains("not implemented"),
+                "{func:?} {target:?}: {}",
+                error.title
             );
         }
     }
