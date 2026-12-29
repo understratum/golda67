@@ -2156,3 +2156,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   оценкой и истинным зарядом => E0905 + deep-equal rollback);
   (c) k−1/k/k+1 от замеренной дельты успешного прогона;
   (d) no-refund после deny и после Err + sticky E0905.
+- 2026-12-29: агент 3 запросил форму сохранения/доставки
+  R24.3 (правки в detached /tmp/golda-r24-3-clean; грязный
+  /home/user/golda67 не трогать). РЕШЕНИЕ КООРДИНАТОРА:
+  reconcile ветви — коммит в чистом worktree, push только в
+  session-ветку arena/d8e8f505-golda67 (fast-forward от
+  e123db0 через main), PR без мержа; patch-only и отложенная
+  изоляция отклонены (риск повторной потери draft'а при
+  откате; прецеденты #219/#223 — та же ветка). Обязателен
+  rebase на свежий main (trust.rs менялся в #225 S23) с
+  перепрогоном гейтов на финальном head; diff — только
+  trust.rs + whole_prog.rs; грязное дерево не трогать,
+  force-push запрещён.
