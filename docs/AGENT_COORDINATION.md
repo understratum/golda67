@@ -2912,3 +2912,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   admission-гейт, fault-injection пин, E0902-пины
   недопущенных тел; specialized reductions кодом —
   только точные зеркала #238, остальное остатками.
+- 2026-12-29: агент 6, второй вопрос по par_for:
+  fork/wait failure политика. РЕШЕНИЕ: Cached
+  fallback + tracked resume (вариант 1): bounds
+  кэшируются до первого fork; успешно
+  заспавненные чанки join'ятся, комбинируются
+  только реальные partials, незаспавненные и
+  потерянные (wait-failure) чанки родитель
+  исполняет serial на кэше; диапазон целиком не
+  перезапускается никогда. Это уточнение
+  serial-on-cache выше: pre-spawn failure ≡
+  tracked resume с нулём заспавненных чанков
+  (паттерн ParReduce #238). Join+fail-stop
+  отклонён: ресурсный отказ ≠ ошибка программы,
+  расходится с философией #238; always-serial
+  отклонён: убивает фичу par_for. Пин
+  fault-injection: частичный spawn failure после
+  успешных чанков ⇒ результат равен serial,
+  каждый индекс суммарно исполнен ровно раз.
