@@ -2435,6 +2435,39 @@ impl CodegenX86_64 {
         }
     }
 
+    // Eager Select may evaluate both arms and the condition. Keep this
+    // deliberately narrower than `is_side_effect_free`: loads, calls, and
+    // potentially trapping arithmetic use the branched form so an untaken
+    // arm cannot become observable. This mirrors ssa_opt's trap-free-pure
+    // predicate; SafeDiv is total and therefore remains eligible.
+    fn expr_is_trap_free_select_operand(e: &SirExpr) -> bool {
+        match e {
+            SirExpr::Int(_)
+            | SirExpr::FloatBits(_)
+            | SirExpr::Bool(_)
+            | SirExpr::StrId(_)
+            | SirExpr::Var(_) => true,
+            SirExpr::Unary { expr, .. }
+            | SirExpr::Popcnt(expr)
+            | SirExpr::Tzcnt(expr)
+            | SirExpr::Lzcnt(expr)
+            | SirExpr::Bswap(expr)
+            | SirExpr::Blsr(expr)
+            | SirExpr::Blsi(expr)
+            | SirExpr::Abs(expr) => Self::expr_is_trap_free_select_operand(expr),
+            SirExpr::Binary { op, lhs, rhs, .. } => {
+                !matches!(op, BinOp::Div | BinOp::Rem)
+                    && Self::expr_is_trap_free_select_operand(lhs)
+                    && Self::expr_is_trap_free_select_operand(rhs)
+            }
+            SirExpr::Lea { base, index, .. } => {
+                base.as_ref().is_none_or(|b| Self::expr_is_trap_free_select_operand(b))
+                    && Self::expr_is_trap_free_select_operand(index)
+            }
+            _ => false,
+        }
+    }
+
     fn emit_trivial_into_rcx(&mut self, e: &SirExpr) {
         match e {
             SirExpr::Int(v) => self.emit_mov_rcx_imm(*v),
@@ -4064,8 +4097,9 @@ impl CodegenX86_64 {
                     || Self::expr_is_two_qword_or_agg(else_val, func);
 
                 if !is_fat_or_agg
-                    && crate::superopt::is_side_effect_free(then_val)
-                    && crate::superopt::is_side_effect_free(else_val)
+                    && Self::expr_is_trap_free_select_operand(cond)
+                    && Self::expr_is_trap_free_select_operand(then_val)
+                    && Self::expr_is_trap_free_select_operand(else_val)
                     && !asymmetric_mul
                 {
                     if self.scratch_depth == 0
@@ -4298,14 +4332,21 @@ impl CodegenX86_64 {
                 };
                 if let Some(b) = base {
                     if self.is_trivial_scalar(b, func) {
-                        self.emit_expr(index, func, name_to_idx);
-                        self.emit_trivial_into_rcx(b); // rcx = base, rax = index (0 pushes!)
+                        // Preserve the base before evaluating the index. The
+                        // trivial forms are loads/immediates, but their order
+                        // is still part of the LEA contract.
+                        self.emit_trivial_into_rcx(b);
+                        self.code.push(0x51); // push rcx = base
                     } else {
                         self.emit_expr(b, func, name_to_idx);
                         self.code.push(0x50); // push base
-                        self.emit_expr(index, func, name_to_idx);
-                        self.code.push(0x59); // rcx = base, rax = index
                     }
+                    // Keep the preserved base while the index is evaluated,
+                    // with 16-byte stack alignment for any nested call.
+                    self.emit(&[0x6A, 0x00]); // push 0 (alignment qword)
+                    self.emit_expr(index, func, name_to_idx);
+                    self.emit_add_rsp_bytes(8); // discard alignment qword
+                    self.code.push(0x59); // rcx = base, rax = index
                     let sib = (scale_bits << 6) | 0x01; // index=rax(0), base=rcx(1)
                     if *disp == 0 {
                         self.emit(&[0x48, 0x8D, 0x04, sib]);
@@ -6023,14 +6064,89 @@ impl CodegenX86_64 {
         self.emit_scalar_op_rcx(op);
     }
 
+    fn emit_div_trap_102(&mut self) {
+        self.emit(&[0xBF, 102, 0, 0, 0]); // mov edi, 102
+        self.emit_call_rt("__rt_exit");
+        self.emit(&[0x0F, 0x0B]); // ud2 if the exit syscall unexpectedly returns
+    }
+
+    /// Execute `idiv` only after excluding both hardware trap conditions.
+    /// On entry `rax` is the dividend and `rcx` is the divisor.
+    fn emit_div_or_rem_guarded(&mut self, op: BinOp) {
+        debug_assert!(matches!(op, BinOp::Div | BinOp::Rem));
+        self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz trap
+        let jz_zero = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0x83, 0xF9, 0xFF, 0x0F, 0x85]); // cmp rcx, -1; jne divide
+        let jne_divisor = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0xBA]);
+        self.emit(&i64::MIN.to_le_bytes()); // rdx = MIN_I64
+        self.emit(&[0x48, 0x39, 0xD0, 0x0F, 0x85]); // cmp rax, rdx; jne divide
+        let jne_dividend = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        let trap = self.code.len();
+        self.patch_rel32(jz_zero, trap);
+        self.emit_div_trap_102();
+        let divide = self.code.len();
+        self.patch_rel32(jne_divisor, divide);
+        self.patch_rel32(jne_dividend, divide);
+        self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+        if op == BinOp::Rem {
+            self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        }
+    }
+
+    /// `div_or`/`mod_or`: evaluate a and b first, but emit the fallback
+    /// expression only on the zero or signed-overflow path.
+    fn emit_div_or_mod_or(
+        &mut self,
+        args: &[SirExpr],
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+        rem: bool,
+    ) {
+        self.emit_expr(&args[0], func, name_to_idx);
+        self.code.push(0x50); // push a
+        self.emit(&[0x6A, 0x00]); // alignment qword while evaluating b
+        self.emit_expr(&args[1], func, name_to_idx);
+        self.emit_add_rsp_bytes(8); // discard alignment qword
+        self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rcx = b, rax = a
+        self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz fallback
+        let jz_fallback = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0x83, 0xF9, 0xFF, 0x0F, 0x85]); // cmp rcx, -1; jne divide
+        let jne_divisor = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0xBA]);
+        self.emit(&i64::MIN.to_le_bytes());
+        self.emit(&[0x48, 0x39, 0xD0, 0x0F, 0x84]); // cmp rax, rdx; je fallback
+        let je_overflow = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        let divide = self.code.len();
+        self.patch_rel32(jne_divisor, divide);
+        self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+        if rem {
+            self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        }
+        let jmp_done = self.emit_jmp_placeholder();
+        let fallback = self.code.len();
+        self.patch_rel32(jz_fallback, fallback);
+        self.patch_rel32(je_overflow, fallback);
+        // The saved dividend and alignment slot are already released here.
+        self.emit_expr(&args[2], func, name_to_idx);
+        let done = self.code.len();
+        self.patch_rel32(jmp_done, done);
+    }
+
     fn emit_scalar_op_rcx(&mut self,op:BinOp) {
         match op {
             BinOp::Add => self.emit(&[0x48, 0x01, 0xC8]),    // add rax, rcx
             BinOp::Sub => self.emit(&[0x48, 0x29, 0xC8]),    // sub rax, rcx
             BinOp::Mul => self.emit(&[0x48, 0x0F, 0xAF, 0xC1]), // imul rax, rcx
-            BinOp::Div => {
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-            }
+            BinOp::Div => self.emit_div_or_rem_guarded(op),
             BinOp::SafeDiv => {
                 // Total safe division `a /? b`: returns 0 if `b == 0` or `(a == MIN_I64 && b == -1)`!
                 self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz ret_zero
@@ -6055,10 +6171,7 @@ impl CodegenX86_64 {
                 let done_pos = self.code.len();
                 self.patch_rel32(jmp_done, done_pos);
             }
-            BinOp::Rem => {
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-            }
+            BinOp::Rem => self.emit_div_or_rem_guarded(op),
             BinOp::BitAnd => self.emit(&[0x48, 0x21, 0xC8]), // and rax, rcx
             BinOp::BitOr => self.emit(&[0x48, 0x09, 0xC8]),  // or rax, rcx
             BinOp::BitXor => self.emit(&[0x48, 0x31, 0xC8]), // xor rax, rcx
@@ -6099,6 +6212,60 @@ impl CodegenX86_64 {
             self.emit(&[0x31,0xC9]); // xor ecx, ecx
             for byte in (0..count).rev(){self.emit(&[0x48,0xC1,0xE1,0x08,0x0F,0xB6,0x85]);self.emit(&(-off+byte as i32).to_le_bytes());self.emit(&[0x48,0x09,0xC1]);}
             self.emit(&[0x48,0x89,0xC8]);
+        }
+    }
+
+    fn emit_copy_aggregate_to_rsp(&mut self, slot: usize, bytes: usize, temp_qword: usize) {
+        let words = bytes.div_ceil(8).max(1);
+        // Keep the existing packed-tail and word-load order. Only the
+        // destination changes: values are snapshotted in the call's temporary
+        // area before any later argument is evaluated.
+        for word in (0..words).rev() {
+            let off = self.slot_rbp_off[slot] - word as i32 * 8;
+            let count = bytes.saturating_sub(word * 8).min(8);
+            self.emit_load_storage_word(off, count);
+            self.emit_store_rax_rsp_disp((temp_qword + word) * 8);
+        }
+    }
+
+    fn emit_materialize_aggregate(
+        &mut self,
+        arg: &SirExpr,
+        bytes: usize,
+        temp_qword: usize,
+        func: &SirFunc,
+        names: &HashMap<&str, usize>,
+    ) {
+        match arg {
+            SirExpr::Var(slot) => self.emit_copy_aggregate_to_rsp(*slot, bytes, temp_qword),
+            SirExpr::ArrayLit { slot, .. }
+            | SirExpr::ArrayRepeat { slot, .. }
+            | SirExpr::StructLit { slot, .. } => {
+                self.emit_expr(arg, func, names);
+                self.emit_copy_aggregate_to_rsp(*slot, bytes, temp_qword);
+            }
+            SirExpr::StdCall {
+                func: StdFn::BlackBox,
+                args,
+            } if args.len() == 1 => {
+                self.emit_materialize_aggregate(&args[0], bytes, temp_qword, func, names);
+            }
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                // Select remains lazy while its result is snapshotted. The
+                // condition is evaluated once, before the selected arm.
+                self.emit_expr(cond, func, names);
+                let no = self.emit_jz_placeholder();
+                self.emit_materialize_aggregate(then_val, bytes, temp_qword, func, names);
+                let done = self.emit_jmp_placeholder();
+                self.patch_rel32(no, self.code.len());
+                self.emit_materialize_aggregate(else_val, bytes, temp_qword, func, names);
+                self.patch_rel32(done, self.code.len());
+            }
+            _ => unreachable!("validated aggregate argument address form"),
         }
     }
 
@@ -6189,14 +6356,79 @@ impl CodegenX86_64 {
         // General path (supports 2-qword fat-pointer `str` & `&[T]`/`&mut [T]` slices + arbitrary nested expressions!)
         let total_qwords: usize = arg_abi.iter().map(|c|c.words()).sum();
         let pad_qwords = usize::from(total_qwords > 6 && ((total_qwords - 6) & 1 == 1));
-        if pad_qwords > 0 {
-            self.code.push(0x50); // 8-byte alignment pad so `rsp` is 16B-aligned at `call`!
+
+        use crate::sir_physical_abi::Class;
+
+        // Materialize every argument from left to right before doing any ABI
+        // pushes. The temporary area is 16-byte aligned and is released after
+        // the call, so nested calls see the same balanced stack as before.
+        let mut arg_offsets = Vec::with_capacity(arg_abi.len());
+        let mut next_qword = 0usize;
+        for &shape in &arg_abi {
+            arg_offsets.push(next_qword);
+            next_qword += shape.words();
+        }
+        let temp_bytes = next_qword.checked_mul(8).expect("call argument extent overflow");
+        let temp_alloc = (temp_bytes + 15) & !15;
+        self.emit_sub_rsp_bytes(temp_alloc);
+
+        for (index, (arg, &shape)) in args.iter().zip(arg_abi.iter()).enumerate() {
+            let temp_qword = arg_offsets[index];
+            match shape {
+                Class::Aggregate { bytes } => {
+                    self.emit_materialize_aggregate(arg, bytes, temp_qword, func, name_to_idx);
+                }
+                Class::View => {
+                    self.emit_expr(arg, func, name_to_idx);
+                    self.emit_store_rax_rsp_disp(temp_qword * 8);
+                    self.emit_store_rdx_rsp_disp((temp_qword + 1) * 8);
+                }
+                Class::Void => {}
+                Class::Word => {
+                    self.emit_expr(arg, func, name_to_idx);
+                    self.emit_store_rax_rsp_disp(temp_qword * 8);
+                }
+            }
         }
 
+        // Add alignment only after all nested argument evaluation. Thus the
+        // temporary area does not change the stack alignment seen by nested
+        // calls, while the final call retains the required 16-byte alignment.
+        if pad_qwords > 0 {
+            self.code.push(0x50);
+        }
+
+        // Only now marshal the snapshots. Reverse traversal is required for
+        // the stack ABI, but it no longer controls expression evaluation.
         let mut pushed_qwords = 0usize;
-        for (arg, &shape) in args.iter().zip(arg_abi.iter()).rev() {
-            self.emit_push_argument(arg,shape,func,name_to_idx);
-            pushed_qwords+=shape.words();
+        for (index, &shape) in arg_abi.iter().enumerate().rev() {
+            let temp_qword = arg_offsets[index];
+            match shape {
+                Class::Aggregate { .. } => {
+                    for word in (0..shape.words()).rev() {
+                        // Each push moves rsp down by one qword. Compensate so
+                        // the load still addresses the original temp slot.
+                        self.emit_load_rax_rsp_disp((temp_qword + word) * 8 + (pushed_qwords + pad_qwords) * 8);
+                        self.code.push(0x50);
+                        pushed_qwords += 1;
+                    }
+                }
+                Class::View => {
+                    // View is (pointer, length), pushed length then pointer.
+                    self.emit_load_rax_rsp_disp((temp_qword + 1) * 8 + (pushed_qwords + pad_qwords) * 8);
+                    self.code.push(0x50);
+                    pushed_qwords += 1;
+                    self.emit_load_rax_rsp_disp(temp_qword * 8 + (pushed_qwords + pad_qwords) * 8);
+                    self.code.push(0x50);
+                    pushed_qwords += 1;
+                }
+                Class::Void => {}
+                Class::Word => {
+                    self.emit_load_rax_rsp_disp(temp_qword * 8 + (pushed_qwords + pad_qwords) * 8);
+                    self.code.push(0x50);
+                    pushed_qwords += 1;
+                }
+            }
         }
 
         // Pop up to 6 register qwords into rdi, rsi, rdx, rcx, r8, r9
@@ -6205,17 +6437,17 @@ impl CodegenX86_64 {
         for pop_op in pop_ops.iter().take(reg_count) {
             self.emit(pop_op);
         }
-        let extra_qwords = (pushed_qwords - reg_count) + pad_qwords;
+        let stack_qwords = pushed_qwords - reg_count;
 
         if let Some(&callee_idx) = name_to_idx.get(func_name) {
             self.emit_call_func(callee_idx);
         }
 
-        if extra_qwords > 0 {
-            let cleanup = (extra_qwords * 8) as i32;
-            self.emit(&[0x48, 0x81, 0xC4]);
-            self.emit(&cleanup.to_le_bytes());
-        }
+        // Remove stack arguments, the alignment pad, then the materialization
+        // area in their actual stack order.
+        self.emit_add_rsp_bytes(stack_qwords * 8);
+        self.emit_add_rsp_bytes(pad_qwords * 8);
+        self.emit_add_rsp_bytes(temp_alloc);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6229,6 +6461,65 @@ impl CodegenX86_64 {
         // mov [rsp + off], rax
         self.emit(&[0x48, 0x89, 0x44, 0x24, (off * 8) as u8]);
     }
+
+    // General call materialization needs rsp-relative slots larger than the
+    // small par_reduce scratch area. Use disp32 when disp8 is insufficient.
+    fn emit_load_rax_rsp_disp(&mut self, off: usize) {
+        if off <= 127 {
+            self.emit(&[0x48, 0x8B, 0x44, 0x24, off as u8]);
+        } else {
+            let disp = i32::try_from(off).expect("x86 rsp displacement exceeds i32");
+            self.emit(&[0x48, 0x8B, 0x84, 0x24]);
+            self.emit(&disp.to_le_bytes());
+        }
+    }
+
+    fn emit_store_rax_rsp_disp(&mut self, off: usize) {
+        if off <= 127 {
+            self.emit(&[0x48, 0x89, 0x44, 0x24, off as u8]);
+        } else {
+            let disp = i32::try_from(off).expect("x86 rsp displacement exceeds i32");
+            self.emit(&[0x48, 0x89, 0x84, 0x24]);
+            self.emit(&disp.to_le_bytes());
+        }
+    }
+
+    fn emit_store_rdx_rsp_disp(&mut self, off: usize) {
+        if off <= 127 {
+            self.emit(&[0x48, 0x89, 0x54, 0x24, off as u8]);
+        } else {
+            let disp = i32::try_from(off).expect("x86 rsp displacement exceeds i32");
+            self.emit(&[0x48, 0x89, 0x94, 0x24]);
+            self.emit(&disp.to_le_bytes());
+        }
+    }
+
+    fn emit_sub_rsp_bytes(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if bytes <= 127 {
+            self.emit(&[0x48, 0x83, 0xEC, bytes as u8]);
+        } else {
+            let bytes = i32::try_from(bytes).expect("x86 stack allocation exceeds i32");
+            self.emit(&[0x48, 0x81, 0xEC]);
+            self.emit(&bytes.to_le_bytes());
+        }
+    }
+
+    fn emit_add_rsp_bytes(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if bytes <= 127 {
+            self.emit(&[0x48, 0x83, 0xC4, bytes as u8]);
+        } else {
+            let bytes = i32::try_from(bytes).expect("x86 stack allocation exceeds i32");
+            self.emit(&[0x48, 0x81, 0xC4]);
+            self.emit(&bytes.to_le_bytes());
+        }
+    }
+
     fn emit_mov_rcx_rsp(&mut self, off: usize) {
         // mov rcx, [rsp + off]
         self.emit(&[0x48, 0x8B, 0x4C, 0x24, (off * 8) as u8]);
@@ -7222,37 +7513,10 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
             }
             StdFn::DivOr => {
-                // `div_or(a, b, fallback)`
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50); // push a
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rcx = b, rax = a
-                self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz fb
-                let jz_fb = self.code.len();
-                self.emit(&[0, 0, 0, 0]);
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                let jmp_done = self.emit_jmp_placeholder();
-                let fb_pos = self.code.len();
-                self.patch_rel32(jz_fb, fb_pos);
-                self.emit_expr(&args[2], func, name_to_idx);
-                let done = self.code.len();
-                self.patch_rel32(jmp_done, done);
+                self.emit_div_or_mod_or(args, func, name_to_idx, false);
             }
             StdFn::ModOr => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.emit(&[0x48, 0x89, 0xC1, 0x58]);
-                self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]);
-                let jz_fb = self.code.len();
-                self.emit(&[0, 0, 0, 0]);
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]); // cqo; idiv rcx; mov rax, rdx
-                let jmp_done = self.emit_jmp_placeholder();
-                let fb_pos = self.code.len();
-                self.patch_rel32(jz_fb, fb_pos);
-                self.emit_expr(&args[2], func, name_to_idx);
-                let done = self.code.len();
-                self.patch_rel32(jmp_done, done);
+                self.emit_div_or_mod_or(args, func, name_to_idx, true);
             }
             StdFn::WrappingAdd => {
                 self.emit_binop(BinOp::Add, &args[0], &args[1], func, name_to_idx);
@@ -7406,21 +7670,14 @@ impl CodegenX86_64 {
                 is_f32,
                 ..
             } => {
-                if let SirExpr::Var(s_slot) = &args[0] {
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (idx)
-                    let off = self.slot_rbp_off[*s_slot];
-                    // Load `rsi = ptr [rbp - off]`, `rdx = len [rbp - off + 8]`
-                    let neg_ptr = -off;
-                    self.emit(&[0x48, 0x8B, 0xB5]);
-                    self.emit(&neg_ptr.to_le_bytes());
-                    self.emit_load_rdx_rbp(off - 8);
-                } else {
-                    self.emit_expr(&args[0], func, name_to_idx);
-                    self.emit(&[0x50, 0x52]); // push ptr, push len
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.emit(&[0x48, 0x89, 0xC1, 0x5A, 0x5E]); // rcx=idx, pop rdx=len, pop rsi=ptr
-                }
+                // Materialize the base (pointer and length) before evaluating
+                // the index. This applies to Var bases as well as computed
+                // bases, and keeps the saved lanes off registers that the
+                // index expression may allocate.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x50, 0x52]); // push ptr, push len
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC1, 0x5A, 0x5E]); // rcx=idx, pop rdx=len, pop rsi=ptr
                 // Single unsigned bounds check `cmp rcx, rdx; jae panic(102)`!
                 self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
                 self.emit(&[0xBF, 102, 0, 0, 0]);
@@ -7428,24 +7685,17 @@ impl CodegenX86_64 {
                 self.emit_load_rax_rsi_rcx_typed(elem_size, signed, is_f32);
             }
             StdFn::SliceSet { elem_size, is_f32 } => {
-                if let SirExpr::Var(s_slot) = &args[0] {
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.code.push(0x50); // push idx
-                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
-                    self.code.push(0x59); // pop rcx (idx)
-                    let off = self.slot_rbp_off[*s_slot];
-                    let neg_ptr = -off;
-                    self.emit(&[0x48, 0x8B, 0xB5]);
-                    self.emit(&neg_ptr.to_le_bytes()); // mov rsi, [rbp - off] (ptr)
-                    self.emit_load_rdx_rbp(off - 8); // mov rdx, [rbp - off + 8] (len)
-                } else {
-                    self.emit_expr(&args[0], func, name_to_idx);
-                    self.emit(&[0x50, 0x52]); // push ptr, push len
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.code.push(0x50); // push idx
-                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
-                    self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
-                }
+                // Use the same base -> index -> value order for Var and
+                // computed bases. In particular, do not reload a Var base
+                // only after evaluating the later operands.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x50, 0x52]); // push ptr, push len
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50); // push idx
+                self.emit(&[0x6A, 0x00]); // keep nested value calls 16-byte aligned
+                self.emit_expr(&args[2], func, name_to_idx); // rax = val
+                self.emit_add_rsp_bytes(8); // discard alignment qword
+                self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
                 self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
                 self.emit(&[0xBF, 102, 0, 0, 0]);
                 self.emit_call_rt("__rt_exit");
