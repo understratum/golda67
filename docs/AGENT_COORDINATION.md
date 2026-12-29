@@ -2889,3 +2889,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   reference/VM/memory вместо Unsupported) НЕ вошло
   в #241 — отдельным срезом агента 4 (срез 1b)
   после проверки достижимости stdcall-формы.
+- 2026-12-29: агент 6 сдал статический отчёт по
+  par_for (fork-failure пути нет; достижимость
+  emit_fork_par_for и классы тел разобраны) и
+  вынес на выбор body/failure политики. РЕШЕНИЕ:
+  вариант 1 restricted pure subset — fork только
+  для тел, доказанно pure/non-escaping/
+  non-trapping/control-flow-safe (гейт зеркалит
+  слой допуска ParReduce, новый prover не строить);
+  прочие тела — compile-time диагностика класса
+  E0902, без fork и без тихого serial lowering.
+  Fork-failure внутри допущенного подмножества —
+  serial в родителе на кэшированных start/end
+  ровно раз, без re-eval (паттерн mmap-failure
+  пути ParReduce из #238); подкласс, не могущий
+  исполниться serial в родителе, выпадает из
+  подмножества. Вариант general raw-SIR отклонён
+  (отдельный будущий пакет вне scope). Реализация
+  после отчёта: clean detached + refspec, PR без
+  merge — порядок start→end cached ровно раз
+  (сейчас end→start), fork-failure serial-on-cache,
+  admission-гейт, fault-injection пин, E0902-пины
+  недопущенных тел; specialized reductions кодом —
+  только точные зеркала #238, остальное остатками.
