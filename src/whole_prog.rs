@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    CompiledProgram, Type, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
+    CompiledProgram, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
+    Type,
 };
 
-use std::hash::Hash;
 use crate::diag::Diagnostic;
 use crate::input_budgets::{BudgetError, InvocationBudget, NestingGuard};
 use crate::span::Span;
+use std::hash::Hash;
 
 /// Shared accounting for the whole-program module.  `None` is the legacy,
 /// infallible compatibility path; budgeted entry points always supply the
@@ -42,6 +43,13 @@ impl<'a> WpAccounting<'a> {
                 budget.enter_nesting().map(Some)
             }
             None => Ok(None),
+        }
+    }
+
+    fn checked_qword_size(&self, ty: &Type) -> Result<usize, BudgetError> {
+        match self.budget {
+            Some(budget) => ty.qword_size_with_budget(&[], budget),
+            None => Ok(ty.qword_size(&[])),
         }
     }
 
@@ -139,6 +147,30 @@ fn wp_mul(lhs: usize, rhs: usize) -> Result<usize, BudgetError> {
         .ok_or_else(|| BudgetError::overflow("whole-program byte/work count overflow"))
 }
 
+fn wp_box<T>(ac: &mut WpAccounting<'_>, value: T) -> Result<Box<T>, BudgetError> {
+    ac.allocation::<T>(1)?;
+    Ok(Box::new(value))
+}
+
+fn wp_push_local_named(
+    ac: &mut WpAccounting<'_>,
+    values: &mut Vec<LocalSlot>,
+    prefix: &str,
+    index: usize,
+    ty: &Type,
+) -> Result<(), BudgetError> {
+    ac.charge_inl_name(prefix, index)?;
+    // Charge before cloning the borrowed type into the new local.  The name
+    // is formatted only after its allocation has been accounted for.
+    ac.charge_type_clone(ty)?;
+    let local = LocalSlot {
+        name: format!("{prefix}{index}"),
+        ty: ty.clone(),
+        qword_count: 1,
+    };
+    ac.push_bounded(values, local)
+}
+
 /// Allocation-free debug sink used to measure ICF fingerprint strings before
 /// the legacy `format!` allocates them.  It measures the exact same Debug
 /// representation without creating a temporary String.
@@ -212,7 +244,6 @@ struct WpAnalysis {
     nodes: usize,
     functions: usize,
     call_sites: usize,
-    max_function_nodes: usize,
     max_function_bytes: usize,
     max_params: usize,
     max_name_bytes: usize,
@@ -230,11 +261,10 @@ struct WpAnalysis {
 }
 
 /// Phase partitions of the R24.1 conservative envelope.  The partition does
-/// not introduce a new allowance: the four work/allocation pairs add up to
-/// the same checked upper bound as `charge_whole_program` did in R24.1.
-/// Keeping the partition explicit lets the transaction charge a phase before
-/// that phase mutates its candidate, while shared scans and registries remain
-/// covered by the common reservation.
+/// not introduce a new allowance: the four work/allocation pairs preserve the
+/// R24.1 checked upper bound.  Keeping the partition explicit lets the
+/// transaction charge a phase before that phase mutates its candidate, while
+/// shared scans and registries remain covered by the common reservation.
 struct WpPhaseCharges {
     common_work: usize,
     tail_work: usize,
@@ -441,7 +471,6 @@ impl WpAccounting<'_> {
         let body_nodes_start = analysis.nodes;
         bytes = wp_add(bytes, self.analyze_stmts(&func.body, analysis)?)?;
         let function_nodes = analysis.nodes - body_nodes_start;
-        analysis.max_function_nodes = analysis.max_function_nodes.max(function_nodes);
         analysis.max_function_bytes = analysis.max_function_bytes.max(bytes);
         analysis.quadratic_nodes = wp_add(
             analysis.quadratic_nodes,
@@ -466,10 +495,8 @@ impl WpAccounting<'_> {
             // Normalization can rescan and clone a suffix once per statement;
             // retain an explicit quadratic allocation upper bound as well as
             // the work bound below.
-            analysis.normalization_bytes = wp_add(
-                analysis.normalization_bytes,
-                wp_mul(bytes, function_nodes)?,
-            )?;
+            analysis.normalization_bytes =
+                wp_add(analysis.normalization_bytes, wp_mul(bytes, function_nodes)?)?;
         }
 
         analysis.report_note_bytes = wp_add(
@@ -707,51 +734,802 @@ impl WpAccounting<'_> {
         self.work(charges.sret_work)?;
         self.allocation_bytes(charges.sret_allocation)
     }
+}
 
-    /// Test-only measurement of the complete R24.1 envelope.  The production
-    /// transaction calls the four phase methods at their actual phase sites;
-    /// this combined form keeps differential boundary measurements comparable
-    /// with the original reservation without charging it twice.
-    #[cfg(test)]
-    fn charge_whole_program(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
-        let charges = self.phase_charges(analysis)?;
-        let visits = [
-            charges.common_work,
-            charges.tail_work,
-            charges.icf_work,
-            charges.sret_work,
-        ]
-        .into_iter()
-        .try_fold(0usize, wp_add)?;
-        self.charge_nodes(visits)?;
-        self.work(visits)?;
-        let allocation = [
-            charges.common_allocation,
-            charges.tail_allocation,
-            charges.icf_allocation,
-            charges.sret_allocation,
-        ]
-        .into_iter()
-        .try_fold(0usize, wp_add)?;
-        self.allocation_bytes(allocation)
+/// Measured size of one current SIR term or replay window.  `bytes` is the
+/// owned deep size (including vector slots and strings), while the maxima are
+/// retained for substitution's repeated deep clones.  Work always uses node
+/// and text counts; deep bytes are used only for allocation accounting.
+#[derive(Clone, Copy, Default)]
+struct WpBoundInput {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+    max_expr_bytes: usize,
+    max_expr_nodes: usize,
+    text_bytes: usize,
+}
+
+impl WpBoundInput {
+    fn add(self, other: Self) -> Result<Self, BudgetError> {
+        Ok(Self {
+            nodes: wp_add(self.nodes, other.nodes)?,
+            bytes: wp_add(self.bytes, other.bytes)?,
+            depth: self.depth.max(other.depth),
+            max_expr_bytes: self.max_expr_bytes.max(other.max_expr_bytes),
+            max_expr_nodes: self.max_expr_nodes.max(other.max_expr_nodes),
+            text_bytes: wp_add(self.text_bytes, other.text_bytes)?,
+        })
+    }
+}
+
+impl WpAccounting<'_> {
+    fn ensure_ok(&self) -> Result<(), BudgetError> {
+        match self.budget {
+            Some(budget) => budget.ensure_ok(),
+            None => Ok(()),
+        }
     }
 
-    /// Charge the call-graph inliner and its S15 witness scans at the call
-    /// site.  Each eligible callee scan can rescan a complete small function
-    /// for every original call site and each possible substitution path.  The
-    /// product is deliberately conservative; exact accounting inside
-    /// `trust.rs` remains A4 debt, but no speculative scan is free here.
-    fn charge_callgraph_inliner(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
-        let work = if analysis.callgraph_nodes == 0 {
-            0
-        } else {
-            wp_mul(
-                wp_mul(analysis.call_sites, analysis.callgraph_nodes)?,
-                wp_add(analysis.max_function_nodes, 1)?,
-            )?
+    /// Allocation-free measurement walks.  Each visited node takes a real
+    /// nesting guard and pays the same node/work charge as other traversals.
+    fn bound_type(&self, ty: &Type, depth: usize) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let _guard = self.enter_node()?;
+        let mut out = WpBoundInput {
+            nodes: 1,
+            bytes: std::mem::size_of::<Type>(),
+            depth,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: 0,
         };
+        match ty {
+            Type::DeviceCap(name)
+            | Type::IrqCap(name)
+            | Type::Sret(name)
+            | Type::Struct(name)
+            | Type::Enum(name) => {
+                out.bytes = wp_add(out.bytes, name.len())?;
+                out.text_bytes = wp_add(out.text_bytes, name.len())?;
+            }
+            Type::Chan(inner, _)
+            | Type::Future(inner, _)
+            | Type::Ref(inner)
+            | Type::Array(inner, _)
+            | Type::AbiWord { view: inner, .. } => {
+                out = out.add(self.bound_type(inner, depth + 1)?)?;
+            }
+            Type::Slice { elem, .. } => {
+                out = out.add(self.bound_type(elem, depth + 1)?)?;
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn bound_expr(&self, expr: &SirExpr, depth: usize) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let _guard = self.enter_node()?;
+        let mut own_bytes = std::mem::size_of::<SirExpr>();
+        match expr {
+            SirExpr::Call { func_name, args } => {
+                own_bytes = wp_add(own_bytes, func_name.len())?;
+                own_bytes = wp_add(
+                    own_bytes,
+                    wp_mul(args.len(), std::mem::size_of::<SirExpr>())?,
+                )?;
+            }
+            SirExpr::StdCall { args, .. }
+            | SirExpr::ArrayLit { elems: args, .. }
+            | SirExpr::StructLit { fields: args, .. } => {
+                own_bytes = wp_add(
+                    own_bytes,
+                    wp_mul(args.len(), std::mem::size_of::<SirExpr>())?,
+                )?;
+            }
+            _ => {}
+        }
+        let mut out = WpBoundInput {
+            nodes: 1,
+            bytes: own_bytes,
+            depth,
+            max_expr_bytes: own_bytes,
+            max_expr_nodes: 1,
+            text_bytes: 0,
+        };
+        if let SirExpr::Call { func_name, .. } = expr {
+            out.text_bytes = wp_add(out.text_bytes, func_name.len())?;
+        }
+        for child in crate::sir_verify::expr_children(expr) {
+            out = out.add(self.bound_expr(child, depth + 1)?)?;
+        }
+        // Include the complete root as a conservative clone unit.  This is
+        // deliberately not a claim that the root is the largest child.
+        out.max_expr_bytes = out.max_expr_bytes.max(out.bytes);
+        out.max_expr_nodes = out.max_expr_nodes.max(out.nodes);
+        Ok(out)
+    }
+
+    fn bound_stmt(&self, stmt: &SirStmt, depth: usize) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let _guard = self.enter_node()?;
+        let mut out = WpBoundInput {
+            nodes: 1,
+            bytes: std::mem::size_of::<SirStmt>(),
+            depth,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: 0,
+        };
+        match stmt {
+            SirStmt::Let { init, .. }
+            | SirStmt::Assign { val: init, .. }
+            | SirStmt::Expr(init)
+            | SirStmt::FieldAssign { val: init, .. }
+            | SirStmt::Return(Some(init))
+            | SirStmt::Prefetch { idx: init, .. } => {
+                out = out.add(self.bound_expr(init, depth + 1)?)?;
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                out = out.add(self.bound_expr(idx, depth + 1)?)?;
+                out = out.add(self.bound_expr(val, depth + 1)?)?;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out = out.add(self.bound_expr(cond, depth + 1)?)?;
+                out = out.add(self.bound_stmts(then_body, depth + 1)?)?;
+                out = out.add(self.bound_stmts(else_body, depth + 1)?)?;
+            }
+            SirStmt::While { cond, body } => {
+                out = out.add(self.bound_expr(cond, depth + 1)?)?;
+                out = out.add(self.bound_stmts(body, depth + 1)?)?;
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                out = out.add(self.bound_expr(start, depth + 1)?)?;
+                out = out.add(self.bound_expr(end, depth + 1)?)?;
+                out = out.add(self.bound_stmts(body, depth + 1)?)?;
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                out = out.add(self.bound_expr(scrut, depth + 1)?)?;
+                out.bytes = wp_add(
+                    out.bytes,
+                    wp_mul(cases.len(), std::mem::size_of::<(Vec<i64>, Vec<SirStmt>)>())?,
+                )?;
+                for (values, body) in cases {
+                    out.bytes =
+                        wp_add(out.bytes, wp_mul(values.len(), std::mem::size_of::<i64>())?)?;
+                    out = out.add(self.bound_stmts(body, depth + 1)?)?;
+                }
+                out = out.add(self.bound_stmts(default_body, depth + 1)?)?;
+            }
+            SirStmt::TailCallSelf { args } => {
+                out.bytes = wp_add(
+                    out.bytes,
+                    wp_mul(args.len(), std::mem::size_of::<SirExpr>())?,
+                )?;
+                for arg in args {
+                    out = out.add(self.bound_expr(arg, depth + 1)?)?;
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                out.bytes = wp_add(
+                    out.bytes,
+                    wp_mul(blocks.len(), std::mem::size_of::<SirCfgBlock>())?,
+                )?;
+                for block in blocks {
+                    let _block_guard = self.enter_node()?;
+                    out.nodes = wp_add(out.nodes, 1)?;
+                    out.bytes = wp_add(out.bytes, std::mem::size_of::<SirCfgBlock>())?;
+                    out = out.add(self.bound_stmts(&block.stmts, depth + 1)?)?;
+                    let _term_guard = self.enter_node()?;
+                    out.nodes = wp_add(out.nodes, 1)?;
+                    out.bytes = wp_add(out.bytes, std::mem::size_of::<SirCfgTerm>())?;
+                    if let SirCfgTerm::Branch { cond, .. } | SirCfgTerm::Return(Some(cond)) =
+                        &block.term
+                    {
+                        out = out.add(self.bound_expr(cond, depth + 1)?)?;
+                    }
+                }
+            }
+            SirStmt::SimdVecLoop { .. }
+            | SirStmt::Return(None)
+            | SirStmt::Break
+            | SirStmt::Continue => {}
+        }
+        Ok(out)
+    }
+
+    fn bound_stmts(&self, stmts: &[SirStmt], depth: usize) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let mut out = WpBoundInput {
+            nodes: 0,
+            bytes: wp_mul(stmts.len(), std::mem::size_of::<SirStmt>())?,
+            depth,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: 0,
+        };
+        for stmt in stmts {
+            out = out.add(self.bound_stmt(stmt, depth + 1)?)?;
+        }
+        Ok(out)
+    }
+
+    fn bound_func(&self, func: &SirFunc, depth: usize) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let _guard = self.enter_node()?;
+        let mut out = WpBoundInput {
+            nodes: 1,
+            bytes: wp_add(std::mem::size_of::<SirFunc>(), func.name.len())?,
+            depth,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: func.name.len(),
+        };
+        out.bytes = wp_add(
+            out.bytes,
+            wp_mul(
+                func.params.len(),
+                std::mem::size_of::<(String, Type, usize)>(),
+            )?,
+        )?;
+        out.bytes = wp_add(
+            out.bytes,
+            wp_mul(func.locals.len(), std::mem::size_of::<LocalSlot>())?,
+        )?;
+        out = out.add(self.bound_type(&func.ret_ty, depth + 1)?)?;
+        for (name, ty, _) in &func.params {
+            out.bytes = wp_add(out.bytes, name.len())?;
+            out.text_bytes = wp_add(out.text_bytes, name.len())?;
+            out = out.add(self.bound_type(ty, depth + 1)?)?;
+        }
+        for local in &func.locals {
+            out.bytes = wp_add(out.bytes, local.name.len())?;
+            out.text_bytes = wp_add(out.text_bytes, local.name.len())?;
+            out = out.add(self.bound_type(&local.ty, depth + 1)?)?;
+        }
+        out = out.add(self.bound_stmts(&func.body, depth + 1)?)?;
+        Ok(out)
+    }
+
+    fn bound_roots(
+        &self,
+        roots: &[(WpRoot, SirExpr)],
+        depth: usize,
+    ) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let mut out = WpBoundInput {
+            nodes: 0,
+            bytes: wp_mul(roots.len(), std::mem::size_of::<(WpRoot, SirExpr)>())?,
+            depth,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: 0,
+        };
+        for (_, root) in roots {
+            out = out.add(self.bound_expr(root, depth + 1)?)?;
+        }
+        Ok(out)
+    }
+
+    fn bound_template(
+        &self,
+        template: &WpTemplate,
+        depth: usize,
+    ) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        let WpTemplate::IfCond {
+            then_body,
+            else_body,
+        } = template
+        else {
+            return Ok(WpBoundInput {
+                depth,
+                ..WpBoundInput::default()
+            });
+        };
+        self.bound_stmts(then_body, depth + 1)?
+            .add(self.bound_stmts(else_body, depth + 1)?)
+    }
+
+    fn bound_path(&self, path: &[WpStep]) -> Result<WpBoundInput, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(WpBoundInput::default());
+        }
+        self.work(path.len())?;
+        Ok(WpBoundInput {
+            nodes: path.len(),
+            bytes: wp_mul(path.len(), std::mem::size_of::<WpStep>())?,
+            depth: wp_add(path.len(), 1)?,
+            max_expr_bytes: 0,
+            max_expr_nodes: 0,
+            text_bytes: 0,
+        })
+    }
+
+    /// Check the measured recursive depth before entering a frozen legacy
+    /// helper.  Measurement guards have unwound, so include active callers.
+    fn check_bound_depth(&self, depth: usize) -> Result<(), BudgetError> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        let needed = wp_add(budget.snapshot().5, depth)?;
+        if needed > budget.limits().nesting_depth {
+            let error = BudgetError::new(
+                crate::input_budgets::BudgetErrorKind::NestingDepth,
+                format!(
+                    "whole-program measured depth {needed} exceeds the {} limit",
+                    budget.limits().nesting_depth
+                ),
+            );
+            budget.record_failure(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn charge_bound(
+        &self,
+        input: WpBoundInput,
+        work_passes: usize,
+        allocation_passes: usize,
+    ) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        self.check_bound_depth(input.depth)?;
+        let visits = wp_mul(input.nodes, work_passes)?;
+        let work = wp_add(visits, wp_mul(input.text_bytes, work_passes)?)?;
+        self.charge_nodes(visits)?;
+        self.work(work)?;
+        self.allocation_bytes(wp_mul(input.bytes, allocation_passes)?)
+    }
+
+    fn charge_expr_clone(&self, expr: &SirExpr) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_expr(expr, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_stmts_clone(&self, stmts: &[SirStmt]) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_stmts(stmts, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_stmt_clone(&self, stmt: &SirStmt) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_stmt(stmt, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_func_clone(&self, func: &SirFunc) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_func(func, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_type_clone(&self, ty: &Type) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_type(ty, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_expr_scan(&self, expr: &SirExpr) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_expr(expr, 1)?;
+        self.charge_bound(input, 1, 0)
+    }
+
+    fn charge_stmts_scan(&self, stmts: &[SirStmt]) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_stmts(stmts, 1)?;
+        self.charge_bound(input, 1, 0)
+    }
+
+    fn charge_type_scan(&self, ty: &Type) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_type(ty, 1)?;
+        self.charge_bound(input, 1, 0)
+    }
+
+    fn charge_roots_clone(&self, roots: &[(WpRoot, SirExpr)]) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_roots(roots, 1)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_path_clone(&self, path: &[WpStep]) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let input = self.bound_path(path)?;
+        self.charge_bound(input, 1, 1)
+    }
+
+    fn charge_string_clone(&self, value: &str) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        self.work(1)?;
+        self.charge_bound(
+            WpBoundInput {
+                nodes: 1,
+                bytes: value.len(),
+                depth: 1,
+                max_expr_bytes: 0,
+                max_expr_nodes: 0,
+                text_bytes: value.len(),
+            },
+            1,
+            1,
+        )
+    }
+
+    /// Bound `subst_slots_expr`: every body node can clone a mapped argument.
+    fn charge_subst_slots(
+        &self,
+        expr: &SirExpr,
+        map: &HashMap<usize, SirExpr>,
+    ) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let body = self.bound_expr(expr, 1)?;
+        let mut mapped = WpBoundInput::default();
+        self.work(map.len())?;
+        for value in map.values() {
+            mapped = mapped.add(self.bound_expr(value, 1)?)?;
+        }
+        mapped.nodes = wp_add(mapped.nodes, map.len())?;
+        mapped.bytes = wp_add(
+            mapped.bytes,
+            wp_mul(map.len(), std::mem::size_of::<(usize, SirExpr)>())?,
+        )?;
+        let traversal = wp_mul(body.nodes, wp_add(mapped.nodes, 1)?)?;
+        let cloned_work = wp_mul(body.nodes, mapped.max_expr_nodes)?;
+        let visits = wp_add(traversal, cloned_work)?;
+        self.charge_nodes(visits)?;
+        self.work(visits)?;
+        let bytes = wp_add(body.bytes, wp_mul(body.nodes, mapped.max_expr_bytes)?)?;
+        self.allocation_bytes(bytes)?;
+        self.check_bound_depth(wp_add(body.depth, mapped.depth)?)?;
+        Ok(())
+    }
+
+    /// Bound one `wp_apply_substitution` call, including its path walk and
+    /// deep clones at each level.
+    fn charge_substitution(
+        &self,
+        root: &SirExpr,
+        path: &[WpStep],
+        sub: &SirExpr,
+    ) -> Result<Option<SirExpr>, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(wp_apply_substitution(root, path, sub));
+        }
+        let root_in = self.bound_expr(root, 1)?;
+        let sub_in = self.bound_expr(sub, 1)?;
+        let path_in = self.bound_path(path)?;
+        let units = wp_add(path.len(), 1)?;
+        let nodes = wp_mul(
+            units,
+            wp_add(
+                wp_add(root_in.nodes, sub_in.nodes)?,
+                wp_add(path_in.nodes, 1)?,
+            )?,
+        )?;
+        self.charge_nodes(nodes)?;
+        let work = wp_mul(
+            units,
+            wp_add(
+                wp_add(wp_add(root_in.nodes, sub_in.nodes)?, path_in.nodes)?,
+                wp_add(root_in.text_bytes, wp_add(sub_in.text_bytes, 1)?)?,
+            )?,
+        )?;
+        self.work(work)?;
+        self.allocation_bytes(wp_mul(units, wp_add(root_in.bytes, sub_in.bytes)?)?)?;
+        self.check_bound_depth(wp_add(root_in.depth, sub_in.depth)?)?;
+        Ok(wp_apply_substitution(root, path, sub))
+    }
+
+    /// Bound the root/template clones and statement slot made by `wp_rebuild`.
+    fn charge_rebuild(
+        &self,
+        template: &WpTemplate,
+        roots: &[(WpRoot, SirExpr)],
+    ) -> Result<Option<SirStmt>, BudgetError> {
+        if self.budget.is_none() {
+            return Ok(wp_rebuild(template, roots));
+        }
+        let mut input = self.bound_roots(roots, 1)?;
+        input = input.add(self.bound_template(template, 1)?)?;
+        let nodes = wp_add(input.nodes, 1)?;
+        self.charge_nodes(nodes)?;
+        let work = wp_add(
+            wp_add(input.nodes, input.text_bytes)?,
+            wp_add(roots.len(), 1)?,
+        )?;
+        self.work(work)?;
+        self.allocation_bytes(wp_add(input.bytes, std::mem::size_of::<SirStmt>())?)?;
+        self.check_bound_depth(wp_add(input.depth, 1)?)?;
+        Ok(wp_rebuild(template, roots))
+    }
+
+    fn push_bounded<T>(&self, values: &mut Vec<T>, value: T) -> Result<(), BudgetError> {
+        self.reserve_vec(values, 1)?;
+        values.push(value);
+        Ok(())
+    }
+
+    fn extend_bounded<T>(
+        &self,
+        values: &mut Vec<T>,
+        new_values: Vec<T>,
+    ) -> Result<(), BudgetError> {
+        self.reserve_vec(values, new_values.len())?;
+        values.extend(new_values);
+        Ok(())
+    }
+
+    fn insert_bounded<K: Eq + Hash, V>(
+        &self,
+        values: &mut HashMap<K, V>,
+        key: K,
+        value: V,
+    ) -> Result<(), BudgetError> {
+        if !values.contains_key(&key) {
+            self.reserve_map(values, 1)?;
+        }
+        values.insert(key, value);
+        Ok(())
+    }
+
+    fn charge_inl_name(&self, prefix: &str, index: usize) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        use std::fmt::Write as _;
+        let mut sink = WpDebugSink::default();
+        write!(&mut sink, "{prefix}{index}")
+            .map_err(|_| BudgetError::overflow("inlining name length overflow"))?;
+        self.work(1)?;
+        self.allocation_bytes(sink.len)
+    }
+}
+
+impl WpAccounting<'_> {
+    /// Mirror the occurrence walk used by the frozen S15 checker while
+    /// charging the measurement itself.
+    fn inline_occurrences(
+        &self,
+        expr: &SirExpr,
+        name: &str,
+        path: usize,
+    ) -> Result<(usize, usize), BudgetError> {
+        if self.budget.is_none() {
+            return Ok((0, 0));
+        }
+        let _guard = self.enter_node()?;
+        let mut count = 0usize;
+        let mut max_path = 0usize;
+        if let SirExpr::Call { func_name, .. } = expr {
+            if func_name == name {
+                count = 1;
+                max_path = path;
+            }
+        }
+        for child in crate::sir_verify::expr_children(expr) {
+            let (child_count, child_path) = self.inline_occurrences(child, name, path + 1)?;
+            count = wp_add(count, child_count)?;
+            max_path = max_path.max(child_path);
+        }
+        Ok((count, max_path))
+    }
+
+    fn inline_stmt_occurrences(
+        &self,
+        stmt: &SirStmt,
+        name: &str,
+        count: &mut usize,
+        max_path: &mut usize,
+    ) -> Result<(), BudgetError> {
+        let mut visit = |expr: &SirExpr| -> Result<(), BudgetError> {
+            let (found, path) = self.inline_occurrences(expr, name, 0)?;
+            *count = wp_add(*count, found)?;
+            *max_path = (*max_path).max(path);
+            Ok(())
+        };
+        match stmt {
+            SirStmt::Let { init, .. }
+            | SirStmt::Assign { val: init, .. }
+            | SirStmt::Expr(init)
+            | SirStmt::Return(Some(init))
+            | SirStmt::FieldAssign { val: init, .. }
+            | SirStmt::Prefetch { idx: init, .. } => visit(init)?,
+            SirStmt::IndexAssign { idx, val, .. } => {
+                visit(idx)?;
+                visit(val)?;
+            }
+            SirStmt::If { cond, .. } => visit(cond)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Charge the frozen S15 inline-expansion checker at one current replay
+    /// window.  Each row is derived from the witness being admitted; no
+    /// registry-wide maximum or fixed pass multiplier is reused.
+    fn charge_inline_checker(
+        &self,
+        witness: &crate::trust::StmtWitness,
+    ) -> Result<(), BudgetError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let before = self.bound_stmts(&witness.before, 1)?;
+        let after = self.bound_stmts(&witness.after, 1)?;
+        let callee = match witness.callee.as_deref() {
+            Some(callee) => self.bound_func(callee, 1)?,
+            None => WpBoundInput::default(),
+        };
+        let mut input = before.add(after)?.add(callee)?;
+        input.bytes = wp_add(input.bytes, witness.rule.len())?;
+        input.text_bytes = wp_add(input.text_bytes, witness.rule.len())?;
+        input.nodes = wp_add(input.nodes, 1)?;
+
+        let mut occurrences = 0usize;
+        let mut max_path = 0usize;
+        if let Some(callee) = witness.callee.as_deref() {
+            for stmt in &witness.before {
+                self.inline_stmt_occurrences(stmt, &callee.name, &mut occurrences, &mut max_path)?;
+            }
+        }
+
+        let n = input.nodes.max(1);
+        let b = input.bytes.max(1);
+        let m = input.max_expr_bytes.max(1);
+        let mn = input.max_expr_nodes.max(1);
+        let c = callee.nodes.max(1);
+        let o = occurrences;
+        let p = max_path;
+        let s = witness.after.len().saturating_sub(1);
+        let l = witness.callee.as_deref().map_or(0, |f| f.body.len());
+        let q = witness.callee.as_deref().map_or(0, |f| f.params.len());
+        let tries = 3usize; // cf_try_superopt, cf_try_wp_expr, cf_try_wp_block
+        let remaps = wp_add(wp_mul(l, 2)?, 1)?;
+        let n2 = wp_mul(n, n)?;
+        let text = input.text_bytes;
+        let slot_bytes = wp_add(
+            std::mem::size_of::<SirExpr>(),
+            wp_mul(4, std::mem::size_of::<usize>())?,
+        )?;
+        let stmt_slot = std::mem::size_of::<SirStmt>();
+
+        let walk_work = wp_add(
+            wp_add(before.nodes, before.text_bytes)?,
+            wp_mul(o, wp_add(n, wp_add(p, 1)?)?)?,
+        )?;
+        let walk_allocation = wp_add(
+            wp_add(before.bytes, wp_mul(before.nodes, slot_bytes)?)?,
+            wp_mul(o, wp_add(before.bytes, wp_mul(p, slot_bytes)?)?)?,
+        )?;
+
+        let window_passes = wp_add(
+            wp_add(2, wp_mul(2, tries)?)?,
+            wp_add(
+                wp_mul(2, l)?,
+                wp_add(wp_mul(2, p)?, wp_add(wp_mul(2, q)?, s)?)?,
+            )?,
+        )?;
+        let snapshot_work = wp_mul(o, wp_mul(tries, c)?)?;
+        let clone_work = wp_mul(o, wp_mul(remaps, wp_mul(n, mn)?)?)?;
+        let nested_work = wp_mul(
+            o,
+            wp_mul(remaps, wp_add(wp_mul(n2, window_passes)?, text)?)?,
+        )?;
+        let nested_allocation = wp_mul(
+            o,
+            wp_mul(
+                remaps,
+                wp_add(
+                    wp_add(b, wp_mul(n, m)?)?,
+                    wp_mul(window_passes, wp_mul(n, slot_bytes)?)?,
+                )?,
+            )?,
+        )?;
+        let verify_work = wp_mul(o, wp_mul(tries, wp_mul(wp_add(p, 2)?, n)?)?)?;
+        let verify_allocation = wp_mul(
+            o,
+            wp_mul(
+                tries,
+                wp_add(
+                    wp_mul(wp_add(p, 1)?, b)?,
+                    wp_mul(wp_mul(p, n)?, slot_bytes)?,
+                )?,
+            )?,
+        )?;
+        let rebuild_work = wp_mul(o, wp_mul(tries, wp_add(n, wp_mul(s, n)?)?)?)?;
+        let rebuild_allocation = wp_mul(o, wp_mul(tries, wp_add(b, wp_mul(s, stmt_slot)?)?)?)?;
+        let common_work = wp_add(wp_add(wp_mul(n, 2)?, s)?, text)?;
+        let common_allocation = wp_add(wp_mul(n, slot_bytes)?, wp_mul(s, stmt_slot)?)?;
+
+        let work = wp_add(
+            walk_work,
+            wp_add(
+                snapshot_work,
+                wp_add(
+                    clone_work,
+                    wp_add(
+                        nested_work,
+                        wp_add(verify_work, wp_add(rebuild_work, common_work)?)?,
+                    )?,
+                )?,
+            )?,
+        )?;
+        let allocation = wp_add(
+            walk_allocation,
+            wp_add(
+                nested_allocation,
+                wp_add(
+                    verify_allocation,
+                    wp_add(rebuild_allocation, common_allocation)?,
+                )?,
+            )?,
+        )?;
+        // Nested checker interpretations can traverse the witness, callee,
+        // and occurrence path together.  Sum component depths rather than
+        // taking a maximum that could understate the actual stack.
+        let checker_depth = wp_add(
+            wp_add(before.depth, after.depth)?,
+            wp_add(callee.depth, wp_add(p, 1)?)?,
+        )?;
+        self.check_bound_depth(checker_depth)?;
         self.charge_nodes(work)?;
-        self.work(work)
+        self.work(work)?;
+        self.allocation_bytes(allocation)
     }
 }
 
@@ -770,7 +1548,11 @@ pub fn run_whole_program_opt(prog: &mut CompiledProgram, report: &mut SuperoptRe
     // must carry its owner in a direct nominal local. This guard is not a
     // verifier, does not cover other optimization phases, and does not enable
     // scope operations: mandatory SIR preflight still rejects them outright.
-    if prog.funcs.iter().any(crate::sir_scope_confinement::has_direct_capability) {
+    if prog
+        .funcs
+        .iter()
+        .any(crate::sir_scope_confinement::has_direct_capability)
+    {
         return;
     }
     // 1. Self Tail-Call Optimization (`TailCallSelf`) on every function before inlining!
@@ -896,10 +1678,10 @@ pub fn run_whole_program_opt_with_budget(
         .map_err(|error| ac.resource(error))?;
     run_sret_inliner(&mut candidate, &mut candidate_report);
 
-    // R24.3's existing call-site reservation is intentionally unchanged.
-    ac.charge_callgraph_inliner(&analysis)
+    // Registry construction, substitution/replay, and frozen S15 admission
+    // are charged at their actual budgeted operations below.
+    run_callgraph_inliner_budgeted(&mut candidate, &mut candidate_report, &mut ac)
         .map_err(|error| ac.resource(error))?;
-    run_callgraph_inliner(&mut candidate, &mut candidate_report);
 
     // 4. Dead Function Elimination uses the budgeted collector directly, so
     // this repeated reachability scan is charged rather than hidden in the
@@ -1011,21 +1793,27 @@ fn run_identical_code_folding(prog: &mut CompiledProgram, report: &mut SuperoptR
 fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
     // Identify inlineable expression-bodied or short pure single-return functions:
     // Case A: `fn foo(p0, p1, ...) -> T { return <expr>; }` (zero local allocations beyond params!)
-    let mut expr_callees: HashMap<String, (Vec<(usize,Type)>, SirExpr)> = HashMap::new();
+    let mut expr_callees: HashMap<String, (Vec<(usize, Type)>, SirExpr)> = HashMap::new();
     // Case B: `fn foo(p0, ...) -> T { let ...; ...; return <expr>; }` (up to 6 simple `Let` bindings + `Return`)
-    let mut block_callees: HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)> =
-        HashMap::new();
+    let mut block_callees: HashMap<
+        String,
+        (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr),
+    > = HashMap::new();
     // SirFunc snapshots per registered callee (S15/C7): the
     // inline_expansion checker re-derives callee form from the
     // snapshot, never from these decomposed registries.
     let mut callee_snaps: HashMap<String, SirFunc> = HashMap::new();
 
     for f in &prog.funcs {
-        if crate::sir_verify::has_shared_addresses(f){continue;}
+        if crate::sir_verify::has_shared_addresses(f) {
+            continue;
+        }
         // Async functions return `Future[T]`; inlining their value-body would
         // drop the `Future` wrapper and break the call-site type. Phase-1 keeps
         // async calls as real calls (the comptime-async fold handles them).
-        if f.is_async {continue;}
+        if f.is_async {
+            continue;
+        }
         if f.name == "main" || stmts_call_func(&f.body, &f.name) || has_tail_self(&f.body) {
             continue;
         }
@@ -1073,7 +1861,13 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
             if let Some(ret_e) = extract_terminal_ret_expr(&f.body[0]) {
                 if expr_cost_nodes(&ret_e) <= 28 {
                     report.branchless_selects += cmov_synthesized_in_inliner;
-                    expr_callees.insert(f.name.clone(), (f.params.iter().map(|(_,ty,s)|(*s,ty.clone())).collect(), ret_e));
+                    expr_callees.insert(
+                        f.name.clone(),
+                        (
+                            f.params.iter().map(|(_, ty, s)| (*s, ty.clone())).collect(),
+                            ret_e,
+                        ),
+                    );
                     callee_snaps.insert(f.name.clone(), f.clone());
                     continue;
                 }
@@ -1106,10 +1900,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
                             .enumerate()
                             .map(|(i, l)| (i, l.clone()))
                             .collect();
-                        block_callees.insert(
-                            f.name.clone(),
-                            (local_defs, lets, ret_e),
-                        );
+                        block_callees.insert(f.name.clone(), (local_defs, lets, ret_e));
                         callee_snaps.insert(f.name.clone(), f.clone());
                     }
                 }
@@ -1190,24 +1981,40 @@ struct WpEvent {
 }
 
 enum WpTemplate {
-    Let { slot: usize },
-    Assign { slot: usize },
+    Let {
+        slot: usize,
+    },
+    Assign {
+        slot: usize,
+    },
     Return,
     Expr,
-    IfCond { then_body: Vec<SirStmt>, else_body: Vec<SirStmt> },
-    IndexAssign { base_slot: usize },
+    IfCond {
+        then_body: Vec<SirStmt>,
+        else_body: Vec<SirStmt>,
+    },
+    IndexAssign {
+        base_slot: usize,
+    },
 }
 
 fn wp_rebuild(template: &WpTemplate, roots: &[(WpRoot, SirExpr)]) -> Option<SirStmt> {
     let get = |r: WpRoot| roots.iter().find(|(x, _)| *x == r).map(|(_, e)| e.clone());
     match template {
-        WpTemplate::Let { slot } => Some(SirStmt::Let { slot: *slot, init: get(WpRoot::Main)? }),
-        WpTemplate::Assign { slot } => {
-            Some(SirStmt::Assign { slot: *slot, val: get(WpRoot::Main)? })
-        }
+        WpTemplate::Let { slot } => Some(SirStmt::Let {
+            slot: *slot,
+            init: get(WpRoot::Main)?,
+        }),
+        WpTemplate::Assign { slot } => Some(SirStmt::Assign {
+            slot: *slot,
+            val: get(WpRoot::Main)?,
+        }),
         WpTemplate::Return => Some(SirStmt::Return(Some(get(WpRoot::Main)?))),
         WpTemplate::Expr => Some(SirStmt::Expr(get(WpRoot::Main)?)),
-        WpTemplate::IfCond { then_body, else_body } => Some(SirStmt::If {
+        WpTemplate::IfCond {
+            then_body,
+            else_body,
+        } => Some(SirStmt::If {
             cond: get(WpRoot::Main)?,
             then_body: then_body.clone(),
             else_body: else_body.clone(),
@@ -1225,36 +2032,66 @@ fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Opti
         return Some(sub.clone());
     }
     match (root, path[0]) {
-        (SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv }, WpStep::L) => Some(SirExpr::Binary {
+        (
+            SirExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                lhs_iv,
+                rhs_iv,
+            },
+            WpStep::L,
+        ) => Some(SirExpr::Binary {
             op: *op,
             lhs: Box::new(wp_apply_substitution(lhs, &path[1..], sub)?),
             rhs: rhs.clone(),
             lhs_iv: *lhs_iv,
             rhs_iv: *rhs_iv,
         }),
-        (SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv }, WpStep::R) => Some(SirExpr::Binary {
+        (
+            SirExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                lhs_iv,
+                rhs_iv,
+            },
+            WpStep::R,
+        ) => Some(SirExpr::Binary {
             op: *op,
             lhs: lhs.clone(),
             rhs: Box::new(wp_apply_substitution(rhs, &path[1..], sub)?),
             lhs_iv: *lhs_iv,
             rhs_iv: *rhs_iv,
         }),
-        (SirExpr::FloatBin { op, lhs, rhs, fast_math }, WpStep::L) => {
-            Some(SirExpr::FloatBin {
-                op: *op,
-                lhs: Box::new(wp_apply_substitution(lhs, &path[1..], sub)?),
-                rhs: rhs.clone(),
-                fast_math: *fast_math,
-            })
-        }
-        (SirExpr::FloatBin { op, lhs, rhs, fast_math }, WpStep::R) => {
-            Some(SirExpr::FloatBin {
-                op: *op,
-                lhs: lhs.clone(),
-                rhs: Box::new(wp_apply_substitution(rhs, &path[1..], sub)?),
-                fast_math: *fast_math,
-            })
-        }
+        (
+            SirExpr::FloatBin {
+                op,
+                lhs,
+                rhs,
+                fast_math,
+            },
+            WpStep::L,
+        ) => Some(SirExpr::FloatBin {
+            op: *op,
+            lhs: Box::new(wp_apply_substitution(lhs, &path[1..], sub)?),
+            rhs: rhs.clone(),
+            fast_math: *fast_math,
+        }),
+        (
+            SirExpr::FloatBin {
+                op,
+                lhs,
+                rhs,
+                fast_math,
+            },
+            WpStep::R,
+        ) => Some(SirExpr::FloatBin {
+            op: *op,
+            lhs: lhs.clone(),
+            rhs: Box::new(wp_apply_substitution(rhs, &path[1..], sub)?),
+            fast_math: *fast_math,
+        }),
         (SirExpr::Unary { op, expr }, WpStep::Unary) => Some(SirExpr::Unary {
             op: *op,
             expr: Box::new(wp_apply_substitution(expr, &path[1..], sub)?),
@@ -1262,7 +2099,10 @@ fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Opti
         (SirExpr::Call { func_name, args }, WpStep::CallArg(i)) => {
             let mut args = args.clone();
             *args.get_mut(i)? = wp_apply_substitution(&args[i].clone(), &path[1..], sub)?;
-            Some(SirExpr::Call { func_name: func_name.clone(), args })
+            Some(SirExpr::Call {
+                func_name: func_name.clone(),
+                args,
+            })
         }
         (SirExpr::StdCall { func, args }, WpStep::StdCallArg(i)) => {
             let mut args = args.clone();
@@ -1278,6 +2118,1210 @@ fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Opti
 /// (structural hard-deny at any policy). First deny rolls the
 /// statement back to the last admitted event.
 #[allow(clippy::too_many_arguments)]
+fn wp_path_clone(ac: &mut WpAccounting<'_>, path: &[WpStep]) -> Result<Vec<WpStep>, BudgetError> {
+    ac.charge_path_clone(path)?;
+    Ok(path.to_vec())
+}
+
+fn wp_roots_clone(
+    ac: &mut WpAccounting<'_>,
+    roots: &[(WpRoot, SirExpr)],
+) -> Result<Vec<(WpRoot, SirExpr)>, BudgetError> {
+    ac.charge_roots_clone(roots)?;
+    Ok(roots.to_vec())
+}
+
+fn wp_stmts_clone(
+    ac: &mut WpAccounting<'_>,
+    stmts: &[SirStmt],
+) -> Result<Vec<SirStmt>, BudgetError> {
+    ac.charge_stmts_clone(stmts)?;
+    Ok(stmts.to_vec())
+}
+
+fn wp_stmt_clone(ac: &mut WpAccounting<'_>, stmt: &SirStmt) -> Result<SirStmt, BudgetError> {
+    ac.charge_stmt_clone(stmt)?;
+    Ok(stmt.clone())
+}
+
+fn wp_subst_slots(
+    ac: &mut WpAccounting<'_>,
+    expr: SirExpr,
+    map: &HashMap<usize, SirExpr>,
+) -> Result<SirExpr, BudgetError> {
+    ac.charge_subst_slots(&expr, map)?;
+    Ok(subst_slots_expr(expr, map))
+}
+
+fn wp_string_clone(ac: &mut WpAccounting<'_>, value: &str) -> Result<String, BudgetError> {
+    ac.charge_string_clone(value)?;
+    Ok(value.to_string())
+}
+
+fn wp_type_clone(ac: &mut WpAccounting<'_>, ty: &Type) -> Result<Type, BudgetError> {
+    ac.charge_type_clone(ty)?;
+    Ok(ty.clone())
+}
+
+fn wp_expr_clone(ac: &mut WpAccounting<'_>, expr: &SirExpr) -> Result<SirExpr, BudgetError> {
+    ac.charge_expr_clone(expr)?;
+    Ok(expr.clone())
+}
+
+fn wp_func_clone(ac: &mut WpAccounting<'_>, func: &SirFunc) -> Result<SirFunc, BudgetError> {
+    ac.charge_func_clone(func)?;
+    Ok(func.clone())
+}
+
+fn wp_locals_only_view(ac: &mut WpAccounting<'_>, func: &SirFunc) -> Result<SirFunc, BudgetError> {
+    let name = wp_string_clone(ac, &func.name)?;
+    let ret_ty = wp_type_clone(ac, &func.ret_ty)?;
+    let mut locals = Vec::new();
+    ac.reserve_vec(&mut locals, func.locals.len())?;
+    for local in &func.locals {
+        let name = wp_string_clone(ac, &local.name)?;
+        let ty = wp_type_clone(ac, &local.ty)?;
+        ac.push_bounded(
+            &mut locals,
+            LocalSlot {
+                name,
+                ty,
+                qword_count: local.qword_count,
+            },
+        )?;
+    }
+    Ok(SirFunc {
+        name,
+        params: Vec::new(),
+        ret_ty,
+        is_pure: func.is_pure,
+        is_async: false,
+        locals,
+        body: Vec::new(),
+        span: func.span,
+    })
+}
+
+fn wp_has_shared_addresses(ac: &mut WpAccounting<'_>, func: &SirFunc) -> Result<bool, BudgetError> {
+    // `shared_address_slots` uses two iterative reference vectors in addition
+    // to its hash set.  The deep-function envelope covers those temporaries;
+    // charge two passes because both work lists can be live at once.
+    let input = ac.bound_func(func, 1)?;
+    ac.charge_bound(input, 1, 2)?;
+    // Valid SIR has at most one distinct slot per local, but the legacy scan
+    // also accepts externally constructed SIR.  Bound its set by the visited
+    // node count as well, with geometric growth included.
+    let slots = wp_mul(wp_add(input.nodes, wp_add(func.locals.len(), 1)?)?, 2)?;
+    ac.allocation::<usize>(slots)?;
+    Ok(crate::sir_verify::has_shared_addresses(func))
+}
+
+fn wp_stmts_call_func(
+    stmts: &[SirStmt],
+    target: &str,
+    ac: &mut WpAccounting<'_>,
+) -> Result<bool, BudgetError> {
+    let mut callees = HashSet::new();
+    collect_callees_stmts_for_accounting(stmts, &mut callees, ac)?;
+    ac.work(target.len())?;
+    Ok(callees.contains(target))
+}
+
+fn wp_extract_terminal_ret_expr(
+    ac: &mut WpAccounting<'_>,
+    func: &SirFunc,
+    stmt: &SirStmt,
+    cmov_synthesized_in_inliner: &mut usize,
+) -> Result<Option<SirExpr>, BudgetError> {
+    match stmt {
+        SirStmt::Return(Some(ret_e)) => Ok(Some(wp_expr_clone(ac, ret_e)?)),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } if matches!(
+            func.ret_ty,
+            crate::ast::Type::Int(_)
+                | crate::ast::Type::BitInt { .. }
+                | crate::ast::Type::Bool
+                | crate::ast::Type::Enum(_)
+        ) && then_body.len() == 1
+            && else_body.len() == 1 =>
+        {
+            if let (SirStmt::Return(Some(t)), SirStmt::Return(Some(e))) =
+                (&then_body[0], &else_body[0])
+            {
+                ac.charge_expr_scan(t)?;
+                let t_speculatable = is_speculatable_select_arm(t);
+                let e_speculatable = if t_speculatable {
+                    ac.charge_expr_scan(e)?;
+                    is_speculatable_select_arm(e)
+                } else {
+                    false
+                };
+                if t_speculatable && e_speculatable {
+                    *cmov_synthesized_in_inliner += 1;
+                    let cond = wp_expr_clone(ac, cond)?;
+                    let t = wp_expr_clone(ac, t)?;
+                    let e = wp_expr_clone(ac, e)?;
+                    let cond = wp_box(ac, cond)?;
+                    let t = wp_box(ac, t)?;
+                    let e = wp_box(ac, e)?;
+                    return Ok(Some(SirExpr::Select {
+                        cond,
+                        then_val: t,
+                        else_val: e,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn run_callgraph_inliner_budgeted(
+    prog: &mut CompiledProgram,
+    report: &mut SuperoptReport,
+    ac: &mut WpAccounting<'_>,
+) -> Result<(), BudgetError> {
+    ac.ensure_ok()?;
+    let mut expr_callees: HashMap<String, (Vec<(usize, Type)>, SirExpr)> = HashMap::new();
+    let mut block_callees: HashMap<
+        String,
+        (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr),
+    > = HashMap::new();
+    let mut callee_snaps: HashMap<String, SirFunc> = HashMap::new();
+
+    for f in &prog.funcs {
+        ac.work(1)?;
+        if wp_has_shared_addresses(ac, f)? {
+            continue;
+        }
+        if f.is_async {
+            continue;
+        }
+        ac.work(f.name.len())?;
+        if f.name == "main" {
+            continue;
+        }
+        if wp_stmts_call_func(&f.body, &f.name, ac)? {
+            continue;
+        }
+        ac.charge_stmts_scan(&f.body)?;
+        if has_tail_self(&f.body) {
+            continue;
+        }
+
+        let mut skip_parameter = false;
+        for (name, ty, _) in &f.params {
+            ac.charge_type_scan(ty)?;
+            ac.work(name.len())?;
+            if ac.checked_qword_size(ty)? > 1 {
+                skip_parameter = true;
+                break;
+            }
+        }
+        if skip_parameter {
+            continue;
+        }
+
+        let mut cmov_synthesized_in_inliner = 0usize;
+        if f.body.len() == 1 {
+            let ret_e =
+                wp_extract_terminal_ret_expr(ac, f, &f.body[0], &mut cmov_synthesized_in_inliner)?;
+            if let Some(ret_e) = ret_e {
+                ac.charge_expr_scan(&ret_e)?;
+                if expr_cost_nodes(&ret_e) <= 28 {
+                    report.branchless_selects += cmov_synthesized_in_inliner;
+                    let mut param_types = Vec::new();
+                    ac.reserve_vec(&mut param_types, f.params.len())?;
+                    for (_, ty, slot) in &f.params {
+                        let ty = wp_type_clone(ac, ty)?;
+                        ac.push_bounded(&mut param_types, (*slot, ty))?;
+                    }
+                    let key = wp_string_clone(ac, &f.name)?;
+                    ac.insert_bounded(&mut expr_callees, key, (param_types, ret_e))?;
+                    let snapshot = wp_func_clone(ac, f)?;
+                    let key = wp_string_clone(ac, &f.name)?;
+                    ac.insert_bounded(&mut callee_snaps, key, snapshot)?;
+                    continue;
+                }
+            }
+        }
+
+        if (2..=6).contains(&f.body.len()) {
+            let mut lets = Vec::new();
+            let mut ok = true;
+            for st in &f.body[..f.body.len() - 1] {
+                if let SirStmt::Let { slot, init } = st {
+                    ac.charge_expr_scan(init)?;
+                    if f.locals[*slot].qword_count == 1 && expr_cost_nodes(init) <= 18 {
+                        let init = wp_expr_clone(ac, init)?;
+                        ac.push_bounded(&mut lets, (*slot, init))?;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let ret_e = match f.body.last() {
+                    Some(st) => {
+                        wp_extract_terminal_ret_expr(ac, f, st, &mut cmov_synthesized_in_inliner)?
+                    }
+                    None => None,
+                };
+                if let Some(ret_e) = ret_e {
+                    ac.charge_expr_scan(&ret_e)?;
+                    if expr_cost_nodes(&ret_e) <= 24 {
+                        report.branchless_selects += cmov_synthesized_in_inliner;
+                        let mut local_defs = Vec::new();
+                        ac.reserve_vec(&mut local_defs, f.locals.len())?;
+                        for (i, local) in f.locals.iter().enumerate() {
+                            let name = wp_string_clone(ac, &local.name)?;
+                            let ty = wp_type_clone(ac, &local.ty)?;
+                            let local = LocalSlot {
+                                name,
+                                ty,
+                                qword_count: local.qword_count,
+                            };
+                            ac.push_bounded(&mut local_defs, (i, local))?;
+                        }
+                        let key = wp_string_clone(ac, &f.name)?;
+                        ac.insert_bounded(&mut block_callees, key, (local_defs, lets, ret_e))?;
+                        let snapshot = wp_func_clone(ac, f)?;
+                        let key = wp_string_clone(ac, &f.name)?;
+                        ac.insert_bounded(&mut callee_snaps, key, snapshot)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if expr_callees.is_empty() && block_callees.is_empty() {
+        return Ok(());
+    }
+
+    let mut func_param_slots: HashMap<String, Vec<usize>> = HashMap::new();
+    for f in &prog.funcs {
+        let mut slots = Vec::new();
+        ac.reserve_vec(&mut slots, f.params.len())?;
+        for (_, _, slot) in &f.params {
+            ac.push_bounded(&mut slots, *slot)?;
+        }
+        let key = wp_string_clone(ac, &f.name)?;
+        ac.insert_bounded(&mut func_param_slots, key, slots)?;
+    }
+
+    for f in &mut prog.funcs {
+        let fname = wp_string_clone(ac, &f.name)?;
+        let func_view = wp_locals_only_view(ac, f)?;
+        let body = std::mem::take(&mut f.body);
+        let mut inlined_here = 0usize;
+        f.body = inline_in_stmts_budgeted(
+            body,
+            &fname,
+            &mut f.locals,
+            &expr_callees,
+            &block_callees,
+            &func_param_slots,
+            &callee_snaps,
+            report,
+            &func_view,
+            &mut inlined_here,
+            ac,
+        )?;
+        if inlined_here > 0 {
+            report.whole_prog_inlined += inlined_here;
+            report.estimated_cycles_saved += (inlined_here as u64) * 18;
+        }
+    }
+    ac.ensure_ok()?;
+    Ok(())
+}
+
+fn admit_inline_expansion_budgeted(
+    witness: &crate::trust::StmtWitness,
+    func_ctx: &SirFunc,
+    report: &mut SuperoptReport,
+    ac: &mut WpAccounting<'_>,
+) -> Result<bool, BudgetError> {
+    // The frozen checker is infallible, so its complete conservative
+    // reservation is made before admission can publish a counter.  Exact
+    // internal trust-rescan accounting remains the documented A4 debt.
+    ac.charge_inline_checker(witness)?;
+    Ok(crate::trust::admit_inline_expansion(
+        witness, func_ctx, report,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wp_gate_events_budgeted(
+    template: &WpTemplate,
+    mut cur_roots: Vec<(WpRoot, SirExpr)>,
+    prelude: &[SirStmt],
+    events: &[WpEvent],
+    caller_locals: &mut Vec<LocalSlot>,
+    report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
+    count: &mut usize,
+    ac: &mut WpAccounting<'_>,
+) -> Result<Vec<SirStmt>, BudgetError> {
+    let mut prefix: Vec<SirStmt> = Vec::new();
+    for ev in events {
+        let cur_root = match cur_roots.iter().find(|(r, _)| *r == ev.root) {
+            Some((_, expr)) => wp_expr_clone(ac, expr)?,
+            None => {
+                caller_locals.truncate(ev.locals_base);
+                break;
+            }
+        };
+        let after_root = match ac.charge_substitution(&cur_root, &ev.path, &ev.substituted)? {
+            Some(expr) => expr,
+            None => {
+                caller_locals.truncate(ev.locals_base);
+                break;
+            }
+        };
+        let before_stmt = match ac.charge_rebuild(template, &cur_roots)? {
+            Some(stmt) => stmt,
+            None => {
+                caller_locals.truncate(ev.locals_base);
+                break;
+            }
+        };
+        let mut next_roots = wp_roots_clone(ac, &cur_roots)?;
+        next_roots
+            .iter_mut()
+            .find(|(r, _)| *r == ev.root)
+            .unwrap()
+            .1 = after_root;
+        let after_stmt = match ac.charge_rebuild(template, &next_roots)? {
+            Some(stmt) => stmt,
+            None => {
+                caller_locals.truncate(ev.locals_base);
+                break;
+            }
+        };
+        let segment = &prelude[ev.seg_start..ev.seg_end];
+        let mut after = wp_stmts_clone(ac, segment)?;
+        ac.push_bounded(&mut after, after_stmt)?;
+
+        ac.charge_string_clone("inline_expansion")?;
+        let mut before = Vec::new();
+        ac.push_bounded(&mut before, before_stmt)?;
+        let callee = wp_func_clone(ac, &ev.callee)?;
+        ac.allocation::<SirFunc>(1)?;
+        let witness = crate::trust::StmtWitness {
+            rule: "inline_expansion".to_string(),
+            before,
+            after,
+            callee: Some(Box::new(callee)),
+        };
+        if admit_inline_expansion_budgeted(&witness, func_ctx, report, ac)? {
+            *count += 1;
+            for stmt in segment {
+                let stmt = wp_stmt_clone(ac, stmt)?;
+                ac.push_bounded(&mut prefix, stmt)?;
+            }
+            cur_roots = next_roots;
+        } else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        }
+    }
+    let final_stmt = ac
+        .charge_rebuild(template, &cur_roots)?
+        .expect("wp_gate_events: template roots always present by construction");
+    ac.push_bounded(&mut prefix, final_stmt)?;
+    Ok(prefix)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_in_stmts_budgeted(
+    stmts: Vec<SirStmt>,
+    caller_name: &str,
+    caller_locals: &mut Vec<LocalSlot>,
+    expr_callees: &HashMap<String, (Vec<(usize, Type)>, SirExpr)>,
+    block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
+    func_param_slots: &HashMap<String, Vec<usize>>,
+    callee_snaps: &HashMap<String, SirFunc>,
+    report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
+    count: &mut usize,
+    ac: &mut WpAccounting<'_>,
+) -> Result<Vec<SirStmt>, BudgetError> {
+    let output_capacity = stmts.len();
+    let mut out = Vec::new();
+    ac.reserve_vec(&mut out, output_capacity)?;
+    ac.ensure_ok()?;
+    for stmt in stmts {
+        let _stmt_guard = ac.enter_node()?;
+        match stmt {
+            SirStmt::Let { slot, init } => {
+                let orig = wp_expr_clone(ac, &init)?;
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    init,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::Let { slot },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::Assign { slot, val } => {
+                let orig = wp_expr_clone(ac, &val)?;
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    val,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::Assign { slot },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => {
+                let orig_idx = wp_expr_clone(ac, &idx)?;
+                let orig_val = wp_expr_clone(ac, &val)?;
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    idx,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Idx,
+                    ac,
+                )?;
+                let _ = inline_in_expr_budgeted(
+                    val,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Val,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::IndexAssign { base_slot },
+                    vec![(WpRoot::Idx, orig_idx), (WpRoot::Val, orig_val)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::Return(Some(e)) => {
+                let orig = wp_expr_clone(ac, &e)?;
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    e,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::Return,
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::Expr(e) => {
+                ac.charge_expr_clone(&e)?;
+                let orig = e.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    e,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::Expr,
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                // Bodies first: the rebuild template must carry the
+                // final bodies when the cond window is checked.
+                let then_body = inline_in_stmts_budgeted(
+                    then_body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                let else_body = inline_in_stmts_budgeted(
+                    else_body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                let orig = wp_expr_clone(ac, &cond)?;
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr_budgeted(
+                    cond,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    &mut prelude,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
+                    ac,
+                )?;
+                let gated = wp_gate_events_budgeted(
+                    &WpTemplate::IfCond {
+                        then_body,
+                        else_body,
+                    },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.extend_bounded(&mut out, gated)?;
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+                is_parallel,
+            } => {
+                let body = inline_in_stmts_budgeted(
+                    body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.push_bounded(
+                    &mut out,
+                    SirStmt::ForRange {
+                        iter_slot,
+                        start,
+                        end,
+                        body,
+                        is_parallel,
+                    },
+                )?;
+            }
+            SirStmt::While { cond, body } => {
+                let body = inline_in_stmts_budgeted(
+                    body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                    ac,
+                )?;
+                ac.push_bounded(&mut out, SirStmt::While { cond, body })?;
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                // RESIDUAL (S15 documented): CfgGraph terminators are
+                // inlined ungated exactly as before this slice (the
+                // prelude lands at block end, a different dominance
+                // geometry); events are counted and discarded.
+                let block_capacity = blocks.len();
+                let mut new_blocks = Vec::new();
+                ac.reserve_vec(&mut new_blocks, block_capacity)?;
+                for b in blocks {
+                    let mut pre_term = Vec::new();
+                    let mut term_events: Vec<WpEvent> = Vec::new();
+                    let mut term_path: Vec<WpStep> = Vec::new();
+                    let new_term = match b.term {
+                        SirCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            let nc = inline_in_expr_budgeted(
+                                cond,
+                                caller_name,
+                                caller_locals,
+                                expr_callees,
+                                block_callees,
+                                func_param_slots,
+                                callee_snaps,
+                                &mut pre_term,
+                                &mut term_events,
+                                &mut term_path,
+                                WpRoot::Main,
+                                ac,
+                            )?;
+                            SirCfgTerm::Branch {
+                                cond: nc,
+                                then_bb,
+                                else_bb,
+                            }
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            let ne = inline_in_expr_budgeted(
+                                e,
+                                caller_name,
+                                caller_locals,
+                                expr_callees,
+                                block_callees,
+                                func_param_slots,
+                                callee_snaps,
+                                &mut pre_term,
+                                &mut term_events,
+                                &mut term_path,
+                                WpRoot::Main,
+                                ac,
+                            )?;
+                            SirCfgTerm::Return(Some(ne))
+                        }
+                        other_t => other_t,
+                    };
+                    *count += term_events.len();
+                    let mut new_stmts = inline_in_stmts_budgeted(
+                        b.stmts,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        callee_snaps,
+                        report,
+                        func_ctx,
+                        count,
+                        ac,
+                    )?;
+                    ac.reserve_vec(&mut new_stmts, pre_term.len())?;
+                    new_stmts.append(&mut pre_term);
+                    ac.push_bounded(
+                        &mut new_blocks,
+                        SirCfgBlock {
+                            id: b.id,
+                            stmts: new_stmts,
+                            term: new_term,
+                        },
+                    )?;
+                }
+                ac.push_bounded(
+                    &mut out,
+                    SirStmt::CfgGraph {
+                        entry,
+                        blocks: new_blocks,
+                    },
+                )?;
+            }
+            other => ac.push_bounded(&mut out, other)?,
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_in_expr_budgeted(
+    expr: SirExpr,
+    caller_name: &str,
+    caller_locals: &mut Vec<LocalSlot>,
+    expr_callees: &HashMap<String, (Vec<(usize, Type)>, SirExpr)>,
+    block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
+    func_param_slots: &HashMap<String, Vec<usize>>,
+    callee_snaps: &HashMap<String, SirFunc>,
+    prelude: &mut Vec<SirStmt>,
+    events: &mut Vec<WpEvent>,
+    path: &mut Vec<WpStep>,
+    root: WpRoot,
+    ac: &mut WpAccounting<'_>,
+) -> Result<SirExpr, BudgetError> {
+    let _expr_guard = ac.enter_node()?;
+    let out = match expr {
+        SirExpr::Call { func_name, args } if func_name != caller_name => {
+            let arg_count = args.len();
+            let mut new_args: Vec<SirExpr> = Vec::new();
+            ac.reserve_vec(&mut new_args, arg_count)?;
+            for (i, a) in args.into_iter().enumerate() {
+                ac.push_bounded(path, WpStep::CallArg(i))?;
+                let na = inline_in_expr_budgeted(
+                    a,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    prelude,
+                    events,
+                    path,
+                    root,
+                    ac,
+                )?;
+                path.pop();
+                ac.push_bounded(&mut new_args, na)?;
+            }
+            let args = new_args;
+
+            ac.work(func_name.len())?;
+            if let Some((pslots, body_e)) = expr_callees.get(&func_name) {
+                if pslots.len() == args.len() {
+                    ac.work(func_name.len())?;
+                    let snap = match callee_snaps.get(&func_name) {
+                        Some(snapshot) => Some(wp_func_clone(ac, snapshot)?),
+                        None => None,
+                    };
+                    if let Some(snap) = snap {
+                        let locals_base = caller_locals.len();
+                        let seg_start = prelude.len();
+                        // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
+                        let mut subst: HashMap<usize, SirExpr> = HashMap::new();
+                        for ((ps, param_ty), arg_e) in pslots.iter().zip(args.into_iter()) {
+                            if matches!(
+                                arg_e,
+                                SirExpr::Int(_)
+                                    | SirExpr::Bool(_)
+                                    | SirExpr::FloatBits(_)
+                                    | SirExpr::Var(_)
+                            ) {
+                                ac.insert_bounded(&mut subst, *ps, arg_e)?;
+                            } else {
+                                let tmp = caller_locals.len();
+                                wp_push_local_named(
+                                    ac,
+                                    caller_locals,
+                                    "__inl_arg_",
+                                    tmp,
+                                    param_ty,
+                                )?;
+                                ac.push_bounded(
+                                    prelude,
+                                    SirStmt::Let {
+                                        slot: tmp,
+                                        init: arg_e,
+                                    },
+                                )?;
+                                ac.insert_bounded(&mut subst, *ps, SirExpr::Var(tmp))?;
+                            }
+                        }
+                        let body = wp_expr_clone(ac, body_e)?;
+                        let substituted = wp_subst_slots(ac, body, &subst)?;
+                        let event_path = wp_path_clone(ac, path)?;
+                        let event_substituted = wp_expr_clone(ac, &substituted)?;
+                        ac.push_bounded(
+                            events,
+                            WpEvent {
+                                root,
+                                path: event_path,
+                                callee: snap,
+                                seg_start,
+                                seg_end: prelude.len(),
+                                locals_base,
+                                substituted: event_substituted,
+                            },
+                        )?;
+                        return Ok(substituted);
+                    }
+                }
+            }
+
+            ac.work(func_name.len())?;
+            if let Some((callee_locals, lets, ret_e)) = block_callees.get(&func_name) {
+                ac.work(func_name.len())?;
+                if let Some(pslots) = func_param_slots.get(&func_name) {
+                    if pslots.len() == args.len() {
+                        ac.work(func_name.len())?;
+                        let snap = match callee_snaps.get(&func_name) {
+                            Some(snapshot) => Some(wp_func_clone(ac, snapshot)?),
+                            None => None,
+                        };
+                        if let Some(snap) = snap {
+                            let locals_base = caller_locals.len();
+                            let seg_start = prelude.len();
+                            let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
+                            for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                                if matches!(
+                                    arg_e,
+                                    SirExpr::Int(_)
+                                        | SirExpr::Bool(_)
+                                        | SirExpr::FloatBits(_)
+                                        | SirExpr::Var(_)
+                                ) {
+                                    ac.insert_bounded(&mut slot_map, ps, arg_e)?;
+                                } else {
+                                    let tmp = caller_locals.len();
+                                    match callee_locals.get(ps) {
+                                        Some((_, local)) => wp_push_local_named(
+                                            ac,
+                                            caller_locals,
+                                            "__inl_p_",
+                                            tmp,
+                                            &local.ty,
+                                        )?,
+                                        None => wp_push_local_named(
+                                            ac,
+                                            caller_locals,
+                                            "__inl_p_",
+                                            tmp,
+                                            &crate::ast::Type::int(),
+                                        )?,
+                                    }
+                                    ac.push_bounded(
+                                        prelude,
+                                        SirStmt::Let {
+                                            slot: tmp,
+                                            init: arg_e,
+                                        },
+                                    )?;
+                                    ac.insert_bounded(&mut slot_map, ps, SirExpr::Var(tmp))?;
+                                }
+                            }
+                            for (old_slot, init_e) in lets {
+                                let init = wp_expr_clone(ac, init_e)?;
+                                let mapped_init = wp_subst_slots(ac, init, &slot_map)?;
+                                let new_slot = caller_locals.len();
+                                match callee_locals.get(*old_slot) {
+                                    Some((_, local)) => wp_push_local_named(
+                                        ac,
+                                        caller_locals,
+                                        "__inl_l_",
+                                        new_slot,
+                                        &local.ty,
+                                    )?,
+                                    None => wp_push_local_named(
+                                        ac,
+                                        caller_locals,
+                                        "__inl_l_",
+                                        new_slot,
+                                        &crate::ast::Type::int(),
+                                    )?,
+                                }
+                                ac.push_bounded(
+                                    prelude,
+                                    SirStmt::Let {
+                                        slot: new_slot,
+                                        init: mapped_init,
+                                    },
+                                )?;
+                                ac.insert_bounded(
+                                    &mut slot_map,
+                                    *old_slot,
+                                    SirExpr::Var(new_slot),
+                                )?;
+                            }
+                            ac.charge_expr_clone(ret_e)?;
+                            ac.charge_subst_slots(ret_e, &slot_map)?;
+                            let substituted = subst_slots_expr(ret_e.clone(), &slot_map);
+                            ac.charge_path_clone(path)?;
+                            ac.charge_expr_clone(&substituted)?;
+                            ac.push_bounded(
+                                events,
+                                WpEvent {
+                                    root,
+                                    path: path.clone(),
+                                    callee: snap,
+                                    seg_start,
+                                    seg_end: prelude.len(),
+                                    locals_base,
+                                    substituted: substituted.clone(),
+                                },
+                            )?;
+                            return Ok(substituted);
+                        }
+                    }
+                }
+            }
+
+            SirExpr::Call { func_name, args }
+        }
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => {
+            if matches!(op, crate::ast::BinOp::And | crate::ast::BinOp::Or) {
+                // Preserve short-circuit semantics: don't hoist side-effecting block preludes out of RHS!
+                return Ok(SirExpr::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    lhs_iv,
+                    rhs_iv,
+                });
+            }
+            ac.push_bounded(path, WpStep::L)?;
+            let nl = inline_in_expr_budgeted(
+                *lhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                callee_snaps,
+                prelude,
+                events,
+                path,
+                root,
+                ac,
+            )?;
+            path.pop();
+            ac.push_bounded(path, WpStep::R)?;
+            let nr = inline_in_expr_budgeted(
+                *rhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                callee_snaps,
+                prelude,
+                events,
+                path,
+                root,
+                ac,
+            )?;
+            path.pop();
+            SirExpr::Binary {
+                op,
+                lhs: wp_box(ac, nl)?,
+                rhs: wp_box(ac, nr)?,
+                lhs_iv,
+                rhs_iv,
+            }
+        }
+        SirExpr::FloatBin {
+            op,
+            lhs,
+            rhs,
+            fast_math,
+        } => {
+            ac.push_bounded(path, WpStep::L)?;
+            let nl = inline_in_expr_budgeted(
+                *lhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                callee_snaps,
+                prelude,
+                events,
+                path,
+                root,
+                ac,
+            )?;
+            path.pop();
+            ac.push_bounded(path, WpStep::R)?;
+            let nr = inline_in_expr_budgeted(
+                *rhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                callee_snaps,
+                prelude,
+                events,
+                path,
+                root,
+                ac,
+            )?;
+            path.pop();
+            SirExpr::FloatBin {
+                op,
+                lhs: wp_box(ac, nl)?,
+                rhs: wp_box(ac, nr)?,
+                fast_math,
+            }
+        }
+        SirExpr::Unary { op, expr: a } => {
+            ac.push_bounded(path, WpStep::Unary)?;
+            let ne = inline_in_expr_budgeted(
+                *a,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                callee_snaps,
+                prelude,
+                events,
+                path,
+                root,
+                ac,
+            )?;
+            path.pop();
+            SirExpr::Unary {
+                op,
+                expr: wp_box(ac, ne)?,
+            }
+        }
+        SirExpr::StdCall { func, args } => {
+            let arg_count = args.len();
+            let mut new_args: Vec<SirExpr> = Vec::new();
+            ac.reserve_vec(&mut new_args, arg_count)?;
+            for (i, a) in args.into_iter().enumerate() {
+                ac.push_bounded(path, WpStep::StdCallArg(i))?;
+                let na = inline_in_expr_budgeted(
+                    a,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    prelude,
+                    events,
+                    path,
+                    root,
+                    ac,
+                )?;
+                path.pop();
+                ac.push_bounded(&mut new_args, na)?;
+            }
+            SirExpr::StdCall {
+                func,
+                args: new_args,
+            }
+        }
+        other => other,
+    };
+    Ok(out)
+}
+
 fn wp_gate_events(
     template: &WpTemplate,
     mut cur_roots: Vec<(WpRoot, SirExpr)>,
@@ -1290,7 +3334,10 @@ fn wp_gate_events(
 ) -> Vec<SirStmt> {
     let mut prefix: Vec<SirStmt> = Vec::new();
     for ev in events {
-        let Some(cur_root) = cur_roots.iter().find(|(r, _)| *r == ev.root).map(|(_, e)| e.clone())
+        let Some(cur_root) = cur_roots
+            .iter()
+            .find(|(r, _)| *r == ev.root)
+            .map(|(_, e)| e.clone())
         else {
             caller_locals.truncate(ev.locals_base);
             break;
@@ -1304,7 +3351,11 @@ fn wp_gate_events(
             break;
         };
         let mut next_roots = cur_roots.clone();
-        next_roots.iter_mut().find(|(r, _)| *r == ev.root).unwrap().1 = after_root;
+        next_roots
+            .iter_mut()
+            .find(|(r, _)| *r == ev.root)
+            .unwrap()
+            .1 = after_root;
         let Some(after_stmt) = wp_rebuild(template, &next_roots) else {
             caller_locals.truncate(ev.locals_base);
             break;
@@ -1337,7 +3388,7 @@ fn inline_in_stmts(
     stmts: Vec<SirStmt>,
     caller_name: &str,
     caller_locals: &mut Vec<LocalSlot>,
-    expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
+    expr_callees: &HashMap<String, (Vec<(usize, Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
     callee_snaps: &HashMap<String, SirFunc>,
@@ -1560,7 +3611,10 @@ fn inline_in_stmts(
                     WpRoot::Main,
                 );
                 out.extend(wp_gate_events(
-                    &WpTemplate::IfCond { then_body, else_body },
+                    &WpTemplate::IfCond {
+                        then_body,
+                        else_body,
+                    },
                     vec![(WpRoot::Main, orig)],
                     &prelude,
                     &events,
@@ -1702,7 +3756,7 @@ fn inline_in_expr(
     expr: SirExpr,
     caller_name: &str,
     caller_locals: &mut Vec<LocalSlot>,
-    expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
+    expr_callees: &HashMap<String, (Vec<(usize, Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
     callee_snaps: &HashMap<String, SirFunc>,
@@ -1737,51 +3791,11 @@ fn inline_in_expr(
             if let Some((pslots, body_e)) = expr_callees.get(&func_name) {
                 if pslots.len() == args.len() {
                     if let Some(snap) = callee_snaps.get(&func_name).cloned() {
-                    let locals_base = caller_locals.len();
-                    let seg_start = prelude.len();
-                    // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
-                    let mut subst: HashMap<usize, SirExpr> = HashMap::new();
-                    for ((ps, param_ty), arg_e) in pslots.iter().zip(args.into_iter()) {
-                        if matches!(arg_e, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_))
-                        {
-                            subst.insert(*ps, arg_e);
-                        } else {
-                            let tmp = caller_locals.len();
-                            caller_locals.push(LocalSlot {
-                                name: format!("__inl_arg_{tmp}"),
-                                ty: param_ty.clone(),
-                                qword_count: 1,
-                            });
-                            prelude.push(SirStmt::Let {
-                                slot: tmp,
-                                init: arg_e,
-                            });
-                            subst.insert(*ps, SirExpr::Var(tmp));
-                        }
-                    }
-                    let substituted = subst_slots_expr(body_e.clone(), &subst);
-                    events.push(WpEvent {
-                        root,
-                        path: path.clone(),
-                        callee: snap,
-                        seg_start,
-                        seg_end: prelude.len(),
-                        locals_base,
-                        substituted: substituted.clone(),
-                    });
-                    return substituted;
-                    }
-                }
-            }
-
-            if let Some((callee_locals, lets, ret_e)) = block_callees.get(&func_name) {
-                if let Some(pslots) = func_param_slots.get(&func_name) {
-                    if pslots.len() == args.len() {
-                        if let Some(snap) = callee_snaps.get(&func_name).cloned() {
                         let locals_base = caller_locals.len();
                         let seg_start = prelude.len();
-                        let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
-                        for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                        // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
+                        let mut subst: HashMap<usize, SirExpr> = HashMap::new();
+                        for ((ps, param_ty), arg_e) in pslots.iter().zip(args.into_iter()) {
                             if matches!(
                                 arg_e,
                                 SirExpr::Int(_)
@@ -1789,44 +3803,22 @@ fn inline_in_expr(
                                     | SirExpr::FloatBits(_)
                                     | SirExpr::Var(_)
                             ) {
-                                slot_map.insert(ps, arg_e);
+                                subst.insert(*ps, arg_e);
                             } else {
                                 let tmp = caller_locals.len();
-                                let ty = callee_locals
-                                    .get(ps)
-                                    .map(|(_, l)| l.ty.clone())
-                                    .unwrap_or_else(crate::ast::Type::int);
                                 caller_locals.push(LocalSlot {
-                                    name: format!("__inl_p_{tmp}"),
-                                    ty,
+                                    name: format!("__inl_arg_{tmp}"),
+                                    ty: param_ty.clone(),
                                     qword_count: 1,
                                 });
                                 prelude.push(SirStmt::Let {
                                     slot: tmp,
                                     init: arg_e,
                                 });
-                                slot_map.insert(ps, SirExpr::Var(tmp));
+                                subst.insert(*ps, SirExpr::Var(tmp));
                             }
                         }
-                        for (old_slot, init_e) in lets {
-                            let mapped_init = subst_slots_expr(init_e.clone(), &slot_map);
-                            let new_slot = caller_locals.len();
-                            let ty = callee_locals
-                                .get(*old_slot)
-                                .map(|(_, l)| l.ty.clone())
-                                .unwrap_or_else(crate::ast::Type::int);
-                            caller_locals.push(LocalSlot {
-                                name: format!("__inl_l_{new_slot}"),
-                                ty,
-                                qword_count: 1,
-                            });
-                            prelude.push(SirStmt::Let {
-                                slot: new_slot,
-                                init: mapped_init,
-                            });
-                            slot_map.insert(*old_slot, SirExpr::Var(new_slot));
-                        }
-                        let substituted = subst_slots_expr(ret_e.clone(), &slot_map);
+                        let substituted = subst_slots_expr(body_e.clone(), &subst);
                         events.push(WpEvent {
                             root,
                             path: path.clone(),
@@ -1837,6 +3829,73 @@ fn inline_in_expr(
                             substituted: substituted.clone(),
                         });
                         return substituted;
+                    }
+                }
+            }
+
+            if let Some((callee_locals, lets, ret_e)) = block_callees.get(&func_name) {
+                if let Some(pslots) = func_param_slots.get(&func_name) {
+                    if pslots.len() == args.len() {
+                        if let Some(snap) = callee_snaps.get(&func_name).cloned() {
+                            let locals_base = caller_locals.len();
+                            let seg_start = prelude.len();
+                            let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
+                            for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                                if matches!(
+                                    arg_e,
+                                    SirExpr::Int(_)
+                                        | SirExpr::Bool(_)
+                                        | SirExpr::FloatBits(_)
+                                        | SirExpr::Var(_)
+                                ) {
+                                    slot_map.insert(ps, arg_e);
+                                } else {
+                                    let tmp = caller_locals.len();
+                                    let ty = callee_locals
+                                        .get(ps)
+                                        .map(|(_, l)| l.ty.clone())
+                                        .unwrap_or_else(crate::ast::Type::int);
+                                    caller_locals.push(LocalSlot {
+                                        name: format!("__inl_p_{tmp}"),
+                                        ty,
+                                        qword_count: 1,
+                                    });
+                                    prelude.push(SirStmt::Let {
+                                        slot: tmp,
+                                        init: arg_e,
+                                    });
+                                    slot_map.insert(ps, SirExpr::Var(tmp));
+                                }
+                            }
+                            for (old_slot, init_e) in lets {
+                                let mapped_init = subst_slots_expr(init_e.clone(), &slot_map);
+                                let new_slot = caller_locals.len();
+                                let ty = callee_locals
+                                    .get(*old_slot)
+                                    .map(|(_, l)| l.ty.clone())
+                                    .unwrap_or_else(crate::ast::Type::int);
+                                caller_locals.push(LocalSlot {
+                                    name: format!("__inl_l_{new_slot}"),
+                                    ty,
+                                    qword_count: 1,
+                                });
+                                prelude.push(SirStmt::Let {
+                                    slot: new_slot,
+                                    init: mapped_init,
+                                });
+                                slot_map.insert(*old_slot, SirExpr::Var(new_slot));
+                            }
+                            let substituted = subst_slots_expr(ret_e.clone(), &slot_map);
+                            events.push(WpEvent {
+                                root,
+                                path: path.clone(),
+                                callee: snap,
+                                seg_start,
+                                seg_end: prelude.len(),
+                                locals_base,
+                                substituted: substituted.clone(),
+                            });
+                            return substituted;
                         }
                     }
                 }
@@ -1958,7 +4017,10 @@ fn inline_in_expr(
                 root,
             );
             path.pop();
-            SirExpr::Unary { op, expr: Box::new(ne) }
+            SirExpr::Unary {
+                op,
+                expr: Box::new(ne),
+            }
         }
         SirExpr::StdCall { func, args } => {
             let mut new_args: Vec<SirExpr> = Vec::with_capacity(args.len());
@@ -1980,7 +4042,10 @@ fn inline_in_expr(
                 path.pop();
                 new_args.push(na);
             }
-            SirExpr::StdCall { func, args: new_args }
+            SirExpr::StdCall {
+                func,
+                args: new_args,
+            }
         }
         other => other,
     }
@@ -2187,7 +4252,7 @@ fn compute_reachable_funcs_budgeted(
     let mut stack = Vec::new();
     ac.reserve_set(&mut visited, 1)?;
     ac.reserve_vec(&mut stack, 1)?;
-    ac.allocation_bytes(root.len())?;
+    ac.charge_string_clone(root)?;
     stack.push(root.to_string());
 
     while let Some(cur) = stack.pop() {
@@ -2198,7 +4263,7 @@ fn compute_reachable_funcs_budgeted(
         // Charge both the set slot and the owned root/callee name before the
         // clone.  A duplicate is skipped without manufacturing another name.
         ac.reserve_set(&mut visited, 1)?;
-        ac.allocation_bytes(cur.len())?;
+        ac.charge_string_clone(&cur)?;
         visited.insert(cur.clone());
         if let Some(f) = map.get(cur.as_str()) {
             let mut callees = HashSet::new();
@@ -2284,10 +4349,14 @@ fn backend_emit_functions_budgeted(
     Ok(emitted)
 }
 
-pub(crate) fn backend_emit_functions(funcs:&[SirFunc])->HashSet<String> {
-    let mut emitted=HashSet::new();
-    for root in funcs.iter().filter(|func|!func.name.starts_with("__std_")).map(|func|func.name.as_str()) {
-        emitted.extend(compute_reachable_funcs(funcs,root));
+pub(crate) fn backend_emit_functions(funcs: &[SirFunc]) -> HashSet<String> {
+    let mut emitted = HashSet::new();
+    for root in funcs
+        .iter()
+        .filter(|func| !func.name.starts_with("__std_"))
+        .map(|func| func.name.as_str())
+    {
+        emitted.extend(compute_reachable_funcs(funcs, root));
     }
     emitted
 }
@@ -2314,7 +4383,7 @@ fn collect_callees_expr_internal(
     match e {
         SirExpr::Call { func_name, args } => {
             ac.reserve_set(out, 1)?;
-            ac.allocation_bytes(func_name.len())?;
+            ac.charge_string_clone(func_name)?;
             out.insert(func_name.clone());
             for arg in args {
                 collect_callees_expr_internal(arg, out, ac)?;
@@ -2696,8 +4765,15 @@ fn rewrite_call_targets(stmts: &mut [SirStmt], redirect: &HashMap<String, String
 /// rewriting checked `SretStore` into typed `FieldAssign` on exact backing storage
 /// so `sroa_escape` scalarizes `Option[T]`, `Result[T, E]`, and generic structs to `0` memory operations!
 fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
-    let mut sret_callees: HashMap<String, (Vec<(usize, crate::ast::Type)>, usize, Vec<LocalSlot>, Vec<SirStmt>)> =
-        HashMap::new();
+    let mut sret_callees: HashMap<
+        String,
+        (
+            Vec<(usize, crate::ast::Type)>,
+            usize,
+            Vec<LocalSlot>,
+            Vec<SirStmt>,
+        ),
+    > = HashMap::new();
 
     for f in &prog.funcs {
         if f.name == "main" || f.body.len() > 28 {
@@ -2815,9 +4891,7 @@ fn sret_has_any_return(stmts: &[SirStmt]) -> bool {
             cases,
             default_body,
             ..
-        } => {
-            cases.iter().any(|(_, b)| sret_has_any_return(b)) || sret_has_any_return(default_body)
-        }
+        } => cases.iter().any(|(_, b)| sret_has_any_return(b)) || sret_has_any_return(default_body),
         SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => sret_has_any_return(body),
         _ => false,
     })
@@ -3095,7 +5169,10 @@ fn remap_sret_expr(e: &SirExpr, slot_map: &HashMap<usize, usize>) -> SirExpr {
         },
         SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
             slot: map_s(*slot),
-            fields: fields.iter().map(|x| remap_sret_expr(x, slot_map)).collect(),
+            fields: fields
+                .iter()
+                .map(|x| remap_sret_expr(x, slot_map))
+                .collect(),
         },
         SirExpr::Unary { op, expr: a } => SirExpr::Unary {
             op: *op,
@@ -3145,7 +5222,9 @@ fn remap_sret_expr(e: &SirExpr, slot_map: &HashMap<usize, usize>) -> SirExpr {
             scale,
             disp,
         } => SirExpr::Lea {
-            base: base.as_ref().map(|b| Box::new(remap_sret_expr(b, slot_map))),
+            base: base
+                .as_ref()
+                .map(|b| Box::new(remap_sret_expr(b, slot_map))),
             index: Box::new(remap_sret_expr(index, slot_map)),
             scale: *scale,
             disp: *disp,
@@ -3204,9 +5283,16 @@ fn remap_sret_body(
     let mut out = Vec::with_capacity(stmts.len());
     for st in stmts {
         match st {
-            SirStmt::Expr(SirExpr::StdCall {func:crate::stdlib::StdFn::SretStore {field},args}) if args.len()==2&&args[0]==SirExpr::Var(callee_sret_slot)=>{
-                out.push(SirStmt::FieldAssign {base_slot:caller_arr_slot,offset_slots:*field,val:remap_sret_expr(&args[1],slot_map)});
-            },
+            SirStmt::Expr(SirExpr::StdCall {
+                func: crate::stdlib::StdFn::SretStore { field },
+                args,
+            }) if args.len() == 2 && args[0] == SirExpr::Var(callee_sret_slot) => {
+                out.push(SirStmt::FieldAssign {
+                    base_slot: caller_arr_slot,
+                    offset_slots: *field,
+                    val: remap_sret_expr(&args[1], slot_map),
+                });
+            }
             SirStmt::Expr(SirExpr::StdCall {
                 func: crate::stdlib::StdFn::SliceSet { .. },
                 args,
@@ -3281,7 +5367,6 @@ fn remap_sret_body(
     out
 }
 
-
 #[cfg(test)]
 mod r24_budget_tests {
     use super::*;
@@ -3343,9 +5428,7 @@ mod r24_budget_tests {
         match kind {
             "nodes" => limits.ast_nodes = (snapshot.4 as isize + delta) as usize,
             "work" => limits.ctfe_work = (snapshot.6 as isize + delta) as usize,
-            "allocation" => {
-                limits.allocation_bytes = (snapshot.7 as i128 + delta as i128) as u64
-            }
+            "allocation" => limits.allocation_bytes = (snapshot.7 as i128 + delta as i128) as u64,
             _ => unreachable!(),
         }
         limits
@@ -3401,10 +5484,7 @@ mod r24_budget_tests {
                 expr: Box::new(expr),
             };
         }
-        let p = program(vec![function(
-            "main",
-            vec![SirStmt::Return(Some(expr))],
-        )]);
+        let p = program(vec![function("main", vec![SirStmt::Return(Some(expr))])]);
         let mut limits = InvocationBudgetLimits::default();
         limits.nesting_depth = depth + 2; // statement, root expression, three unary nodes
         let exact = InvocationBudget::with_limits(limits);
@@ -3468,6 +5548,129 @@ mod r24_budget_tests {
         ])
     }
 
+    fn growing_window_fixture() -> CompiledProgram {
+        let mut p = optimization_fixture();
+        p.funcs[0].body = vec![SirStmt::Return(Some(call(
+            "foo",
+            vec![call("foo", vec![SirExpr::Int(4)])],
+        )))];
+        p
+    }
+
+    fn nested_callgraph_fixture() -> CompiledProgram {
+        let add = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let mut foo = function(
+            "foo",
+            vec![SirStmt::Return(Some(add(SirExpr::Var(0), SirExpr::Int(1))))],
+        );
+        foo.params = vec![("p".into(), Type::int(), 0)];
+        foo.locals = vec![LocalSlot {
+            name: "p".into(),
+            ty: Type::int(),
+            qword_count: 1,
+        }];
+        // `outer` is deliberately not registry-eligible: its first statement
+        // is not a Let.  Both foo calls therefore remain as replay events in
+        // one enclosing Return statement.
+        let outer = function(
+            "outer",
+            vec![
+                SirStmt::Expr(SirExpr::Int(0)),
+                SirStmt::Return(Some(SirExpr::Int(0))),
+            ],
+        );
+        let main = function(
+            "main",
+            vec![SirStmt::Return(Some(call(
+                "outer",
+                vec![
+                    call("foo", vec![add(SirExpr::Int(7), SirExpr::Int(1))]),
+                    call("foo", vec![add(SirExpr::Int(20), SirExpr::Int(2))]),
+                ],
+            )))],
+        );
+        program(vec![main, foo, outer])
+    }
+
+    fn block_callgraph_fixture() -> CompiledProgram {
+        let add = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let mut blk = function(
+            "blk",
+            vec![
+                SirStmt::Let {
+                    slot: 1,
+                    init: add(SirExpr::Var(0), SirExpr::Int(1)),
+                },
+                SirStmt::Let {
+                    slot: 2,
+                    init: add(SirExpr::Var(1), SirExpr::Int(1)),
+                },
+                SirStmt::Return(Some(SirExpr::Var(2))),
+            ],
+        );
+        blk.params = vec![("p".into(), Type::int(), 0)];
+        blk.locals = (0..3)
+            .map(|slot| LocalSlot {
+                name: format!("l{slot}"),
+                ty: Type::int(),
+                qword_count: 1,
+            })
+            .collect();
+        let main = function(
+            "main",
+            vec![SirStmt::Return(Some(call(
+                "blk",
+                vec![add(SirExpr::Int(3), SirExpr::Int(4))],
+            )))],
+        );
+        let unused = function("unused", vec![SirStmt::Return(Some(SirExpr::Int(9)))]);
+        program(vec![main, blk, unused])
+    }
+
+    fn cfg_terminator_fixture() -> CompiledProgram {
+        let mut foo = function(
+            "foo",
+            vec![SirStmt::Return(Some(SirExpr::Binary {
+                op: crate::ast::BinOp::Add,
+                lhs: Box::new(SirExpr::Var(0)),
+                rhs: Box::new(SirExpr::Int(1)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }))],
+        );
+        foo.params = vec![("p".into(), Type::int(), 0)];
+        foo.locals = vec![LocalSlot {
+            name: "p".into(),
+            ty: Type::int(),
+            qword_count: 1,
+        }];
+        let main = function(
+            "main",
+            vec![SirStmt::CfgGraph {
+                entry: 0,
+                blocks: vec![SirCfgBlock {
+                    id: 0,
+                    stmts: vec![],
+                    term: SirCfgTerm::Return(Some(call("foo", vec![SirExpr::Int(4)]))),
+                }],
+            }],
+        );
+        let unused = function("unused", vec![SirStmt::Return(Some(SirExpr::Int(9)))]);
+        program(vec![main, foo, unused])
+    }
+
     fn s15_denial_fixture() -> CompiledProgram {
         let mut p = optimization_fixture();
         p.funcs[0].body = vec![SirStmt::Return(Some(call(
@@ -3493,6 +5696,64 @@ mod r24_budget_tests {
         p
     }
 
+    fn assert_actual_work_boundary_rollback(
+        fixture: fn() -> CompiledProgram,
+        initial_report: SuperoptReport,
+        require_inlining: bool,
+    ) {
+        let mut measured_program = fixture();
+        let mut measured_report = initial_report.clone();
+        let measured = InvocationBudget::new();
+        run_whole_program_opt_with_budget(&mut measured_program, &mut measured_report, &measured)
+            .unwrap();
+        let work = measured.snapshot().6;
+        assert!(work > 1, "fixture must exercise a nontrivial work charge");
+        if require_inlining {
+            assert!(measured_report.whole_prog_inlined > 0);
+        }
+
+        // The exact limit is sufficient; one less must fail at the final
+        // work charge (the late reachability scan), after candidate rewrites.
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = work;
+        let exact = InvocationBudget::with_limits(limits);
+        let mut exact_program = fixture();
+        let mut exact_report = initial_report.clone();
+        run_whole_program_opt_with_budget(&mut exact_program, &mut exact_report, &exact)
+            .expect("the measured exact work limit must succeed");
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = work - 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut rejected = fixture();
+        let mut rejected_report = initial_report;
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let error = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+            .expect_err("one work unit below the complete transaction must fail");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(
+            budget.failure().unwrap().kind,
+            crate::input_budgets::BudgetErrorKind::CtfeWork
+        );
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+        let first_snapshot = budget.snapshot();
+        assert!(
+            first_snapshot.6 < work,
+            "a failed charge is not refunded or consumed"
+        );
+        let first_failure = budget.failure().unwrap();
+        let second =
+            run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+                .expect_err("the failed invocation budget must remain sticky");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.snapshot(), first_snapshot);
+        assert_eq!(budget.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+    }
+
     #[test]
     fn r24_s15_denial_rolls_back_without_refunding_work() {
         let mut legacy = s15_denial_fixture();
@@ -3505,62 +5766,17 @@ mod r24_budget_tests {
         let mut budgeted = s15_denial_fixture();
         let mut budgeted_report = SuperoptReport::default();
         let success_budget = InvocationBudget::new();
-        run_whole_program_opt_with_budget(
-            &mut budgeted,
-            &mut budgeted_report,
-            &success_budget,
-        )
-        .unwrap();
+        run_whole_program_opt_with_budget(&mut budgeted, &mut budgeted_report, &success_budget)
+            .unwrap();
         assert_eq!(format!("{:?}", legacy), format!("{:?}", budgeted));
         assert_eq!(
             format!("{:?}", legacy_report),
             format!("{:?}", budgeted_report)
         );
 
-        let mut rejected = s15_denial_fixture();
-        let mut rejected_report = SuperoptReport::default();
-        rejected_report.notes.push("preserve S15 note".into());
-        let before = format!("{:?}", rejected);
-        let report_before = format!("{:?}", rejected_report);
-        let measurement_program = s15_denial_fixture();
-        let measurement_report = rejected_report.clone();
-        let reservation_end = {
-            let budget = InvocationBudget::new();
-            let ac = WpAccounting::new(
-                Some(&budget),
-                wp_funcs_span(&measurement_program.funcs),
-            );
-            let analysis = ac
-                .analyze_program(&measurement_program, &measurement_report)
-                .unwrap();
-            ac.charge_whole_program(&analysis).unwrap();
-            ac.charge_callgraph_inliner(&analysis).unwrap();
-            budget.snapshot().6
-        };
-        let mut limits = InvocationBudgetLimits::default();
-        limits.ctfe_work = reservation_end;
-        let budget = InvocationBudget::with_limits(limits);
-        let error = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &budget,
-        )
-        .expect_err("the post-S15 reachability scan must exhaust the remaining work");
-        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
-        assert_eq!(before, format!("{:?}", rejected));
-        assert_eq!(report_before, format!("{:?}", rejected_report));
-        assert_eq!(budget.snapshot().6, reservation_end);
-        let first_failure = budget.failure().unwrap();
-        let second = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &budget,
-        )
-        .expect_err("S15 rollback must not reset the sticky budget");
-        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
-        assert_eq!(budget.failure(), Some(first_failure));
-        assert_eq!(before, format!("{:?}", rejected));
-        assert_eq!(report_before, format!("{:?}", rejected_report));
+        let mut initial_report = SuperoptReport::default();
+        initial_report.notes.push("preserve S15 note".into());
+        assert_actual_work_boundary_rollback(s15_denial_fixture, initial_report, false);
     }
 
     #[test]
@@ -3587,22 +5803,14 @@ mod r24_budget_tests {
         let mut limits = InvocationBudgetLimits::default();
         limits.allocation_bytes = 0;
         let stuck = InvocationBudget::with_limits(limits);
-        let error = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &stuck,
-        )
-        .expect_err("zero allocation budget must reject the transaction");
+        let error = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &stuck)
+            .expect_err("zero allocation budget must reject the transaction");
         assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
         assert_eq!(before, format!("{:?}", rejected));
         assert_eq!(report_before, format!("{:?}", rejected_report));
         let first_failure = stuck.failure().unwrap();
-        let second = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &stuck,
-        )
-        .expect_err("resource failure must remain sticky");
+        let second = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &stuck)
+            .expect_err("resource failure must remain sticky");
         assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
         assert_eq!(stuck.failure(), Some(first_failure));
         assert_eq!(before, format!("{:?}", rejected));
@@ -3640,42 +5848,9 @@ mod r24_budget_tests {
 
     #[test]
     fn r24_late_reachability_failure_restores_program_and_report() {
-        let mut rejected = optimization_fixture();
-        let mut rejected_report = SuperoptReport::default();
-        rejected_report.notes.push("keep this note".into());
-        // Use the same report in the measurement so the preflight and
-        // reservation charges are identical to the actual invocation.
-        let measurement_program = optimization_fixture();
-        let measurement_report = rejected_report.clone();
-        let reservation_end = {
-            let budget = InvocationBudget::new();
-            let ac = WpAccounting::new(
-                Some(&budget),
-                wp_funcs_span(&measurement_program.funcs),
-            );
-            let analysis = ac
-                .analyze_program(&measurement_program, &measurement_report)
-                .unwrap();
-            ac.charge_whole_program(&analysis).unwrap();
-            ac.charge_callgraph_inliner(&analysis).unwrap();
-            budget.snapshot().6
-        };
-        let mut limits = InvocationBudgetLimits::default();
-        limits.ctfe_work = reservation_end;
-        let budget = InvocationBudget::with_limits(limits);
-        let before = format!("{:?}", rejected);
-        let report_before = format!("{:?}", rejected_report);
-        let error = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &budget,
-        )
-        .expect_err("DFE must exhaust the remaining work after candidate rewrites");
-        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
-        assert_eq!(before, format!("{:?}", rejected));
-        assert_eq!(report_before, format!("{:?}", rejected_report));
-        assert_eq!(budget.snapshot().6, reservation_end);
-        assert!(budget.failure().is_some());
+        let mut initial_report = SuperoptReport::default();
+        initial_report.notes.push("keep this note".into());
+        assert_actual_work_boundary_rollback(optimization_fixture, initial_report, true);
     }
 
     #[test]
@@ -3699,10 +5874,7 @@ mod r24_budget_tests {
             ),
             function("visible", vec![SirStmt::Return(Some(SirExpr::Int(1)))]),
             function("hidden", vec![SirStmt::Return(Some(SirExpr::Int(2)))]),
-            function(
-                "also_hidden",
-                vec![SirStmt::Return(Some(SirExpr::Int(3)))],
-            ),
+            function("also_hidden", vec![SirStmt::Return(Some(SirExpr::Int(3)))]),
         ]);
         let legacy = compute_reachable_funcs(&p.funcs, "main");
         let budget = InvocationBudget::new();
@@ -3715,10 +5887,7 @@ mod r24_budget_tests {
 
     fn tail_phase_fixture() -> CompiledProgram {
         program(vec![
-            function(
-                "main",
-                vec![SirStmt::Return(Some(SirExpr::Int(0)))],
-            ),
+            function("main", vec![SirStmt::Return(Some(SirExpr::Int(0)))]),
             function(
                 "recur",
                 vec![SirStmt::If {
@@ -3939,9 +6108,10 @@ mod r24_budget_tests {
     fn r24_2_sret_phase_differential() {
         let (program, report) = assert_differential(sret_phase_fixture);
         assert!(report.whole_prog_inlined > 0);
-        assert!(program.funcs[0].body.iter().any(|stmt| {
-            matches!(stmt, SirStmt::FieldAssign { .. })
-        }));
+        assert!(program.funcs[0]
+            .body
+            .iter()
+            .any(|stmt| { matches!(stmt, SirStmt::FieldAssign { .. }) }));
     }
 
     #[test]
@@ -3950,8 +6120,14 @@ mod r24_budget_tests {
         assert!(report.whole_prog_inlined >= 2);
         let mut calls = std::collections::HashSet::new();
         collect_callees_stmts(&program.funcs[0].body, &mut calls);
-        assert!(!calls.contains("outer"), "outer call survived both SRET rounds");
-        assert!(!calls.contains("inner"), "nested inner call survived both SRET rounds");
+        assert!(
+            !calls.contains("outer"),
+            "outer call survived both SRET rounds"
+        );
+        assert!(
+            !calls.contains("inner"),
+            "nested inner call survived both SRET rounds"
+        );
     }
 
     #[test]
@@ -3999,9 +6175,7 @@ mod r24_budget_tests {
             .analyze_program(&measurement_program, &measurement_report)
             .unwrap();
         let charges = prefix_ac.phase_charges(&analysis).unwrap();
-        prefix_ac
-            .allocation_bytes(analysis.snapshot_bytes)
-            .unwrap();
+        prefix_ac.allocation_bytes(analysis.snapshot_bytes).unwrap();
         prefix_ac.charge_common_whole_program(&charges).unwrap();
         let mut candidate_report = measurement_report.clone();
         let note_capacity = wp_add(analysis.functions, 1).unwrap();
@@ -4021,12 +6195,8 @@ mod r24_budget_tests {
         let mut rejected_report = SuperoptReport::default();
         let before = format!("{:?}", rejected);
         let report_before = format!("{:?}", rejected_report);
-        let error = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &budget,
-        )
-        .expect_err("SRET allocation must fail after tail/ICF candidate mutations");
+        let error = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+            .expect_err("SRET allocation must fail after tail/ICF candidate mutations");
         assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
         assert_eq!(before, format!("{:?}", rejected));
         assert_eq!(report_before, format!("{:?}", rejected_report));
@@ -4034,12 +6204,9 @@ mod r24_budget_tests {
 
         let first_snapshot = budget.snapshot();
         let first_failure = budget.failure().unwrap();
-        let second = run_whole_program_opt_with_budget(
-            &mut rejected,
-            &mut rejected_report,
-            &budget,
-        )
-        .expect_err("the failed invocation budget must remain sticky");
+        let second =
+            run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+                .expect_err("the failed invocation budget must remain sticky");
         assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
         assert_eq!(budget.snapshot(), first_snapshot);
         assert_eq!(budget.failure(), Some(first_failure));
@@ -4088,7 +6255,10 @@ mod r24_budget_tests {
                 "allocation" => snapshot.7 as u128,
                 _ => unreachable!(),
             };
-            assert!(exact > 0, "transaction {kind} fixture must exercise accounting");
+            assert!(
+                exact > 0,
+                "transaction {kind} fixture must exercise accounting"
+            );
 
             for (delta, should_pass) in [(-1isize, false), (0, true), (1, true)] {
                 let mut p = fixture();
@@ -4100,7 +6270,9 @@ mod r24_budget_tests {
                 let result = run_whole_program_opt_with_budget(&mut p, &mut report, &budget);
                 if should_pass {
                     if let Err(error) = result {
-                        panic!("transaction {kind} boundary {delta} unexpectedly failed: {error:?}");
+                        panic!(
+                            "transaction {kind} boundary {delta} unexpectedly failed: {error:?}"
+                        );
                     }
                 } else {
                     assert_eq!(
@@ -4123,6 +6295,387 @@ mod r24_budget_tests {
     }
 
     #[test]
+    fn r24_3_callgraph_transaction_boundaries() {
+        assert_transaction_boundaries(optimization_fixture);
+        assert_transaction_boundaries(s15_denial_fixture);
+    }
+
+    #[test]
+    fn r24_3_nested_callgraph_replay_matches_legacy() {
+        let (_, report) = assert_differential(nested_callgraph_fixture);
+        assert_eq!(report.whole_prog_inlined, 2);
+        assert_eq!(report.p7_admitted, 2);
+        assert_transaction_boundaries(nested_callgraph_fixture);
+    }
+
+    #[test]
+    fn r24_3_block_callgraph_replay_matches_legacy() {
+        let (_, report) = assert_differential(block_callgraph_fixture);
+        assert_eq!(report.whole_prog_inlined, 1);
+        assert_eq!(report.p7_admitted, 1);
+        assert_transaction_boundaries(block_callgraph_fixture);
+    }
+
+    #[test]
+    fn r24_3_layout_query_uses_transaction_budget() {
+        let mut p = optimization_fixture();
+        p.funcs[1].params[0].1 = Type::Array(Box::new(Type::int()), 8_388_609);
+        let before = format!("{:?}", p);
+        let mut report = SuperoptReport::default();
+        let report_before = format!("{:?}", report);
+        // This array's byte layout exceeds the default 64 MiB allocation
+        // ceiling, while the program metadata itself remains small.
+        let budget = InvocationBudget::new();
+        let error = run_whole_program_opt_with_budget(&mut p, &mut report, &budget)
+            .expect_err("the registry layout query must use the outer budget");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(
+            budget.failure().unwrap().kind,
+            crate::input_budgets::BudgetErrorKind::AllocationBytes
+        );
+        assert_eq!(before, format!("{:?}", p));
+        assert_eq!(report_before, format!("{:?}", report));
+    }
+
+    #[test]
+    fn r24_3_cfg_terminator_residual_matches_legacy_and_is_budgeted() {
+        let (program, report) = assert_differential(cfg_terminator_fixture);
+        assert!(report.whole_prog_inlined > 0);
+        assert_eq!(
+            report.p7_admitted, 0,
+            "CFG terms retain the documented residual"
+        );
+        assert!(program.funcs.iter().any(|func| func.name == "main"));
+        assert_transaction_boundaries(cfg_terminator_fixture);
+    }
+
+    #[test]
+    fn r24_3_inline_checker_boundaries_are_transactional() {
+        let add = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let callee = optimization_fixture().funcs[1].clone();
+        let witness = crate::trust::StmtWitness {
+            rule: "inline_expansion".into(),
+            before: vec![SirStmt::Return(Some(call("foo", vec![SirExpr::Int(4)])))],
+            after: vec![SirStmt::Return(Some(add(SirExpr::Int(4), SirExpr::Int(1))))],
+            callee: Some(Box::new(callee)),
+        };
+        let caller = function("caller", vec![]);
+        let measured = InvocationBudget::new();
+        let mut measured_report = SuperoptReport::default();
+        let mut ac = WpAccounting::new(Some(&measured), Span::default());
+        assert!(
+            admit_inline_expansion_budgeted(&witness, &caller, &mut measured_report, &mut ac,)
+                .unwrap()
+        );
+        assert_eq!(measured_report.p7_admitted, 1);
+
+        for kind in ["nodes", "work", "allocation"] {
+            for (delta, should_pass) in [(-1isize, false), (0, true), (1, true)] {
+                let budget = InvocationBudget::with_limits(limits_with(&measured, kind, delta));
+                let mut report = SuperoptReport::default();
+                let before = format!("{:?}", report);
+                let mut ac = WpAccounting::new(Some(&budget), Span::default());
+                let result =
+                    admit_inline_expansion_budgeted(&witness, &caller, &mut report, &mut ac);
+                if should_pass {
+                    assert!(result.unwrap(), "{kind} boundary {delta}");
+                    assert_eq!(report.p7_admitted, 1);
+                } else {
+                    assert!(result.is_err(), "{kind} below boundary must fail");
+                    assert_eq!(before, format!("{:?}", report));
+                    assert!(budget.failure().is_some());
+                }
+            }
+        }
+    }
+
+    fn growing_window_replay_events() -> (
+        WpTemplate,
+        Vec<(WpRoot, SirExpr)>,
+        Vec<SirStmt>,
+        Vec<WpEvent>,
+        SirFunc,
+    ) {
+        let p = growing_window_fixture();
+        let foo = p.funcs[1].clone();
+        let binary = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let inner = binary(SirExpr::Int(4), SirExpr::Int(1));
+        let original = match &p.funcs[0].body[0] {
+            SirStmt::Return(Some(expr)) => expr.clone(),
+            _ => unreachable!(),
+        };
+        let prelude = vec![SirStmt::Let {
+            slot: 0,
+            init: inner.clone(),
+        }];
+        let events = vec![
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![WpStep::CallArg(0)],
+                callee: foo.clone(),
+                seg_start: 0,
+                seg_end: 0,
+                locals_base: 0,
+                substituted: inner,
+            },
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![],
+                callee: foo,
+                seg_start: 0,
+                seg_end: 1,
+                locals_base: 0,
+                substituted: binary(SirExpr::Var(0), SirExpr::Int(1)),
+            },
+        ];
+        let mut caller = p.funcs[0].clone();
+        caller.params.clear();
+        caller.body.clear();
+        caller.locals = vec![LocalSlot {
+            name: "__inl_arg_0".into(),
+            ty: Type::int(),
+            qword_count: 1,
+        }];
+        (
+            WpTemplate::Return,
+            vec![(WpRoot::Main, original)],
+            prelude,
+            events,
+            caller,
+        )
+    }
+
+    #[test]
+    fn r24_3_growing_window_second_event_is_charged() {
+        // Boundary derivation for main -> foo(foo(4)) on the current code:
+        // every fixture function has a one-statement body, so the old
+        // program-wide max_function_nodes is this fixture's maximum body
+        // node count, also recorded as callgraph_nodes (4).  R24.2's initial
+        // callgraph reservation was call_sites * callgraph_nodes *
+        // (max_function_nodes + 1) = 2 * 4 * (4 + 1) = 40 work.  An
+        // unlimited current transaction measures 48,949 work (the second
+        // checker's reservation ends at 48,848), hence 40 < 40,000 < 48,949.
+        let original = growing_window_fixture();
+        let analysis = WpAccounting::new(None, Span::default())
+            .analyze_program(&original, &SuperoptReport::default())
+            .unwrap();
+        let old_initial_estimate =
+            analysis.call_sites * analysis.callgraph_nodes * (analysis.callgraph_nodes + 1);
+        assert_eq!(old_initial_estimate, 40);
+        let ctfe_work = 40_000;
+
+        let mut measured_program = growing_window_fixture();
+        let mut measured_report = SuperoptReport::default();
+        let measured_budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(
+            &mut measured_program,
+            &mut measured_report,
+            &measured_budget,
+        )
+        .unwrap();
+        let new_path_boundary = measured_budget.snapshot().6;
+        assert!(
+            old_initial_estimate < ctfe_work && ctfe_work < new_path_boundary,
+            "old={old_initial_estimate}, limit={ctfe_work}, new={new_path_boundary}"
+        );
+
+        // Replay the two events recorded for this exact nested-call fixture.
+        // The second event starts from the root rebuilt after the first
+        // admission; it is not charged against the original main body.
+        let (template, roots, prelude, events, caller) = growing_window_replay_events();
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = ctfe_work;
+        let replay_budget = InvocationBudget::with_limits(limits);
+        let mut ac = WpAccounting::new(Some(&replay_budget), Span::default());
+        let mut locals = caller.locals.clone();
+        let mut replay_report = SuperoptReport::default();
+        let mut count = 0;
+        let error = wp_gate_events_budgeted(
+            &template,
+            roots,
+            &prelude,
+            &events,
+            &mut locals,
+            &mut replay_report,
+            &caller,
+            &mut count,
+            &mut ac,
+        )
+        .expect_err("the second rebuilt witness must exceed the shared work budget");
+        assert_eq!(error.kind, crate::input_budgets::BudgetErrorKind::CtfeWork);
+        assert_eq!(replay_budget.failure(), Some(error.clone()));
+        assert_eq!(
+            ac.resource(error).code,
+            crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+        );
+        assert_eq!(count, 1, "the first event must already be admitted");
+        assert_eq!(
+            replay_report.p7_admitted, 1,
+            "the first admission must have published its counter"
+        );
+
+        // The public transaction must roll back both caller objects and keep
+        // the first failure sticky across another invocation with this budget.
+        let mut rejected = growing_window_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        rejected_report
+            .notes
+            .push("preserve growing-window report".into());
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = ctfe_work;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+            .expect_err("the second event must fail the transaction");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(
+            budget.failure().unwrap().kind,
+            crate::input_budgets::BudgetErrorKind::CtfeWork
+        );
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+
+        let first_snapshot = budget.snapshot();
+        let first_failure = budget.failure().unwrap();
+        let second =
+            run_whole_program_opt_with_budget(&mut rejected, &mut rejected_report, &budget)
+                .expect_err("the failed invocation budget must remain sticky");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.snapshot(), first_snapshot);
+        assert_eq!(budget.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+    }
+
+    fn nested_replay_events() -> (
+        WpTemplate,
+        Vec<(WpRoot, SirExpr)>,
+        Vec<SirStmt>,
+        Vec<WpEvent>,
+        SirFunc,
+    ) {
+        let binary = |lhs, rhs| SirExpr::Binary {
+            op: crate::ast::BinOp::Add,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        let arg1 = binary(SirExpr::Int(7), SirExpr::Int(1));
+        let arg2 = binary(SirExpr::Int(20), SirExpr::Int(2));
+        let original = call(
+            "outer",
+            vec![
+                call("inc", vec![arg1.clone()]),
+                call("inc", vec![arg2.clone()]),
+            ],
+        );
+        let mut inc = function(
+            "inc",
+            vec![SirStmt::Return(Some(binary(
+                SirExpr::Var(0),
+                SirExpr::Int(1),
+            )))],
+        );
+        inc.params = vec![("p".into(), Type::int(), 0)];
+        let mut caller = function("caller", vec![]);
+        caller.locals = vec![
+            LocalSlot {
+                name: "p".into(),
+                ty: Type::int(),
+                qword_count: 1,
+            },
+            LocalSlot {
+                name: "t1".into(),
+                ty: Type::int(),
+                qword_count: 1,
+            },
+            LocalSlot {
+                name: "t2".into(),
+                ty: Type::int(),
+                qword_count: 1,
+            },
+        ];
+        let prelude = vec![
+            SirStmt::Let {
+                slot: 1,
+                init: arg1,
+            },
+            SirStmt::Let {
+                slot: 2,
+                init: arg2,
+            },
+        ];
+        let events = vec![
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![WpStep::CallArg(0)],
+                callee: inc.clone(),
+                seg_start: 0,
+                seg_end: 1,
+                locals_base: 0,
+                substituted: binary(SirExpr::Var(1), SirExpr::Int(1)),
+            },
+            WpEvent {
+                root: WpRoot::Main,
+                path: vec![WpStep::CallArg(1)],
+                callee: inc,
+                seg_start: 1,
+                seg_end: 2,
+                locals_base: 0,
+                substituted: binary(SirExpr::Var(2), SirExpr::Int(1)),
+            },
+        ];
+        (
+            WpTemplate::Return,
+            vec![(WpRoot::Main, original)],
+            prelude,
+            events,
+            caller,
+        )
+    }
+
+    #[test]
+    fn r24_3_nested_replay_charges_each_checker_window() {
+        let (template, roots, prelude, events, caller) = nested_replay_events();
+        let budget = InvocationBudget::new();
+        let mut ac = WpAccounting::new(Some(&budget), Span::default());
+        let mut locals = caller.locals.clone();
+        let mut report = SuperoptReport::default();
+        let mut count = 0;
+        let output = wp_gate_events_budgeted(
+            &template,
+            roots,
+            &prelude,
+            &events,
+            &mut locals,
+            &mut report,
+            &caller,
+            &mut count,
+            &mut ac,
+        )
+        .unwrap();
+        assert_eq!(count, 2, "both nested events must be replayed: {report:?}");
+        assert_eq!(report.p7_admitted, 2);
+        assert_eq!(output.len(), 3);
+        assert!(budget.snapshot().6 > 0);
+        assert!(budget.snapshot().7 > 0);
+    }
+
+    #[test]
     fn r24_icf_fingerprint_measurement_matches_format() {
         let p = optimization_fixture();
         let f = &p.funcs[1];
@@ -4130,50 +6683,88 @@ mod r24_budget_tests {
         let expected = format!("{:?}->{:?}:{:?}", param_tys, f.ret_ty, f.body).len();
         assert_eq!(wp_fingerprint_len(f).unwrap(), expected);
     }
-
 }
 
 #[cfg(test)]
 mod scoped_worker_guard_tests {
     use super::*;
-    use crate::{ast::{OptTier,TargetOs},cpu::CpuFeatures,stdlib::StdFn};
+    use crate::{
+        ast::{OptTier, TargetOs},
+        cpu::CpuFeatures,
+        stdlib::StdFn,
+    };
 
-    fn program()->CompiledProgram {
-        crate::compile_source_with_options("fn main()->int {return 0}",TargetOs::LinuxX86_64,
-            CpuFeatures::baseline(),OptTier::O0,None).unwrap().program
+    fn program() -> CompiledProgram {
+        crate::compile_source_with_options(
+            "fn main()->int {return 0}",
+            TargetOs::LinuxX86_64,
+            CpuFeatures::baseline(),
+            OptTier::O0,
+            None,
+        )
+        .unwrap()
+        .program
     }
-    fn with_unreachable(mut p:CompiledProgram)->CompiledProgram {
-        let mut unused=p.funcs[0].clone();unused.name="unreachable_a".into();
-        let mut twin=unused.clone();twin.name="unreachable_b".into();
-        p.funcs.push(unused);p.funcs.push(twin);p
+    fn with_unreachable(mut p: CompiledProgram) -> CompiledProgram {
+        let mut unused = p.funcs[0].clone();
+        unused.name = "unreachable_a".into();
+        let mut twin = unused.clone();
+        twin.name = "unreachable_b".into();
+        p.funcs.push(unused);
+        p.funcs.push(twin);
+        p
     }
     #[test]
     fn reserved_scope_metadata_blocks_whole_program_pruning_and_icf() {
-        for participant in [false,true] {
-            let mut p=with_unreachable(program());
-            let symbol=p.strings.len();p.strings.push("unreachable_a".into());
-            let slot=p.funcs[0].locals.len();
-            p.funcs[0].locals.push(LocalSlot {name:"owner".into(),ty:Type::ScopedFutexWord,qword_count:1});
-            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {
-                func:StdFn::ScopedRun {worker:symbol},args:vec![SirExpr::Var(slot),SirExpr::Int(1)]}));
-            if participant {p.funcs[1].params.push(("participant".into(),Type::ScopedFutexParticipant,0));}
-            let before=p.funcs.clone();let strings=p.strings.clone();
-            let mut report=SuperoptReport::default();run_whole_program_opt(&mut p,&mut report);
-            assert_eq!(p.funcs,before);assert_eq!(p.strings,strings);
-            assert_eq!(report.dead_funcs_pruned,0);assert_eq!(report.icf_merged_funcs,0);
+        for participant in [false, true] {
+            let mut p = with_unreachable(program());
+            let symbol = p.strings.len();
+            p.strings.push("unreachable_a".into());
+            let slot = p.funcs[0].locals.len();
+            p.funcs[0].locals.push(LocalSlot {
+                name: "owner".into(),
+                ty: Type::ScopedFutexWord,
+                qword_count: 1,
+            });
+            p.funcs[0].body.insert(
+                0,
+                SirStmt::Expr(SirExpr::StdCall {
+                    func: StdFn::ScopedRun { worker: symbol },
+                    args: vec![SirExpr::Var(slot), SirExpr::Int(1)],
+                }),
+            );
+            if participant {
+                p.funcs[1]
+                    .params
+                    .push(("participant".into(), Type::ScopedFutexParticipant, 0));
+            }
+            let before = p.funcs.clone();
+            let strings = p.strings.clone();
+            let mut report = SuperoptReport::default();
+            run_whole_program_opt(&mut p, &mut report);
+            assert_eq!(p.funcs, before);
+            assert_eq!(p.strings, strings);
+            assert_eq!(report.dead_funcs_pruned, 0);
+            assert_eq!(report.icf_merged_funcs, 0);
             // This is not a permission to use the synthetic capability.
-            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            assert_eq!(
+                crate::sir_verify::verify_program(&p).unwrap_err().code,
+                "E0901"
+            );
         }
         // The guard applies to the participant even if no owner is present.
-        let mut p=with_unreachable(program());
-        p.funcs[1].ret_ty=Type::ScopedFutexParticipant;
-        let before=p.funcs.clone();run_whole_program_opt(&mut p,&mut SuperoptReport::default());
-        assert_eq!(p.funcs,before);
+        let mut p = with_unreachable(program());
+        p.funcs[1].ret_ty = Type::ScopedFutexParticipant;
+        let before = p.funcs.clone();
+        run_whole_program_opt(&mut p, &mut SuperoptReport::default());
+        assert_eq!(p.funcs, before);
     }
     #[test]
     fn programs_without_reserved_scope_metadata_still_run_whole_program_optimization() {
-        let mut p=with_unreachable(program());let mut report=SuperoptReport::default();
-        run_whole_program_opt(&mut p,&mut report);
-        assert_eq!(p.funcs.len(),1);assert_eq!(report.dead_funcs_pruned,2);
+        let mut p = with_unreachable(program());
+        let mut report = SuperoptReport::default();
+        run_whole_program_opt(&mut p, &mut report);
+        assert_eq!(p.funcs.len(), 1);
+        assert_eq!(report.dead_funcs_pruned, 2);
     }
 }
