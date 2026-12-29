@@ -202,6 +202,14 @@ impl<'a> Riscv64Emitter<'a> {
         self.call_fixups.push(CallFixupRv { instr_off: call_off, target: func_name.to_string() });
     }
 
+    fn emit_exit_102(&mut self) {
+        // Linux exit_group(102), matching the x86 SliceGet trap contract.
+        self.emit_li(10, 102); // a0 = status
+        self.emit_li(17, 94); // a7 = __NR_exit_group
+        self.emit32(0x0000_0073); // ECALL
+        self.emit32(0x0000_0000); // unimp if the syscall unexpectedly returns
+    }
+
     fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
         if elem_size != 8 {
             self.failure = Some("RV64 target SliceGet currently supports 64-bit elements only".into());
@@ -223,7 +231,7 @@ impl<'a> Riscv64Emitter<'a> {
         self.emit32(Self::enc_r(0, 5, 10, 0, 10, 0b0110011)); // ADD a0, a0, t0
         self.emit32(Self::enc_i(0, 10, 0b011, 10, 0b0000011)); // LD a0, 0(a0)
         let skip_invalid = self.code.len(); self.emit32(Self::enc_j(0, 0, 0b1101111));
-        let invalid = self.code.len(); self.emit_li(10, -22);
+        let invalid = self.code.len(); self.emit_exit_102();
         let end = self.code.len();
         for at in [negative, out_of_bounds] {
             let rel = (invalid as i32) - (at as i32);
@@ -704,8 +712,15 @@ impl<'a> Riscv64Emitter<'a> {
                 self.code[jump_off..jump_off + 4].copy_from_slice(&Self::enc_j((end_off as i32) - jump_off as i32, 0, 0b1101111).to_le_bytes());
             }
             SirExpr::Lea { base, index, scale, disp } => {
-                // Same shape as the AArch64 emitter: index << log2(scale) (+ base) (+ disp).
-                self.emit_expr(index);
+                // Evaluate base before index, preserving base across the index
+                // computation just as on AArch64.
+                if let Some(b) = base {
+                    self.emit_expr(b);
+                    self.emit_push_a0();
+                    self.emit_expr(index);
+                } else {
+                    self.emit_expr(index);
+                }
                 let sh = match scale {
                     2 => 1u32,
                     4 => 2u32,
@@ -716,10 +731,8 @@ impl<'a> Riscv64Emitter<'a> {
                     // `SLLI a0, a0, sh` (`000000` | shamt | funct3=`001` | `0010011`)
                     self.emit32(Self::enc_i(sh as i32, 10, 0b001, 10, 0b0010011));
                 }
-                if let Some(b) = base {
-                    self.emit_push_a0();
-                    self.emit_expr(b);
-                    self.emit_pop_reg(11); // `a1 = index`, `a0 = base`
+                if base.is_some() {
+                    self.emit_pop_reg(11); // `a1 = base`, `a0 = scaled index`
                     self.emit32(Self::enc_r(0, 11, 10, 0b000, 10, 0b0110011)); // `ADD a0, a0, a1`
                 }
                 if *disp != 0 {

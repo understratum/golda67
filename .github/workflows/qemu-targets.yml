@@ -35,6 +35,16 @@ jobs:
         run: cargo build --release
       - name: Install QEMU and file
         run: sudo apt-get update -y && sudo apt-get install -y qemu-user file
+      - name: Run backend evaluation-order pins
+        shell: bash
+        env:
+          GOLDA_QEMU_TARGET: ${{ matrix.target }}
+          GOLDA_QEMU: ${{ matrix.qemu }}
+        run: cargo test --test backend_evaluation_order_tests -- --nocapture
+      - name: Run affected native order regressions
+        if: matrix.name == 'aarch64'
+        shell: bash
+        run: cargo test --test lazy_scalar_tests --test loop_stack_cleanup_tests --test aggregate_effect_order_tests --test physical_abi_contract_tests -- --nocapture
       # cross_add_mul uses -O0 because CLI default O3 hits the subset verifier (E0902 unsupported SIR expression in add_mul); O0 matches test_v03_multitarget.
       - name: Build cross_add_mul.gld with -O0
         id: build_cross_add_mul
