@@ -114,42 +114,79 @@ jobs:
           echo "::notice title=full-c1-targets::$summary"
           grep -E "FAILED$|panicked at" gate-logs/full-c1.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c1-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           exit 0
-      - name: full-c2-rest
-        id: full_c2_rest
+      - name: full-c2-rest-a
+        id: full_c2_rest_a
         continue-on-error: true
         timeout-minutes: 45
         shell: bash
         run: |
           set +e
           mkdir -p gate-logs
-          echo "::notice title=full-c2-rest::compile start (34 targets)"
-          cargo test --no-fail-fast --no-run --test hosts_resolution_tests --test indirect_byte_mask_tests --test indirect_loan_tests --test inline_expansion_tests --test input_budget_tests --test int_cast_bitint_tests --test interprocedural_byte_contract_tests --test interprocedural_owner_field_tests --test ip_address_parse_tests --test kernighan_popcnt_tests --test lazy_scalar_tests --test lea_identity_property_tests --test lea_identity_tests --test lexer_tests --test licm_facility_tests --test lifetime_tests --test linear_struct_field_tests --test linux_alloc_time_stage10_tests --test linux_cwd_uname_tests --test linux_epoll_timerfd_tests --test linux_fd_io_tests --test linux_file_stage4_tests --test linux_getrandom_tests --test linux_identity_tests --test linux_inotify_stage8_tests --test linux_inventory_tests --test linux_ipv6_tests --test linux_links_tests --test linux_multicast_tests --test linux_network_stage7_tests --test linux_paths_meta_tests --test linux_process_stage5_tests --test linux_safe_wrapper_tests --test linux_signal_wait_sched_tests > gate-logs/full-c2-rest.compile.log 2>&1
+          echo "::notice title=full-c2-rest-a::compile start (17 targets)"
+          cargo test --no-fail-fast --no-run --test hosts_resolution_tests --test indirect_byte_mask_tests --test indirect_loan_tests --test inline_expansion_tests --test input_budget_tests --test int_cast_bitint_tests --test interprocedural_byte_contract_tests --test interprocedural_owner_field_tests --test ip_address_parse_tests --test kernighan_popcnt_tests --test lazy_scalar_tests --test lea_identity_property_tests --test lea_identity_tests --test lexer_tests --test licm_facility_tests --test lifetime_tests --test linear_struct_field_tests > gate-logs/full-c2-rest-a.compile.log 2>&1
           crc=$?
-          echo "::notice title=full-c2-rest::compile rc=$crc"
-          : > gate-logs/full-c2-rest.targets
-          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest.rc; grep -E "^error" gate-logs/full-c2-rest.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          echo "::notice title=full-c2-rest-a::compile rc=$crc"
+          : > gate-logs/full-c2-rest-a.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest-a.rc; grep -E "^error" gate-logs/full-c2-rest-a.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-a-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
           rc_all=0
-          for t in hosts_resolution_tests indirect_byte_mask_tests indirect_loan_tests inline_expansion_tests input_budget_tests int_cast_bitint_tests interprocedural_byte_contract_tests interprocedural_owner_field_tests ip_address_parse_tests kernighan_popcnt_tests lazy_scalar_tests lea_identity_property_tests lea_identity_tests lexer_tests licm_facility_tests lifetime_tests linear_struct_field_tests linux_alloc_time_stage10_tests linux_cwd_uname_tests linux_epoll_timerfd_tests linux_fd_io_tests linux_file_stage4_tests linux_getrandom_tests linux_identity_tests linux_inotify_stage8_tests linux_inventory_tests linux_ipv6_tests linux_links_tests linux_multicast_tests linux_network_stage7_tests linux_paths_meta_tests linux_process_stage5_tests linux_safe_wrapper_tests linux_signal_wait_sched_tests; do
-            echo "::notice title=RUNNING::full-c2-rest $t"
-            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest.$t.log 2>&1
+          for t in hosts_resolution_tests indirect_byte_mask_tests indirect_loan_tests inline_expansion_tests input_budget_tests int_cast_bitint_tests interprocedural_byte_contract_tests interprocedural_owner_field_tests ip_address_parse_tests kernighan_popcnt_tests lazy_scalar_tests lea_identity_property_tests lea_identity_tests lexer_tests licm_facility_tests lifetime_tests linear_struct_field_tests; do
+            echo "::notice title=RUNNING::full-c2-rest-a $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest-a.$t.log 2>&1
             r=$?
-            echo "$t=$r" >> gate-logs/full-c2-rest.targets
-            cat gate-logs/full-c2-rest.$t.log >> gate-logs/full-c2-rest.log
-            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest $t rc=$r"; fi
+            echo "$t=$r" >> gate-logs/full-c2-rest-a.targets
+            cat gate-logs/full-c2-rest-a.$t.log >> gate-logs/full-c2-rest-a.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest-a $t rc=$r"; fi
           done
-          echo $rc_all > gate-logs/full-c2-rest.rc
-          cat gate-logs/full-c2-rest.rc
-      - name: full-c2-rest diagnostics
+          echo $rc_all > gate-logs/full-c2-rest-a.rc
+          cat gate-logs/full-c2-rest-a.rc
+      - name: full-c2-rest-a diagnostics
         if: always()
         continue-on-error: true
         shell: bash
         run: |
           set +e
-          rc=$(cat gate-logs/full-c2-rest.rc 2>/dev/null || echo missing)
-          echo "::notice title=full-c2-rest::RC=$rc"
-          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest.targets 2>/dev/null | cut -c1-1500)
-          echo "::notice title=full-c2-rest-targets::$summary"
-          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          rc=$(cat gate-logs/full-c2-rest-a.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-rest-a::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest-a.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-rest-a-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest-a.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-a-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c2-rest-b
+        id: full_c2_rest_b
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c2-rest-b::compile start (18 targets)"
+          cargo test --no-fail-fast --no-run --test linux_alloc_time_stage10_tests --test linux_cwd_uname_tests --test linux_epoll_timerfd_tests --test linux_fd_io_tests --test linux_file_stage4_tests --test linux_getrandom_tests --test linux_identity_tests --test linux_inotify_stage8_tests --test linux_inventory_tests --test linux_ipv6_tests --test linux_links_tests --test linux_multicast_tests --test linux_network_stage7_tests --test linux_paths_meta_tests --test linux_process_stage5_tests --test linux_safe_wrapper_tests --test linux_signal_wait_sched_tests --test a6_frontend_lowering_tests > gate-logs/full-c2-rest-b.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c2-rest-b::compile rc=$crc"
+          : > gate-logs/full-c2-rest-b.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest-b.rc; grep -E "^error" gate-logs/full-c2-rest-b.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-b-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in linux_alloc_time_stage10_tests linux_cwd_uname_tests linux_epoll_timerfd_tests linux_fd_io_tests linux_file_stage4_tests linux_getrandom_tests linux_identity_tests linux_inotify_stage8_tests linux_inventory_tests linux_ipv6_tests linux_links_tests linux_multicast_tests linux_network_stage7_tests linux_paths_meta_tests linux_process_stage5_tests linux_safe_wrapper_tests linux_signal_wait_sched_tests a6_frontend_lowering_tests; do
+            echo "::notice title=RUNNING::full-c2-rest-b $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest-b.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c2-rest-b.targets
+            cat gate-logs/full-c2-rest-b.$t.log >> gate-logs/full-c2-rest-b.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest-b $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c2-rest-b.rc
+          cat gate-logs/full-c2-rest-b.rc
+      - name: full-c2-rest-b diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c2-rest-b.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-rest-b::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest-b.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-rest-b-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest-b.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-b-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           exit 0
       - name: full-c2-isolated
         id: full_c2_isolated
@@ -312,7 +349,7 @@ jobs:
           rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing); echo "focused=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/compiler_tests.rc 2>/dev/null || echo missing); echo "compiler_tests=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/full-c1.rc 2>/dev/null || echo missing); echo "full-c1=$rc"; [ "$rc" = "0" ] || fail=1
-          rc=$(cat gate-logs/full-c2-rest.rc 2>/dev/null || echo missing); echo "full-c2-rest=$rc"; [ "$rc" = "0" ] || fail=1
+          for x in full-c2-rest-a full-c2-rest-b; do rc=$(cat gate-logs/$x.rc 2>/dev/null || echo missing); echo "$x=$rc"; [ "$rc" = "0" ] || fail=1; done
           rc=$(cat gate-logs/full-c2-isolated.rc 2>/dev/null || echo missing); echo "full-c2-isolated=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/full-c3.rc 2>/dev/null || echo missing); echo "full-c3=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/full-c4.rc 2>/dev/null || echo missing); echo "full-c4=$rc"; [ "$rc" = "0" ] || fail=1
