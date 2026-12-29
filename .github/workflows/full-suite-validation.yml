@@ -1,0 +1,22 @@
+name: Full suite validation (temporary)
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  full-suite:
+    name: full Rust test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select complete Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Run full Rust test suite
+        run: cargo test -- --nocapture
