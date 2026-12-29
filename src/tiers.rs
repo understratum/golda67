@@ -1118,5 +1118,22 @@ pub fn optimize_revision_with_tier(
     Ok((candidate,report))
 }
 
+/// Budgeted revision adapter for the Phase-B slice. The legacy clone and
+/// commit verifier remain outside this budget; baseline is never a fallback.
+pub fn optimize_revision_with_tier_with_budget(
+    baseline:&crate::verified::VerifiedRevision,
+    tier:OptTier,
+    cpu:&CpuFeatures,
+    pgo_weights:Option<&HashMap<String,u64>>,
+    budget:&InvocationBudget,
+)->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
+    ensure_tier_budget(Some(budget),baseline.program())?;
+    let mut transaction=baseline.edit();
+    let report=optimize_program_with_tier_with_budget(transaction.program_mut(),tier,cpu,pgo_weights,budget)?;
+    ensure_tier_budget(Some(budget),baseline.program())?;
+    let candidate=transaction.commit()?;
+    Ok((candidate,report))
+}
+
 #[cfg(test)]
 mod r24_budget_tests;
