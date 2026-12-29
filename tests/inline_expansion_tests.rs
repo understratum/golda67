@@ -337,9 +337,9 @@ fn run_src(src: &str, tag: &str) -> (String, usize) {
 }
 
 /// Acceptance reproducer (site level, whole_prog expr registry):
-/// nested inc expansion hoisting its effectful arg temp ahead of
-/// the statement reordered evaluation vs the backend baseline
-/// (7 before 41). Hard deny restores baseline order 41,7,49.
+/// baseline after #229 is source L→R order: 7,41,49. Deny order is
+/// no longer visible because hoisting would produce the same output;
+/// the inl counter must prove that the nested inc expansion was denied.
 #[test]
 fn site_reproducer_arg0_denied() {
     let src = r#"
@@ -359,12 +359,15 @@ fn site_reproducer_arg0_denied() {
             return 0
         }
     "#;
-    let (out, _inl) = run_src(src, "arg0");
-    assert_eq!(out, "41\n7\n49\n");
+    let (out, inl) = run_src(src, "arg0");
+    assert_eq!(inl, 0, "nested inc expansion must be denied, inl={inl}");
+    assert_eq!(out, "7\n41\n49\n");
 }
 
 /// Site level, block registry: blk's expansion nested in another
-/// call's first argument with an effectful arg denies the same way.
+/// call's first argument must also be denied. Baseline after #229 is
+/// source L→R order: 7,41,50; deny order is not visible because
+/// hoisting would produce the same output.
 #[test]
 fn site_block_registry_nested_denied() {
     let src = r#"
@@ -386,8 +389,9 @@ fn site_block_registry_nested_denied() {
             return 0
         }
     "#;
-    let (out, _inl) = run_src(src, "blk");
-    assert_eq!(out, "41\n7\n50\n");
+    let (out, inl) = run_src(src, "blk");
+    assert_eq!(inl, 0, "nested blk expansion must be denied, inl={inl}");
+    assert_eq!(out, "7\n41\n50\n");
 }
 
 /// Strict-position inlining still fires end-to-end (root call):
