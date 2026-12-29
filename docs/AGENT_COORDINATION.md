@@ -3012,3 +3012,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   VM-leg закрыт; trust DivOr/CTFE-авторитет —
   отдельное решение; срез 2 (checker droppable/
   C14/DCE) следующим пакетом агента 4.
+- 2026-12-29: frontend-пакет №2 агента 3 смержен
+  как PR #243 (8f02486) после 6/6; diff прочитан
+  координатором (frontend.rs +229/−9, lowering-
+  тесты +120): lower_trunc_runtime со снапшотом
+  операндов и краями b=0→0, MIN/−1→MIN в паритете
+  с constant wrapping_div (пины runtime-vs-const
+  на O0–O3); @select preludes уходят в ветви If
+  (lower_select_with_preludes, struct-путь листьями;
+  constant-cond — только взятой ветви; счётчик-пин
+  a[0]==2); generic DivOr/ModOr fallback preludes
+  ленивы (pending_div_or_fallback до CTFE; счётчик
+  0 на валидном делителе, 1 на краях). Лиды
+  инвентаря агента 6 по frontend закрыты.
