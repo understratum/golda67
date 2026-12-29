@@ -1,6 +1,9 @@
 name: TEMP bins-examples-doc diagnostic
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
 permissions:
   contents: read
 jobs:
