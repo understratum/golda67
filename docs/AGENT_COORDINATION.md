@@ -2446,3 +2446,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   main до фикса: только эти 2 падения (агент 2,
   2911 passed/2 failed на 57d6504). Дальше по
   очереди агента 2: B4 I-21 variant A.
+- 2026-12-29: выдан frontend-пакет агенту 3
+  (R24.3 закрыт): (1) pending-прелюдии drain между
+  границами ForRange в frontend lowering (как у
+  while); (2) nonconstant div_floor/mod_floor —
+  обязательная floor-коррекция (сейчас голый
+  DivOr/ModOr = trunc; константный путь верен,
+  −7/3: −3, rem 2), операнды ровно один раз;
+  (3) nonconstant overflow_add/sub/mul — снапшот
+  операндов в temp-let'ы (сейчас a.sir/b.sir
+  клонируются в несколько подвыражений = двойные
+  эффекты) + верная семантика overflow_mul(a,0)=false.
+  Края b=0 и (MIN_I64,−1): constant vs nonconstant
+  сверить и запинить единообразно. Тесты только
+  runtime-операндами (не comptime), эффектность
+  операндов наблюдаема (счётчик/печать ровно раз).
+  Отдельный PR, без merge. End-caching ForRange в
+  evaluators/backends — не этот пакет.
