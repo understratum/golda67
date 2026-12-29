@@ -11960,7 +11960,16 @@ impl SinglePassCompiler {
         let kw_tok = self.lexer.next_token()?;
         let (var_name, _vspan) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "`in`")?;
-        let start_e = self.parse_expr()?;
+        let mut start_e = self.parse_expr()?;
+        // Drain each bound before parsing the next one.  An effectful bound
+        // is materialized after its own preludes, so the loop header only
+        // reads the saved value and cannot repeat the source effect.
+        let start_needs_snapshot = !self.pending_stmts.is_empty()
+            || !Self::expr_is_pure(&start_e.sir, &self.fn_sigs);
+        if start_needs_snapshot {
+            self.snapshot_pending_operand(&mut start_e)?;
+        }
+        let mut start_pre = std::mem::take(&mut self.pending_stmts);
         let inclusive = if self.lexer.peek()?.kind == TokenKind::DotDotEq {
             self.lexer.next_token()?;
             true
@@ -11969,6 +11978,12 @@ impl SinglePassCompiler {
             false
         };
         let mut end_e = self.parse_expr()?;
+        let end_needs_snapshot = !self.pending_stmts.is_empty()
+            || !Self::expr_is_pure(&end_e.sir, &self.fn_sigs);
+        if end_needs_snapshot {
+            self.snapshot_pending_operand(&mut end_e)?;
+        }
+        let mut end_pre = std::mem::take(&mut self.pending_stmts);
         if !start_e.ty.is_int() || !end_e.ty.is_int() {
             return Err(Diagnostic::error(
                 "E0100",
@@ -12040,6 +12055,8 @@ impl SinglePassCompiler {
         self.scope_depth -= 1;
         self.widen_mutable_vars_for_loop();
 
+        out.append(&mut start_pre);
+        out.append(&mut end_pre);
         out.push(SirStmt::ForRange {
             iter_slot,
             start: start_e.sir,
@@ -12593,6 +12610,294 @@ impl SinglePassCompiler {
         for value in values{self.snapshot_pending_operand(value)?;}
         self.pending_stmts.extend(pre);
         Ok(())
+    }
+
+    // Snapshot both operands of a runtime numeric intrinsic without moving
+    // either operand's pending prelude across the other operand.  The second
+    // operand's preludes start at `b_start`; the first operand's preludes are
+    // already before that point and therefore stay before its snapshot.
+    fn snapshot_ordered_operands(
+        &mut self,
+        a: &mut ExprOut,
+        b: &mut ExprOut,
+        b_start: usize,
+    ) -> Result<(), Diagnostic> {
+        let b_pre = self.pending_stmts.split_off(b_start);
+        self.snapshot_pending_operand(a)?;
+        self.pending_stmts.extend(b_pre);
+        self.snapshot_pending_operand(b)?;
+        Ok(())
+    }
+
+    fn binary_sir(op: BinOp, lhs: SirExpr, rhs: SirExpr) -> SirExpr {
+        match (op, &lhs, &rhs) {
+            (BinOp::Eq, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a == b),
+            (BinOp::Ne, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a != b),
+            (BinOp::Eq, SirExpr::Bool(a), SirExpr::Bool(b)) => SirExpr::Bool(a == b),
+            (BinOp::Ne, SirExpr::Bool(a), SirExpr::Bool(b)) => SirExpr::Bool(a != b),
+            (BinOp::Lt, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a < b),
+            (BinOp::Le, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a <= b),
+            (BinOp::Gt, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a > b),
+            (BinOp::Ge, SirExpr::Int(a), SirExpr::Int(b)) => SirExpr::Bool(a >= b),
+            (BinOp::And, SirExpr::Bool(a), SirExpr::Bool(b)) => SirExpr::Bool(*a && *b),
+            (BinOp::Or, SirExpr::Bool(a), SirExpr::Bool(b)) => SirExpr::Bool(*a || *b),
+            // Logical operands in these generated predicates are pure after
+            // operand snapshotting, so constant short-circuiting is safe.
+            (BinOp::And, SirExpr::Bool(false), _) => SirExpr::Bool(false),
+            (BinOp::And, _, SirExpr::Bool(false)) => SirExpr::Bool(false),
+            (BinOp::And, SirExpr::Bool(true), rhs) => rhs.clone(),
+            (BinOp::Or, SirExpr::Bool(true), _) => SirExpr::Bool(true),
+            (BinOp::Or, _, SirExpr::Bool(true)) => SirExpr::Bool(true),
+            (BinOp::Or, SirExpr::Bool(false), rhs) => rhs.clone(),
+            (BinOp::Add, SirExpr::Int(a), SirExpr::Int(b)) => {
+                SirExpr::Int(a.wrapping_add(*b))
+            }
+            (BinOp::Sub, SirExpr::Int(a), SirExpr::Int(b)) => {
+                SirExpr::Int(a.wrapping_sub(*b))
+            }
+            (BinOp::Mul, SirExpr::Int(a), SirExpr::Int(b)) => {
+                SirExpr::Int(a.wrapping_mul(*b))
+            }
+            _ => SirExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::full_i64(),
+            },
+        }
+    }
+
+    fn if_body(
+        cond: SirExpr,
+        then_body: Vec<SirStmt>,
+        else_body: Vec<SirStmt>,
+    ) -> Vec<SirStmt> {
+        match cond {
+            SirExpr::Bool(true) => then_body,
+            SirExpr::Bool(false) => else_body,
+            cond => vec![SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            }],
+        }
+    }
+
+    fn lower_overflow_runtime(
+        &mut self,
+        name: &str,
+        mut a: ExprOut,
+        mut b: ExprOut,
+        b_start: usize,
+    ) -> Result<ExprOut, Diagnostic> {
+        self.snapshot_ordered_operands(&mut a, &mut b, b_start)?;
+        let bin = Self::binary_sir;
+        let av = a.sir;
+        let bv = b.sir;
+
+        if name != "overflow_mul" {
+            let sat_fn = if name == "overflow_sub" {
+                StdFn::SaturatingSub
+            } else {
+                StdFn::SaturatingAdd
+            };
+            let wrap_expr = match name {
+                "overflow_add" => SirExpr::StdCall {
+                    func: StdFn::WrappingAdd,
+                    args: vec![av.clone(), bv.clone()],
+                },
+                "overflow_sub" => SirExpr::StdCall {
+                    func: StdFn::WrappingAdd,
+                    args: vec![
+                        av.clone(),
+                        SirExpr::StdCall {
+                            func: StdFn::WrappingMul,
+                            args: vec![bv.clone(), SirExpr::Int(-1)],
+                        },
+                    ],
+                },
+                _ => unreachable!("overflow addition/subtraction lowering"),
+            };
+            let predicate = bin(
+                BinOp::Ne,
+                wrap_expr,
+                SirExpr::StdCall {
+                    func: sat_fn,
+                    args: vec![av, bv],
+                },
+            );
+            return Ok(ExprOut::simple(predicate, Type::Bool, None));
+        }
+
+        // Division is a valid overflow test only for a nonzero divisor and
+        // away from MIN / -1.  Keep those cases in branches so the native
+        // DivOr never executes either hardware edge case.  Both source
+        // operands have already been snapshotted above.
+        let result_slot = self.alloc_local_checked("__overflow_mul_result".into(), Type::Bool)?;
+        self.pending_stmts.push(SirStmt::Let {
+            slot: result_slot,
+            init: SirExpr::Bool(false),
+        });
+        let wrap_expr = SirExpr::StdCall {
+            func: StdFn::WrappingMul,
+            args: vec![av.clone(), bv.clone()],
+        };
+        let normal = bin(
+            BinOp::Ne,
+            SirExpr::StdCall {
+                func: StdFn::DivOr,
+                args: vec![wrap_expr, bv.clone(), SirExpr::Int(0)],
+            },
+            av.clone(),
+        );
+        let signed_overflow = bin(
+            BinOp::And,
+            bin(BinOp::Eq, av.clone(), SirExpr::Int(i64::MIN)),
+            bin(BinOp::Eq, bv.clone(), SirExpr::Int(-1)),
+        );
+        let edge_body = Self::if_body(
+            signed_overflow,
+            vec![SirStmt::Assign {
+                slot: result_slot,
+                val: SirExpr::Bool(true),
+            }],
+            vec![SirStmt::Assign {
+                slot: result_slot,
+                val: normal,
+            }],
+        );
+        self.pending_stmts.extend(Self::if_body(
+            bin(BinOp::Ne, bv, SirExpr::Int(0)),
+            edge_body,
+            Vec::new(),
+        ));
+        Ok(ExprOut::simple(
+            SirExpr::Var(result_slot),
+            Type::Bool,
+            None,
+        ))
+    }
+
+    fn lower_floor_runtime(
+        &mut self,
+        name: &str,
+        mut a: ExprOut,
+        mut b: ExprOut,
+        b_start: usize,
+    ) -> Result<ExprOut, Diagnostic> {
+        self.snapshot_ordered_operands(&mut a, &mut b, b_start)?;
+        let bin = Self::binary_sir;
+        let av = a.sir;
+        let bv = b.sir;
+        let result_slot = self.alloc_local_checked("__floor_result".into(), Type::int())?;
+        self.pending_stmts.push(SirStmt::Let {
+            slot: result_slot,
+            init: SirExpr::Int(0),
+        });
+
+        let mut normal_body = Vec::new();
+        if name == "div_floor" {
+            let q_slot = self.alloc_local_checked("__floor_div_q".into(), Type::int())?;
+            let r_slot = self.alloc_local_checked("__floor_div_r".into(), Type::int())?;
+            normal_body.push(SirStmt::Let {
+                slot: q_slot,
+                init: SirExpr::StdCall {
+                    func: StdFn::DivOr,
+                    args: vec![av.clone(), bv.clone(), SirExpr::Int(0)],
+                },
+            });
+            normal_body.push(SirStmt::Let {
+                slot: r_slot,
+                init: SirExpr::StdCall {
+                    func: StdFn::ModOr,
+                    args: vec![av.clone(), bv.clone(), SirExpr::Int(0)],
+                },
+            });
+            normal_body.push(SirStmt::Assign {
+                slot: result_slot,
+                val: SirExpr::Var(q_slot),
+            });
+            let correction = bin(
+                BinOp::And,
+                bin(BinOp::Ne, SirExpr::Var(r_slot), SirExpr::Int(0)),
+                bin(
+                    BinOp::Ne,
+                    bin(BinOp::Lt, SirExpr::Var(r_slot), SirExpr::Int(0)),
+                    bin(BinOp::Lt, bv.clone(), SirExpr::Int(0)),
+                ),
+            );
+            normal_body.extend(Self::if_body(
+                correction,
+                vec![SirStmt::Assign {
+                    slot: result_slot,
+                    val: bin(BinOp::Sub, SirExpr::Var(q_slot), SirExpr::Int(1)),
+                }],
+                Vec::new(),
+            ));
+        } else {
+            let r_slot = self.alloc_local_checked("__floor_mod_r".into(), Type::int())?;
+            normal_body.push(SirStmt::Let {
+                slot: r_slot,
+                init: SirExpr::StdCall {
+                    func: StdFn::ModOr,
+                    args: vec![av.clone(), bv.clone(), SirExpr::Int(0)],
+                },
+            });
+            normal_body.push(SirStmt::Assign {
+                slot: result_slot,
+                val: SirExpr::Var(r_slot),
+            });
+            let correction = bin(
+                BinOp::And,
+                bin(BinOp::Ne, SirExpr::Var(r_slot), SirExpr::Int(0)),
+                bin(
+                    BinOp::Ne,
+                    bin(BinOp::Lt, SirExpr::Var(r_slot), SirExpr::Int(0)),
+                    bin(BinOp::Lt, bv.clone(), SirExpr::Int(0)),
+                ),
+            );
+            normal_body.extend(Self::if_body(
+                correction,
+                vec![SirStmt::Assign {
+                    slot: result_slot,
+                    val: bin(BinOp::Add, SirExpr::Var(r_slot), bv.clone()),
+                }],
+                Vec::new(),
+            ));
+        }
+
+        // The constant path returns zero for a zero divisor.  For MIN / -1
+        // it returns MIN from floor division and zero from floor remainder;
+        // branch around DivOr/ModOr so native code has the same total result.
+        let edge_value = if name == "div_floor" {
+            SirExpr::Int(i64::MIN)
+        } else {
+            SirExpr::Int(0)
+        };
+        let signed_overflow = bin(
+            BinOp::And,
+            bin(BinOp::Eq, av.clone(), SirExpr::Int(i64::MIN)),
+            bin(BinOp::Eq, bv.clone(), SirExpr::Int(-1)),
+        );
+        let edge_body = Self::if_body(
+            signed_overflow,
+            vec![SirStmt::Assign {
+                slot: result_slot,
+                val: edge_value,
+            }],
+            normal_body,
+        );
+        self.pending_stmts.extend(Self::if_body(
+            bin(BinOp::Ne, bv, SirExpr::Int(0)),
+            edge_body,
+            Vec::new(),
+        ));
+        Ok(ExprOut::simple(
+            SirExpr::Var(result_slot),
+            Type::int(),
+            None,
+        ))
     }
 
     // Pending aggregate/SRET effects belong to the RHS evaluation region,
@@ -15629,6 +15934,7 @@ impl SinglePassCompiler {
             "overflow_add" | "overflow_sub" | "overflow_mul" => {
                 let a = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
+                let b_start = self.pending_stmts.len();
                 let b = self.parse_expr()?;
                 if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
                     (&a.comptime, &b.comptime)
@@ -15640,56 +15946,7 @@ impl SinglePassCompiler {
                     };
                     ExprOut::simple(SirExpr::Bool(ov), Type::Bool, Some(ComptimeVal::Bool(ov)))
                 } else {
-                    // Runtime signed overflow predicate: `wrapping != saturating`!
-                    let sat_fn = if name == "overflow_sub" {
-                        StdFn::SaturatingSub
-                    } else {
-                        StdFn::SaturatingAdd
-                    };
-                    let wrap_expr = match name {
-                        "overflow_add" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![a.sir.clone(), b.sir.clone()],
-                        },
-                        "overflow_sub" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![
-                                a.sir.clone(),
-                                SirExpr::StdCall {
-                                    func: StdFn::WrappingMul,
-                                    args: vec![b.sir.clone(), SirExpr::Int(-1)],
-                                },
-                            ],
-                        },
-                        _ => SirExpr::StdCall {
-                            func: StdFn::WrappingMul,
-                            args: vec![a.sir.clone(), b.sir.clone()],
-                        },
-                    };
-                    let rhs_expr = if name == "overflow_mul" {
-                        SirExpr::Binary {
-                            op: BinOp::Ne,
-                            lhs: Box::new(SirExpr::StdCall {
-                                func: StdFn::DivOr,
-                                args: vec![wrap_expr, b.sir, SirExpr::Int(0)],
-                            }),
-                            rhs: Box::new(a.sir),
-                            lhs_iv: Interval::full_i64(),
-                            rhs_iv: Interval::full_i64(),
-                        }
-                    } else {
-                        SirExpr::Binary {
-                            op: BinOp::Ne,
-                            lhs: Box::new(wrap_expr),
-                            rhs: Box::new(SirExpr::StdCall {
-                                func: sat_fn,
-                                args: vec![a.sir, b.sir],
-                            }),
-                            lhs_iv: Interval::full_i64(),
-                            rhs_iv: Interval::full_i64(),
-                        }
-                    };
-                    ExprOut::simple(rhs_expr, Type::Bool, None)
+                    self.lower_overflow_runtime(name, a, b, b_start)?
                 }
             }
             "clamp" => {
@@ -15795,6 +16052,7 @@ impl SinglePassCompiler {
             "div_trunc" | "div_exact" | "div_floor" | "mod_floor" => {
                 let a = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
+                let b_start = self.pending_stmts.len();
                 let b = self.parse_expr()?;
                 if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
                     (&a.comptime, &b.comptime)
@@ -15828,15 +16086,12 @@ impl SinglePassCompiler {
                         Type::Int(Interval::exact(r)),
                         Some(ComptimeVal::Int(r)),
                     )
+                } else if matches!(name, "div_floor" | "mod_floor") {
+                    self.lower_floor_runtime(name, a, b, b_start)?
                 } else {
-                    let sfn = if name == "mod_floor" {
-                        StdFn::ModOr
-                    } else {
-                        StdFn::DivOr
-                    };
                     ExprOut::simple(
                         SirExpr::StdCall {
-                            func: sfn,
+                            func: StdFn::DivOr,
                             args: vec![a.sir, b.sir, SirExpr::Int(0)],
                         },
                         Type::int(),
