@@ -4196,7 +4196,7 @@ fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFun
         S::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term{T::Branch {cond,..}|T::Return(Some(cond))=>exprs.push(cond),_=>{}}},
         S::TailCallSelf {args}=>exprs.extend(args),S::Prefetch {idx,..}=>exprs.push(idx),_=>{},
     }}
-    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}if matches!(e,E::Await{..}){names.insert("__rt_sched_value");}if matches!(e,E::ParReduce{..}){for n in ["__rt_sched_mmap","__rt_sched_fork","__rt_sched_wait","__rt_sched_load","__rt_sched_store","__rt_sched_workers"]{names.insert(n);}}exprs.extend(crate::sir_verify::expr_children(e));}
+    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}if matches!(e,E::Await{..}){names.insert("__rt_sched_value");}if matches!(e,E::ParReduce{..}){for n in ["__rt_sched_mmap","__rt_scope_fork_registered","__rt_scope_wait_exact","__rt_sched_load","__rt_sched_store","__rt_sched_workers"]{names.insert(n);}}exprs.extend(crate::sir_verify::expr_children(e));}
     if stmts.is_empty(){break;}
     }
     names

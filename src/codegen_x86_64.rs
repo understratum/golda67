@@ -83,6 +83,19 @@ struct ParReduceStackSlots {
     init: usize,
 }
 
+// Both parallel emitters use the same private, parent-owned PID table layout.
+// The first 16 qwords are scratch/cached operands (all disp8-accessible), and
+// the following 64 qwords are the bounded PID table. Eighty qwords (640 bytes)
+// preserve 16-byte stack alignment across runtime calls.
+const PAR_MAX_WORKERS: usize = crate::par_threads_x86::PAR_MAX_WORKERS;
+const PAR_TEMP_QWORDS: usize = 16;
+const PAR_TABLE_QWORD: usize = PAR_TEMP_QWORDS;
+const PAR_FRAME_QWORDS: usize = PAR_TEMP_QWORDS + PAR_MAX_WORKERS;
+const PAR_TABLE_BYTE_OFFSET: usize = PAR_TABLE_QWORD * 8;
+const PAR_RECORD_STRIDE: usize = crate::par_threads_x86::PAR_RECORD_STRIDE;
+const PAR_VALID_OFFSET: usize = crate::par_threads_x86::PAR_VALID_OFFSET;
+const PAR_VALID_QWORD: u64 = crate::par_threads_x86::PAR_VALID_QWORD;
+
 pub struct CodegenX86_64 {
     diagnostic: bool,
     target: TargetOs,
@@ -812,7 +825,7 @@ impl CodegenX86_64 {
             // Parallel loops/reductions use deterministic serial lowering on
             // targets without Linux fork/shared-mmap. Direct uses of these
             // helpers are rejected by the target verifier.
-            for name in ["__rt_sched_mmap", "__rt_sched_fork", "__rt_sched_wait", "__rt_sched_load", "__rt_sched_store", "__rt_sched_workers"] { names.remove(name); }
+            for name in ["__rt_sched_mmap", "__rt_sched_fork", "__rt_sched_wait", "__rt_sched_load", "__rt_sched_store", "__rt_sched_workers", "__rt_scope_fork_registered", "__rt_scope_wait_exact"] { names.remove(name); }
         }
         if self.target == TargetOs::WindowsX86_64 {
             for name in ["__rt_host_open","__rt_host_write","__rt_host_close","__rt_host_seek","__rt_host_rename_new"] {
@@ -6568,6 +6581,237 @@ impl CodegenX86_64 {
         }
     }
 
+    /// `lea rdi, [rsp + byte_offset]`. The PID table starts beyond the
+    /// disp8 scratch area, so this helper deliberately uses disp32 there.
+    fn emit_lea_rdi_rsp_byte(&mut self, byte_offset: usize) {
+        let disp = i32::try_from(byte_offset).expect("parallel stack displacement exceeds i32");
+        if byte_offset <= 127 {
+            self.emit(&[0x48, 0x8D, 0x7C, 0x24, byte_offset as u8]);
+        } else {
+            self.emit(&[0x48, 0x8D, 0xBC, 0x24]);
+            self.emit(&disp.to_le_bytes());
+        }
+    }
+
+    /// With `rax = worker index`, form `rdi = &pid_table[index]`.
+    fn emit_par_pid_ptr(&mut self) {
+        self.emit_lea_rdi_rsp_byte(PAR_TABLE_BYTE_OFFSET);
+        self.emit(&[0x48, 0x8D, 0x3C, 0xC7]); // lea rdi, [rdi + rax*8]
+    }
+
+    /// Zero the complete private PID table before the first fork.
+    fn emit_par_zero_pid_table(&mut self) {
+        self.emit_lea_rdi_rsp_byte(PAR_TABLE_BYTE_OFFSET);
+        self.emit(&[0x31, 0xC0]); // xor eax, eax
+        self.emit(&[0xB9, PAR_MAX_WORKERS as u8, 0, 0, 0]); // mov ecx, 64
+        self.emit(&[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosq
+        self.emit(&[0x0F, 0xAE, 0xF0]); // mfence: zeroed PID table precedes fork
+    }
+
+    /// Form `rdi = BASE + worker_index * PAR_RECORD_STRIDE` for the worker
+    /// index in `rax`. The mapping is page-aligned and records are 16 bytes,
+    /// so both the payload and its following validity qword are aligned.
+    fn emit_par_record_ptr(&mut self, base_slot: usize) {
+        self.emit(&[0x48, 0xC7, 0xC1, PAR_RECORD_STRIDE as u8, 0, 0, 0]);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx
+        self.emit_add_rax_rsp(base_slot);
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+    }
+
+    /// Form the aligned validity-qword address for the worker index in `rax`.
+    fn emit_par_valid_ptr(&mut self, base_slot: usize) {
+        self.emit_par_record_ptr(base_slot);
+        self.emit(&[0x48, 0x83, 0xC7, PAR_VALID_OFFSET as u8]);
+    }
+
+    /// Explicitly zero both qwords of every shared record before the first
+    /// fork. Anonymous mmap is zero-filled already, but doing this here makes
+    /// the publication protocol independent of that implementation detail.
+    fn emit_par_zero_records(&mut self, base_slot: usize, n_slot: usize) {
+        self.emit_load_rax_rsp(n_slot);
+        self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (N)
+        self.emit(&[0x48, 0x01, 0xC9]); // add rcx, rcx (2*N qwords)
+        self.emit_load_rax_rsp(base_slot);
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit(&[0x31, 0xC0, 0xFC, 0xF3, 0x48, 0xAB]); // rep stosq
+        self.emit(&[0x0F, 0xAE, 0xF0]); // mfence: zeroed records precede fork
+    }
+
+    /// Store a parent-only completion state in `pid_table[i]`. After a join,
+    /// 1 means a clean exit with a valid marker, -1 means a lost chunk, and
+    /// the original zero means that no child was spawned for the chunk.
+    fn emit_par_set_pid_status(&mut self, i_slot: usize, scratch_slot: usize, value: i64) {
+        self.emit_mov_rax_imm(value);
+        self.emit_store_rax_rsp(scratch_slot);
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_par_pid_ptr();
+        self.emit_load_rax_rsp(scratch_slot);
+        self.emit(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+    }
+
+    /// Compute `[cs, ce)` for worker `i` from cached parallel parameters. No
+    /// source expression is evaluated here, including during serial recovery.
+    fn emit_par_chunk_bounds(
+        &mut self,
+        i_slot: usize,
+        chunk_slot: usize,
+        len_slot: usize,
+        start_slot: usize,
+        cs_slot: usize,
+        ce_slot: usize,
+    ) {
+        // cs = start + min(i * chunk, LEN).
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_mov_rcx_rsp(chunk_slot);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx
+        self.emit_mov_rcx_rsp(len_slot);
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]); // cmova rax, rcx
+        self.emit_add_rax_rsp(start_slot);
+        self.emit_store_rax_rsp(cs_slot);
+
+        // ce = start + min((i + 1) * chunk, LEN). A carry in the
+        // unsigned product selects LEN, avoiding an overflowing product.
+        self.emit_load_rax_rsp(i_slot);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]);
+        self.emit_mov_rcx_rsp(chunk_slot);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx
+        self.emit(&[0x0F, 0x82]); // jc use_len
+        let ce_use_len = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_mov_rcx_rsp(len_slot);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]); // cmova rax, rcx
+        self.emit_add_rax_rsp(start_slot);
+        self.emit_store_rax_rsp(ce_slot);
+        let ce_done = self.emit_jmp_placeholder();
+        let use_len = self.code.len();
+        self.patch_rel32(ce_use_len, use_len);
+        self.emit_load_rax_rsp(len_slot);
+        self.emit_add_rax_rsp(start_slot);
+        self.emit_store_rax_rsp(ce_slot);
+        let ce_ready = self.code.len();
+        self.patch_rel32(ce_done, ce_ready);
+    }
+
+    /// Join each recorded child by its exact PID and classify its shared
+    /// record. The helper retries EINTR inside `__rt_scope_wait_exact`; each
+    /// recorded PID is passed to wait4 once logically, never with pid -1.
+    ///
+    /// Only a successful exact wait with WIFEXITED, exit status zero, and
+    /// `marker == PAR_VALID_QWORD` is genuine. Every other outcome marks the
+    /// chunk lost. In particular, a wait error does not authorize a marker
+    /// read. The parent-only table then drives serial recovery without
+    /// re-evaluating cached operands or combining a lost child's payload.
+    fn emit_par_join_recorded(
+        &mut self,
+        n_slot: usize,
+        i_slot: usize,
+        status_slot: usize,
+        base_slot: usize,
+    ) {
+        let mut advance = Vec::new();
+        let mut lost = Vec::new();
+        let mut exited = Vec::new();
+        let mut join_done = Vec::new();
+        macro_rules! jcc {
+            ($op:expr, $to:expr) => {{
+                self.emit($op);
+                $to.push(self.code.len());
+                self.emit(&[0, 0, 0, 0]);
+            }};
+        }
+        macro_rules! jmp {
+            ($to:expr) => {{
+                let p = self.emit_jmp_placeholder();
+                $to.push(p);
+            }};
+        }
+
+        self.emit(&[0x31, 0xC0]); // i = 0
+        self.emit_store_rax_rsp(i_slot);
+        let loop_pos = self.code.len();
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_mov_rcx_rsp(n_slot);
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        jcc!(&[0x0F, 0x8D], join_done); // jge join_done
+
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_par_pid_ptr();
+        self.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] (recorded PID)
+        self.emit(&[0x48, 0x85, 0xC0]);
+        jcc!(&[0x0F, 0x84], advance); // unspawned chunk
+        self.emit(&[0x48, 0x83, 0xF8, 0x01]);
+        jcc!(&[0x0F, 0x8C], lost); // invalid recorded PID
+        self.emit(&[0x48, 0x81, 0xF8, 0xFF, 0xFF, 0xFF, 0x7F]);
+        jcc!(&[0x0F, 0x8F], lost);
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+
+        // wait4(exact_pid) is the happens-before edge for the shared record:
+        // the child's payload store precedes its valid store, and only after
+        // this exact wait may the parent read that validity qword.
+        self.emit_call_rt("__rt_scope_wait_exact");
+        self.emit_store_rax_rsp(status_slot);
+        self.emit(&[0x48, 0x85, 0xC0]);
+        jcc!(&[0x0F, 0x88], lost); // wait error: lost chunk, no marker read
+        self.emit(&[0x48, 0x3D, 0xFF, 0xFF, 0, 0]);
+        jcc!(&[0x0F, 0x87], lost); // malformed wide status
+
+        // Linux wait status: WIFEXITED is (status & 0x7f) == 0. All
+        // signaled, stopped, continued, and malformed statuses are lost.
+        self.emit(&[0x89, 0xC1]); // mov ecx, eax
+        self.emit(&[0x83, 0xE1, 0x7F]);
+        self.emit(&[0x85, 0xC9]);
+        jcc!(&[0x0F, 0x84], exited);
+        jmp!(lost);
+
+        let exited_pos = self.code.len();
+        for p in exited { self.patch_rel32(p, exited_pos); }
+        // The low status byte must be zero for a genuine exited child, and
+        // the exit code itself must be zero. No marker read occurs on either
+        // failing branch.
+        self.emit(&[0x89, 0xC1]); // mov ecx, eax
+        self.emit(&[0x81, 0xE1, 0xFF, 0, 0, 0]);
+        jcc!(&[0x0F, 0x85], lost);
+        self.emit(&[0x89, 0xC2]); // mov edx, eax
+        self.emit(&[0xC1, 0xEA, 0x08]); // shr edx, 8
+        self.emit(&[0x85, 0xD2]);
+        jcc!(&[0x0F, 0x85], lost); // nonzero exit
+
+        // This is the sole marker read in the join. It is dominated by the
+        // successful exact wait above, establishing happens-before through
+        // wait4 for the child's complete payload and aligned valid store.
+        self.emit(&[0x0F, 0xAE, 0xF0]); // mfence before the shared read
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_par_valid_ptr(base_slot);
+        self.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] (validity)
+        self.emit_mov_rcx_imm(PAR_VALID_QWORD as i64);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        jcc!(&[0x0F, 0x85], lost); // missing or invalid marker
+        self.emit_par_set_pid_status(i_slot, status_slot, 1);
+        jmp!(advance);
+
+        let lost_pos = self.code.len();
+        for p in lost { self.patch_rel32(p, lost_pos); }
+        self.emit_par_set_pid_status(i_slot, status_slot, -1);
+
+        let advance_pos = self.code.len();
+        for p in advance { self.patch_rel32(p, advance_pos); }
+        self.emit_load_rax_rsp(i_slot);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // i++
+        self.emit_store_rax_rsp(i_slot);
+        self.emit_load_rax_rsp(i_slot);
+        self.emit_mov_rcx_rsp(n_slot);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x0F, 0x82]); // jb loop_pos
+        let back = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.patch_rel32(back, loop_pos);
+
+        let done_pos = self.code.len();
+        for p in join_done { self.patch_rel32(p, done_pos); }
+    }
+
     /// Deterministic multi-core `par_for` (Phase-6b). Each worker is a forked
     /// process running a fixed, index-partitioned chunk of the loop body. The
     /// body is pure (no shared mutable state, no I/O — enforced by the
@@ -6716,12 +6960,9 @@ impl CodegenX86_64 {
         self.emit(&[0x48, 0x83, 0xC4, (PF_FRAME * 8) as u8]); // add rsp, 64
     }
 
-    /// Deterministic multi-core `par_reduce` (Phase-6b). Each worker is a
-    /// forked process computing a fixed, index-partitioned chunk into a shared
-    /// anonymous mapping; the parent reaps all workers with `wait4` and
-    /// combines the partials in a fixed order. The result is identical
-    /// regardless of worker count or kernel scheduling. Falls back to the
-    /// serial loop if the shared mapping cannot be created.
+    /// Deterministic multi-core `par_reduce` with exact-PID recovery. The
+    /// shared mapping contains interleaved `(payload, valid)` qword records;
+    /// see `par_threads_x86.rs` for the layout and publication constant.
     fn emit_fork_par_reduce(
         &mut self,
         iter_slot: usize,
@@ -6733,30 +6974,23 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
-        // Stack-frame slot offsets (qwords) for the fork-based reduction. The
-        // frame is allocated with `sub rsp, P6_FRAME*8` and restored with
-        // `add rsp, P6_FRAME*8` on both the parallel and serial-fallback paths.
-        const P6_N: usize = 0; // worker count
-        const P6_BASE: usize = 1; // shared mmap base pointer
-        const P6_LEN: usize = 2; // range length (end - start)
-        const P6_INIT: usize = 3; // reduction init value
-        const P6_I: usize = 4; // worker index / loop counter
-        const P6_CS: usize = 5; // chunk start (this worker)
-        const P6_CE: usize = 6; // chunk end (this worker)
-        const P6_OFF: usize = 7; // store offset (i * 8)
-        const P6_ACC: usize = 8; // accumulator (child loop + parent combine)
-        const P6_CHUNK: usize = 9; // chunk size = ceil(LEN / N)
-        const P6_START: usize = 10; // absolute range start (body sees start + local index)
-        const P6_END: usize = 11; // cached source end, also used by fallback
-        const P6_FRAME: usize = 12; // 12 qwords = 96 bytes (16-byte aligned)
+        const P6_N: usize = 0;
+        const P6_BASE: usize = 1;
+        const P6_LEN: usize = 2;
+        const P6_INIT: usize = 3;
+        const P6_I: usize = 4;
+        const P6_CS: usize = 5;
+        const P6_CE: usize = 6;
+        const P6_OFF: usize = 7; // byte offset = worker index * 16
+        const P6_ACC: usize = 8;
+        const P6_CHUNK: usize = 9;
+        const P6_START: usize = 10;
+        const P6_END: usize = 11;
+        const P6_STATUS: usize = 12;
 
-        // Frame for all temporaries. rsp stays 16-byte aligned across the
-        // call_rt invocations below (we only touch [rsp + off], never push).
-        self.emit_sub_rsp_bytes(P6_FRAME * 8);
-
-        // Source operands are evaluated once, in their specified order.  The
-        // cached values, rather than the expressions, are used by both the
-        // fork path and the mmap-failure serial fallback below.
+        self.emit_sub_rsp_bytes(PAR_FRAME_QWORDS * 8);
+        // Source order and exactly-once evaluation are part of the fallback
+        // contract: start -> end -> init, including mmap/fork/join recovery.
         self.emit_expr(start, func, name_to_idx);
         self.emit_store_rax_rsp(P6_START);
         self.emit_expr(end, func, name_to_idx);
@@ -6764,97 +6998,147 @@ impl CodegenX86_64 {
         self.emit_expr(init, func, name_to_idx);
         self.emit_store_rax_rsp(P6_INIT);
 
-        // N = workers(); clamp to >= 1: if N <= 0 then N = 1.
-        self.emit_call_rt("__rt_sched_workers"); // rax = N
-        self.emit(&[0x48, 0xC7, 0xC1, 0x01, 0, 0, 0]); // mov rcx, 1  (ModRM C1: reg=/0, rm=rcx)
-        self.emit(&[0x48, 0x0F, 0x4E, 0xC1]); // cmovle rax, rcx  (N <= 0 -> 1)
-        self.emit_store_rax_rsp(P6_N);
-
-        // Empty and reversed ranges go directly to the cached serial loop.
-        // Besides avoiding a pointless fork/mmap, this keeps chunk division
-        // away from a non-positive length.
+        let mut serial_jumps = Vec::new();
         self.emit_load_rax_rsp(P6_START);
         self.emit_cmp_rax_rsp(P6_END);
-        self.emit(&[0x0F, 0x8D]); // jge serial_fallback
-        let jge_empty = self.code.len();
+        self.emit(&[0x0F, 0x8D]); // jge serial (empty/reversed)
+        serial_jumps.push(self.code.len());
         self.emit(&[0, 0, 0, 0]);
 
-        // LEN = cached end - cached start; also retain start so each worker
-        // can compute its absolute chunk bounds.
         self.emit_load_rax_rsp(P6_END);
-        self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+        self.emit(&[0x48, 0x89, 0xC2]);
         self.emit_load_rax_rsp(P6_START);
-        self.emit(&[0x48, 0x2B, 0xD0]); // sub rdx, rax  (rdx = end - start)
-        self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        self.emit(&[0x48, 0x2B, 0xD0]);
+        self.emit(&[0x48, 0x89, 0xD0]);
         self.emit_store_rax_rsp(P6_LEN);
-
-        // BASE = mmap(N * 8). On failure (BASE < 0), fall back to serial.
-        // rdi = N * 8 (N is small, so the product fits comfortably in 64 bits).
-        self.emit_load_rax_rsp(P6_N); // rax = N
-        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
-        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx  (rax = N*8)
-        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-        self.emit_call_rt("__rt_sched_mmap"); // rax = BASE | -1
-        self.emit_store_rax_rsp(P6_BASE);
-        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-        self.emit(&[0x0F, 0x88]); // js serial_fallback (rel32; signed: BASE < 0)
-        let js_serial = self.code.len();
+        self.emit(&[0x48, 0x85, 0xC0]);
+        self.emit(&[0x0F, 0x8E]); // jle serial (wrapped length)
+        serial_jumps.push(self.code.len());
         self.emit(&[0, 0, 0, 0]);
 
-        // chunk = ceil(LEN / N) = (LEN + N - 1) / N.
-        self.emit_load_rax_rsp(P6_LEN); // rax = LEN
-        self.emit_add_rax_rsp(P6_N); // rax = LEN + N
-        self.emit(&[0x48, 0x83, 0xE8, 0x01]); // sub rax, 1
-        self.emit(&[0x31, 0xD2]); // xor edx, edx (positive dividend)
-        self.emit_mov_rcx_rsp(P6_N); // rcx = N
-        self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx (64-bit; rax = chunk)
-        self.emit_store_rax_rsp(P6_CHUNK);
+        self.emit_call_rt("__rt_sched_workers");
+        // cmov does not set flags; compare immediately before each move.
+        self.emit(&[0x48, 0xC7, 0xC1, 0x01, 0, 0, 0]);
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx (rax <= 1)
+        self.emit(&[0x48, 0x0F, 0x4E, 0xC1]); // cmovle rax, rcx
+        self.emit(&[0x48, 0xC7, 0xC1, PAR_MAX_WORKERS as u8, 0, 0, 0]);
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx (rax > 64)
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]); // cmova rax, rcx
+        self.emit_store_rax_rsp(P6_N);
+        self.emit_load_rax_rsp(P6_N);
+        self.emit_mov_rcx_rsp(P6_LEN);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]); // cap N to LEN
+        self.emit_store_rax_rsp(P6_N);
 
-        // i = 0.
-        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        // Overflow-safe ceil(LEN / N).
+        self.emit_load_rax_rsp(P6_LEN);
+        self.emit(&[0x31, 0xD2]);
+        self.emit_mov_rcx_rsp(P6_N);
+        self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx
+        self.emit_store_rax_rsp(P6_CHUNK);
+        self.emit(&[0x48, 0x85, 0xD2]);
+        self.emit(&[0x0F, 0x84]); // jz no_remainder
+        let no_remainder = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_load_rax_rsp(P6_CHUNK);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]);
+        self.emit_store_rax_rsp(P6_CHUNK);
+        let after_chunk = self.code.len();
+        self.patch_rel32(no_remainder, after_chunk);
+
+        // One record per worker: payload qword followed by its aligned valid
+        // qword. mmap failure needs no child cleanup and uses cached operands.
+        self.emit_load_rax_rsp(P6_N);
+        self.emit(&[0x48, 0xC7, 0xC1, PAR_RECORD_STRIDE as u8, 0, 0, 0]);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (N * 16)
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit_call_rt("__rt_sched_mmap");
+        self.emit_store_rax_rsp(P6_BASE);
+        self.emit(&[0x48, 0x85, 0xC0]);
+        self.emit(&[0x0F, 0x88]); // js serial
+        serial_jumps.push(self.code.len());
+        self.emit(&[0, 0, 0, 0]);
+
+        // Zero both qwords in every shared record and the private PID table
+        // before the first fork. The table is never shared with a child.
+        self.emit_par_zero_records(P6_BASE, P6_N);
+        self.emit_par_zero_pid_table();
+        self.emit(&[0x31, 0xC0]);
         self.emit_store_rax_rsp(P6_I);
 
-        // ---- fork loop ----
         let fork_loop = self.code.len();
-        // cs = start + i * chunk  (absolute index)
+        // cs = start + min(i * chunk, LEN).
         self.emit_load_rax_rsp(P6_I);
         self.emit_mov_rcx_rsp(P6_CHUNK);
-        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*chunk)
-        self.emit_add_rax_rsp(P6_START); // rax = start + i*chunk
+        self.emit(&[0x48, 0xF7, 0xE1]);
+        self.emit_mov_rcx_rsp(P6_LEN);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]);
+        self.emit_add_rax_rsp(P6_START);
         self.emit_store_rax_rsp(P6_CS);
-        // ce = start + min((i+1)*chunk, LEN)  (absolute index)
+        // ce = start + min((i + 1) * chunk, LEN), with carry clamping.
         self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]);
         self.emit_mov_rcx_rsp(P6_CHUNK);
-        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = (i+1)*chunk)
-        self.emit_load_rax_rsp(P6_LEN); // rdx? need rax vs LEN. Use rdx = LEN.
-        // mov rdx, [rsp+LEN]; cmp rax, rdx; cmovae rax, rdx
-        self.emit(&[0x48, 0x8B, 0x54, 0x24, (P6_LEN * 8) as u8]); // mov rdx, [rsp+LEN]
-        self.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
-        self.emit(&[0x48, 0x0F, 0x43, 0xC2]); // cmovae rax, rdx (min: local ce)
-        self.emit_add_rax_rsp(P6_START); // rax = start + min(...)  (absolute ce)
+        self.emit(&[0x48, 0xF7, 0xE1]);
+        self.emit(&[0x0F, 0x82]); // jc use_len
+        let ce_use_len = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_mov_rcx_rsp(P6_LEN);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x48, 0x0F, 0x47, 0xC1]);
+        self.emit_add_rax_rsp(P6_START);
         self.emit_store_rax_rsp(P6_CE);
-        // off = i * 8
+        let ce_done = self.emit_jmp_placeholder();
+        let use_len = self.code.len();
+        self.patch_rel32(ce_use_len, use_len);
+        self.emit_load_rax_rsp(P6_LEN);
+        self.emit_add_rax_rsp(P6_START);
+        self.emit_store_rax_rsp(P6_CE);
+        let ce_ready = self.code.len();
+        self.patch_rel32(ce_done, ce_ready);
         self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
-        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*8)
+        self.emit(&[0x48, 0xC7, 0xC1, PAR_RECORD_STRIDE as u8, 0, 0, 0]);
+        self.emit(&[0x48, 0xF7, 0xE1]);
         self.emit_store_rax_rsp(P6_OFF);
 
-        // fork()
-        self.emit_call_rt("__rt_sched_fork"); // rax = pid | 0
-        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-        // jne parent_next — fork returned non-zero (parent). Must be a
-        // *conditional rel32* jump (0F 85), not a short jump (0x75), or the
-        // 3 leftover placeholder bytes desync the instruction stream.
-        self.emit(&[0x0F, 0x85]);
-        let jnz_parent = self.code.len();
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_par_pid_ptr();
+        self.emit_call_rt("__rt_scope_fork_registered");
+        self.emit(&[0x48, 0x85, 0xC0]);
+        self.emit(&[0x0F, 0x84]); // jz child
+        let child_jump = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x0F, 0x88]); // js fork_error
+        let fork_error_jump = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_store_rax_rsp(P6_STATUS);
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_par_pid_ptr();
+        self.emit(&[0x48, 0x8B, 0x07]);
+        self.emit_cmp_rax_rsp(P6_STATUS);
+        self.emit(&[0x0F, 0x85]); // jne record_failure
+        let record_failure_jump = self.code.len();
         self.emit(&[0, 0, 0, 0]);
 
-        // ---- child body ----
-        // Each partial starts at the operator identity.  The parent starts
-        // with INIT during the fixed-order combine, so INIT is used once in
-        // the mathematical fold rather than once per worker plus once in the
-        // parent.
+        // Parent advances only after the exact PID record has been confirmed.
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]);
+        self.emit_store_rax_rsp(P6_I);
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_mov_rcx_rsp(P6_N);
+        self.emit(&[0x48, 0x39, 0xC8]);
+        self.emit(&[0x0F, 0x82]); // jb fork_loop
+        let parent_more = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.patch_rel32(parent_more, fork_loop);
+        let parent_join = self.emit_jmp_placeholder();
+
+        // Child computes a complete private accumulator, then publishes one
+        // payload qword followed by one aligned valid-marker qword.
+        let child_pos = self.code.len();
+        self.patch_rel32(child_jump, child_pos);
         let identity = match op {
             ReduceOp::Add | ReduceOp::BitXor | ReduceOp::BitOr => 0,
             ReduceOp::Mul => 1,
@@ -6864,131 +7148,124 @@ impl CodegenX86_64 {
         };
         self.emit_mov_rax_imm(identity);
         self.emit_store_rax_rsp(P6_ACC);
-        // iter_slot = cs
         self.emit_load_rax_rsp(P6_CS);
         self.store_rax_slot(iter_slot);
-        // reduce loop over [cs, ce)
         let child_loop = self.code.len();
-        self.load_rax_slot(iter_slot); // rax = k
-        self.emit_cmp_rax_rsp(P6_CE); // cmp rax, [rsp+CE]
+        self.load_rax_slot(iter_slot);
+        self.emit_cmp_rax_rsp(P6_CE);
         self.emit(&[0x0F, 0x8D]); // jge child_done
-        let jge_child = self.code.len();
+        let child_done_jump = self.code.len();
         self.emit(&[0, 0, 0, 0]);
-        self.emit_expr(body_expr, func, name_to_idx); // rax = body(k)
-        self.emit_mov_rcx_rsp(P6_ACC); // rcx = acc
-        self.emit_op_combine(op); // rcx = op(acc, body)
+        self.emit_expr(body_expr, func, name_to_idx);
+        self.emit_mov_rcx_rsp(P6_ACC);
+        self.emit_op_combine(op);
         self.emit_store_rcx_rsp(P6_ACC);
         self.inc_slot(iter_slot);
-        let jmp_child = self.emit_jmp_placeholder(); // jmp child_loop
+        let child_back = self.emit_jmp_placeholder();
+        self.patch_rel32(child_back, child_loop);
         let child_done = self.code.len();
-        self.patch_rel32(jmp_child, child_loop);
-        self.patch_rel32(jge_child, child_done);
-        // store(BASE + off, ACC)
+        self.patch_rel32(child_done_jump, child_done);
+        // payload = BASE + worker_index * 16
         self.emit_load_rax_rsp(P6_BASE);
-        self.emit_add_rax_rsp(P6_OFF); // rax = BASE + off
+        self.emit_add_rax_rsp(P6_OFF);
         self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-        self.emit_load_rax_rsp(P6_ACC); // rax = acc
+        self.emit_load_rax_rsp(P6_ACC);
         self.emit_call_rt("__rt_sched_store");
-        // exit(0)
-        self.emit(&[0x48, 0x31, 0xFF]); // xor rdi, rdi
+        // valid = BASE + worker_index * 16 + 8; one aligned qword store.
+        self.emit_load_rax_rsp(P6_BASE);
+        self.emit_add_rax_rsp(P6_OFF);
+        self.emit(&[0x48, 0x83, 0xC0, PAR_VALID_OFFSET as u8]);
+        self.emit(&[0x48, 0x89, 0xC7]);
+        self.emit(&[0x0F, 0xAE, 0xF0]); // mfence: payload precedes valid
+        self.emit(&[0x48, 0xC7, 0x07, PAR_VALID_QWORD as u8, 0, 0, 0]);
+        self.emit(&[0x48, 0x31, 0xFF]); // exit(0)
         self.emit_call_rt("__rt_exit");
-        // ---- parent continues ----
-        let parent_next = self.code.len();
-        self.patch_rel32(jnz_parent, parent_next);
-        // i++
-        self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
-        self.emit_store_rax_rsp(P6_I);
-        // cmp i, N; jb fork_loop
-        self.emit_load_rax_rsp(P6_I);
-        self.emit_mov_rcx_rsp(P6_N); // rcx = N
-        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
-        self.emit(&[0x0F, 0x82]); // jb fork_loop
-        let jb_fork = self.code.len();
-        self.emit(&[0, 0, 0, 0]);
-        self.patch_rel32(jb_fork, fork_loop);
+        self.emit(&[0x0F, 0x0B]);
 
-        // ---- wait for all N workers (deterministic join barrier) ----
-        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
-        self.emit_store_rax_rsp(P6_I);
-        let wait_loop = self.code.len();
-        self.emit_load_rax_rsp(P6_I);
-        self.emit_mov_rcx_rsp(P6_N); // rcx = N
-        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
-        self.emit(&[0x0F, 0x8D]); // jge after_wait
-        let jge_wait = self.code.len();
-        self.emit(&[0, 0, 0, 0]);
-        self.emit_call_rt("__rt_sched_wait"); // reap one child
-        self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
-        self.emit_store_rax_rsp(P6_I);
-        let jmp_wait = self.emit_jmp_placeholder(); // jmp wait_loop
-        let after_wait = self.code.len();
-        self.patch_rel32(jge_wait, after_wait);
-        self.patch_rel32(jmp_wait, wait_loop);
+        // A failed fork leaves this slot empty. Join all earlier recorded
+        // children; the combine loop below serially covers this and every
+        // later unspawned chunk without evaluating the cached operands again.
+        let join_pos = self.code.len();
+        self.patch_rel32(parent_join, join_pos);
+        self.patch_rel32(fork_error_jump, join_pos);
+        self.patch_rel32(record_failure_jump, join_pos);
+        self.emit_par_join_recorded(P6_N, P6_I, P6_STATUS, P6_BASE);
 
-        // ---- combine partials in fixed order ----
-        // acc = INIT
+        // Fold INIT once, then visit chunks in source order. A genuine record
+        // contributes only its published payload. A lost or unspawned chunk is
+        // recomputed serially directly into the current accumulator; its old
+        // payload is never read or combined.
         self.emit_load_rax_rsp(P6_INIT);
         self.emit_store_rax_rsp(P6_ACC);
-        // i = 0
-        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit(&[0x31, 0xC0]);
         self.emit_store_rax_rsp(P6_I);
         let combine_loop = self.code.len();
         self.emit_load_rax_rsp(P6_I);
-        self.emit_mov_rcx_rsp(P6_N); // rcx = N
-        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit_mov_rcx_rsp(P6_N);
+        self.emit(&[0x48, 0x39, 0xC8]);
         self.emit(&[0x0F, 0x8D]); // jge combine_done
-        let jge_combine = self.code.len();
+        let combine_done_jump = self.code.len();
         self.emit(&[0, 0, 0, 0]);
-        // addr = BASE + i*8
+        self.emit_par_chunk_bounds(P6_I, P6_CHUNK, P6_LEN, P6_START, P6_CS, P6_CE);
         self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
-        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*8)
-        self.emit_add_rax_rsp(P6_BASE); // rax = BASE + i*8
-        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-        self.emit_call_rt("__rt_sched_load"); // rax = partial
-        self.emit_mov_rcx_rsp(P6_ACC); // rcx = acc
-        self.emit_op_combine(op); // rcx = op(acc, partial)
+        self.emit_par_pid_ptr();
+        self.emit(&[0x48, 0x8B, 0x07]); // parent-only completion state
+        self.emit(&[0x48, 0x83, 0xF8, 0x01]);
+        self.emit(&[0x0F, 0x85]); // jne recover_chunk
+        let recover_chunk_jump = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        // Genuine partial: load only the payload validated by the exact join.
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_par_record_ptr(P6_BASE);
+        self.emit_call_rt("__rt_sched_load");
+        self.emit_mov_rcx_rsp(P6_ACC);
+        self.emit_op_combine(op);
         self.emit_store_rcx_rsp(P6_ACC);
-        // i++
-        self.emit_load_rax_rsp(P6_I);
-        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
-        self.emit_store_rax_rsp(P6_I);
-        let jmp_combine = self.emit_jmp_placeholder(); // jmp combine_loop
-        let combine_done = self.code.len();
-        self.patch_rel32(jge_combine, combine_done);
-        self.patch_rel32(jmp_combine, combine_loop);
-        // final acc -> rax
-        self.emit_load_rax_rsp(P6_ACC);
+        let valid_combined = self.emit_jmp_placeholder();
 
-        let done = self.code.len();
-        let jmp_done = self.emit_jmp_placeholder(); // jmp done
-        self.patch_rel32(jmp_done, done);
-
-        // ---- serial fallback (mmap failed) ----
-        let serial_fallback = self.code.len();
-        self.patch_rel32(js_serial, serial_fallback);
-        self.patch_rel32(jge_empty, serial_fallback);
+        let recover_chunk = self.code.len();
+        self.patch_rel32(recover_chunk_jump, recover_chunk);
+        // Reuse the cached serial reducer with CS/CE as the range and the
+        // current accumulator as INIT. It folds each recovered element straight
+        // into P6_ACC and returns that accumulator in rax.
         self.emit_serial_par_reduce_cached(
             iter_slot,
             op,
             body_expr,
-            ParReduceStackSlots {
-                start: P6_START,
-                end: P6_END,
-                init: P6_INIT,
-            },
+            ParReduceStackSlots { start: P6_CS, end: P6_CE, init: P6_ACC },
             func,
             name_to_idx,
         );
-        // The cached serial loop leaves rax = acc and restores its own two
-        // temporary pushes; the enclosing P6 frame remains until the epilogue.
+        self.emit_store_rax_rsp(P6_ACC);
+        let combine_next = self.code.len();
+        self.patch_rel32(valid_combined, combine_next);
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]);
+        self.emit_store_rax_rsp(P6_I);
+        let combine_back = self.emit_jmp_placeholder();
+        self.patch_rel32(combine_back, combine_loop);
+        let combine_done = self.code.len();
+        self.patch_rel32(combine_done_jump, combine_done);
+        self.emit_load_rax_rsp(P6_ACC);
 
-        // ---- done: restore frame ----
-        let done_pos = self.code.len();
-        self.patch_rel32(jmp_done, done_pos);
-        self.emit_add_rsp_bytes(P6_FRAME * 8);
+        // Setup failures (empty range, bad length, or mmap failure) use the
+        // original whole-range serial form. Normal tracked recovery jumps over
+        // this block so it cannot evaluate the source operands a second time.
+        let after_combine = self.emit_jmp_placeholder();
+        let serial = self.code.len();
+        for p in serial_jumps { self.patch_rel32(p, serial); }
+        self.emit_serial_par_reduce_cached(
+            iter_slot,
+            op,
+            body_expr,
+            ParReduceStackSlots { start: P6_START, end: P6_END, init: P6_INIT },
+            func,
+            name_to_idx,
+        );
+        let done = self.code.len();
+        self.patch_rel32(after_combine, done);
+        self.emit_add_rsp_bytes(PAR_FRAME_QWORDS * 8);
     }
 
     /// Phase-6b dispatcher: real multi-core `par_reduce` with serial fallback.
@@ -7024,7 +7301,14 @@ impl CodegenX86_64 {
         // 4-Way Superscalar Unrolled Deterministic Reduction when `op == Add` and `body_expr == arr[i]`!
         if op == ReduceOp::Add {
             if let SirExpr::Index { base_slot, idx, .. } = body_expr {
-                if matches!(idx.as_ref(), SirExpr::Var(s) if *s == iter_slot) {
+                if matches!(idx.as_ref(), SirExpr::Var(s) if *s == iter_slot)
+                    && matches!((start, end, init),
+                        (SirExpr::Int(0), SirExpr::Int(_), SirExpr::Int(0)))
+                {
+                    // The SIMD fast paths only recognize constant bounds and
+                    // init. Keep effectful or nonconstant operands on the
+                    // general cached prologue, which evaluates start -> end ->
+                    // init exactly once before any recovery path.
                     self.emit_superscalar_4way_slice_sum(
                         *base_slot,
                         start,
