@@ -2168,3 +2168,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   перепрогоном гейтов на финальном head; diff — только
   trust.rs + whole_prog.rs; грязное дерево не трогать,
   force-push запрещён.
+- 2026-12-29: агент 3 остановился по STOP-критерию с аудитом
+  точного заряда (draft не коммитился; diff сохранён только
+  в его /tmp). Аудит принят: expr_eq fallback = derived
+  PartialEq (trust.rs:4651/4653/4672 cf_verify_replace),
+  cf_children/remap/subst клоны, legacy wp_apply_substitution/
+  wp_rebuild/inline_in_expr в budgeted-пути — точный позардовый
+  заряд без мирроров невозможен. РЕШЕНИЕ КООРДИНАТОРА (вариант
+  3 в уточнённой форме): полные мирроры и правки общих помощников
+  ОТКЛОНЕНЫ (непропорционально, blast radius expr_eq по всем
+  чекерам); разрешены ДОКАЗУЕМЫЕ per-invocation upper bounds
+  ТОЛЬКО для общих/legacy помощников: входные величины (nodes/
+  deep-size/depth конкретных термов и окон) измеряются в точке
+  вызова, множители проходов выводятся из структуры кода и
+  перечислены в PR по сайтам с proof-обязательствами;
+  глобальные max_function_* формулы и синтетические резервы
+  по-прежнему запрещены. Следствие: Result-API в trust.rs НЕ
+  нужен — bound заряжается в whole_prog ДО вызова legacy
+  checker/inliner; trust.rs в R24.3 не трогаем (sequencing
+  с A4 S24 и A2 B4 снимается, сигналы дам отдельно). Тесты
+  (a) differential, (b) truthful-bound регрессия (бюджет
+  между старой draft-оценкой и новым bound => E0905+rollback,
+  включая растущие replay-окна по событиям), (c) k−1/k/k+1 от
+  замеренного bound-заряда, (d) no-refund/sticky — без
+  изменений. Если аудит покажет сайт, где bound недоказуем
+  с измеряемых величин (сверхлинейный обход без честной
+  формулы) — STOP по этому сайту отдельно.
