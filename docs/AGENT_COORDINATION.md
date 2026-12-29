@@ -2644,3 +2644,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   B4, не трогать; frontend не трогать (#234 закрыт).
   Пины исполнением где формы достижимы на таргете,
   недостижимые — честный emission-уровень/E0902.
+- 2026-12-29: агент 6 backend D4 готов локально
+  (detached /home/user/golda67-backend2, без коммита);
+  спрашивает доставку при фиксированной ветке.
+  РЕШЕНИЕ: стандартная доставка — коммит только в
+  detached worktree, FF-push явным refspec
+  HEAD:arena/cfe3839c-golda67 (remote-tip 6c5a784,
+  предок main 183540e, live-проверено), dirty
+  checkout НЕ сверять и не трогать (204 записи как
+  есть), новая ветка/сессия не нужны; затем PR без
+  merge. Не-FF push ⇒ STOP+отчёт, force запрещён.
