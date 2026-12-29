@@ -814,8 +814,11 @@ impl SinglePassCompiler {
     pub fn compile(self) -> Result<CompiledProgram, Diagnostic> {
         let cpu = self.cpu.clone();
         let tier = self.tier;
+        let budget = self.budget.clone();
         let mut prog = self.compile_unoptimized()?;
-        let _ = crate::tiers::optimize_program_with_tier(&mut prog, tier, &cpu, None)?;
+        let _ = crate::tiers::optimize_program_with_tier_with_budget(
+            &mut prog, tier, &cpu, None, &budget,
+        )?;
         Ok(prog)
     }
 

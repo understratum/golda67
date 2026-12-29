@@ -140,6 +140,29 @@ fn import_budget_error(budget: &InvocationBudget, error: BudgetError) -> String 
         .render(&SourceFile::new(String::new(), String::new()), true)
 }
 
+/// Select the tier entry point according to the public invocation API.  The
+/// budget-free options entry points historically create a default frontend
+/// budget, but must not start charging Phase B merely because that budget is
+/// present.  Only the explicit `*_with_budget` APIs opt into transactional
+/// Phase-B accounting; both modes still share the frontend's budget handle.
+fn optimize_program_for_invocation(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: trust::Policy,
+    budget: &InvocationBudget,
+    budgeted: bool,
+) -> Result<SuperoptReport, Diagnostic> {
+    if budgeted {
+        tiers::optimize_program_with_tier_policy_with_budget(
+            prog, tier, cpu, pgo_weights, policy, budget,
+        )
+    } else {
+        tiers::optimize_program_with_tier_policy(prog, tier, cpu, pgo_weights, policy)
+    }
+}
+
 /// Charge the owned source/path copy made for diagnostic rendering before any
 /// `SourceFile` allocation.  The path display conversion can expand invalid
 /// Unicode to three UTF-8 bytes per input byte, so use that conservative bound
@@ -269,7 +292,7 @@ pub fn compile_source_with_symbols_policy(
     policy: trust::Policy,
 ) -> Result<BuildArtifact, Diagnostic> {
     compile_source_with_symbols_and_budget_policy(
-        src, target, cpu, tier, pgo_weights, emit_symbols, InvocationBudget::new(), policy, false,
+        src, target, cpu, tier, pgo_weights, emit_symbols, InvocationBudget::new(), policy, false, false,
     )
 }
 
@@ -283,7 +306,7 @@ pub fn compile_source_with_symbols_and_budget(
     budget: InvocationBudget,
 ) -> Result<BuildArtifact, Diagnostic> {
     compile_source_with_symbols_and_budget_policy(
-        src, target, cpu, tier, pgo_weights, emit_symbols, budget, trust::Policy::Legacy, false,
+        src, target, cpu, tier, pgo_weights, emit_symbols, budget, trust::Policy::Legacy, false, true,
     )
 }
 
@@ -297,8 +320,10 @@ fn compile_source_with_symbols_and_budget_policy(
     budget: InvocationBudget,
     policy: trust::Policy,
     source_precharged: bool,
+    budgeted: bool,
 ) -> Result<BuildArtifact, Diagnostic> {
     let t0 = Instant::now();
+    let tier_budget = budget.clone();
     let compiler = if source_precharged {
         SinglePassCompiler::with_cpu_and_tier_and_precharged_budget(
             src,
@@ -317,8 +342,8 @@ fn compile_source_with_symbols_and_budget_policy(
         )
     };
     let mut program = compiler.compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier_policy(
-        &mut program, tier, &cpu, pgo_weights, policy,
+    let _ = optimize_program_for_invocation(
+        &mut program, tier, &cpu, pgo_weights, policy, &tier_budget, budgeted,
     )?;
     let revision=verified::VerifiedRevision::new(program)?;
     let verified=revision.borrowed().for_target(target)?;
@@ -349,7 +374,9 @@ pub fn disassemble_source(
     tier: OptTier,
     filter_fn: Option<&str>,
 ) -> Result<String, Diagnostic> {
-    disassemble_source_with_budget(src, cpu, tier, filter_fn, InvocationBudget::new())
+    disassemble_source_with_budget_and_source_charge(
+        src, cpu, tier, filter_fn, InvocationBudget::new(), false, false,
+    )
 }
 
 pub fn disassemble_source_with_budget(
@@ -359,7 +386,7 @@ pub fn disassemble_source_with_budget(
     filter_fn: Option<&str>,
     budget: InvocationBudget,
 ) -> Result<String, Diagnostic> {
-    disassemble_source_with_budget_and_source_charge(src, cpu, tier, filter_fn, budget, false)
+    disassemble_source_with_budget_and_source_charge(src, cpu, tier, filter_fn, budget, false, true)
 }
 
 fn disassemble_source_with_budget_and_source_charge(
@@ -369,7 +396,9 @@ fn disassemble_source_with_budget_and_source_charge(
     filter_fn: Option<&str>,
     budget: InvocationBudget,
     source_precharged: bool,
+    budgeted: bool,
 ) -> Result<String, Diagnostic> {
+    let tier_budget = budget.clone();
     let compiler = if source_precharged {
         SinglePassCompiler::with_cpu_and_tier_and_precharged_budget(
             src,
@@ -389,7 +418,9 @@ fn disassemble_source_with_budget_and_source_charge(
     };
     let mut program = compiler.compile_unoptimized()?;
     sir_verify::verify_program(&program)?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
+    let _ = optimize_program_for_invocation(
+        &mut program, tier, &cpu, None, trust::Policy::Legacy, &tier_budget, budgeted,
+    )?;
     sir_verify::verify_program(&program)?;
     CodegenX86_64::try_disassemble_program(&program, &cpu, filter_fn)
 }
@@ -397,7 +428,7 @@ fn disassemble_source_with_budget_and_source_charge(
 /// Compiles source to `CompiledProgram` SIR at a specific `OptTier` (used by `inspect`, `trust`, and fuzzing).
 pub fn compile_to_sir_with_tier(src: &str, tier: OptTier) -> Result<CompiledProgram, String> {
     compile_to_sir_with_tier_and_budget_policy(
-        src, tier, InvocationBudget::new(), trust::Policy::Legacy,
+        src, tier, InvocationBudget::new(), trust::Policy::Legacy, false,
     )
 }
 
@@ -406,7 +437,7 @@ pub fn compile_to_sir_with_tier_and_budget(
     tier: OptTier,
     budget: InvocationBudget,
 ) -> Result<CompiledProgram, String> {
-    compile_to_sir_with_tier_and_budget_policy(src, tier, budget, trust::Policy::Legacy)
+    compile_to_sir_with_tier_and_budget_policy(src, tier, budget, trust::Policy::Legacy, true)
 }
 
 /// Same as [`compile_to_sir_with_tier`] with an explicit P7 admission policy.
@@ -415,7 +446,7 @@ pub fn compile_to_sir_with_tier_policy(
     tier: OptTier,
     policy: trust::Policy,
 ) -> Result<CompiledProgram, String> {
-    compile_to_sir_with_tier_and_budget_policy(src, tier, InvocationBudget::new(), policy)
+    compile_to_sir_with_tier_and_budget_policy(src, tier, InvocationBudget::new(), policy, false)
 }
 
 fn compile_to_sir_with_tier_and_budget_policy(
@@ -423,6 +454,7 @@ fn compile_to_sir_with_tier_and_budget_policy(
     tier: OptTier,
     budget: InvocationBudget,
     policy: trust::Policy,
+    budgeted: bool,
 ) -> Result<CompiledProgram, String> {
     if let Err(diagnostic) = preflight_source_budget(src, &budget) {
         return Err(diagnostic.render(&SourceFile::new("<sir>".to_string(), ""), false));
@@ -433,6 +465,7 @@ fn compile_to_sir_with_tier_and_budget_policy(
             .render(&SourceFile::new("<sir>".to_string(), ""), false)
     })?;
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
+    let tier_budget = budget.clone();
     let mut prog = SinglePassCompiler::with_cpu_and_tier_and_budget(
         src,
         TargetOs::LinuxX86_64,
@@ -443,9 +476,16 @@ fn compile_to_sir_with_tier_and_budget_policy(
     .compile_unoptimized()
     .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
-    let _ = tiers::optimize_program_with_tier_policy(
-        &mut prog, tier, &CpuFeatures::baseline(), None, policy,
-    ).map_err(|d| d.render(&sf,false))?;
+    let _ = optimize_program_for_invocation(
+        &mut prog,
+        tier,
+        &CpuFeatures::baseline(),
+        None,
+        policy,
+        &tier_budget,
+        budgeted,
+    )
+    .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok(prog)
 }
@@ -465,12 +505,22 @@ pub fn compile_to_sir_with_tier_and_report(
             .render(&SourceFile::new("<sir>".to_string(), ""), false)
     })?;
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
+    let tier_budget = budget.clone();
     let mut prog =
         SinglePassCompiler::with_cpu_and_tier_and_budget(src, TargetOs::LinuxX86_64, cpu.clone(), tier, budget)
             .compile_unoptimized()
             .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
-    let rep = tiers::optimize_program_with_tier(&mut prog, tier, cpu, None).map_err(|d| d.render(&sf,false))?;
+    let rep = optimize_program_for_invocation(
+        &mut prog,
+        tier,
+        cpu,
+        None,
+        trust::Policy::Legacy,
+        &tier_budget,
+        false,
+    )
+    .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok((prog, rep))
 }
@@ -832,6 +882,7 @@ pub fn compile_file_with_options_policy(
         pgo_weights,
         policy,
         InvocationBudget::new_for_imports(),
+        false,
     )
 }
 
@@ -854,6 +905,7 @@ pub fn compile_file_with_options_and_budget(
         pgo_weights,
         trust::Policy::Legacy,
         budget,
+        true,
     )
 }
 
@@ -865,6 +917,7 @@ fn compile_file_with_options_policy_and_budget(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: trust::Policy,
     budget: InvocationBudget,
+    budgeted: bool,
 ) -> Result<BuildArtifact, String> {
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
@@ -874,7 +927,7 @@ fn compile_file_with_options_policy_and_budget(
         .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     compile_source_with_symbols_and_budget_policy(
-        &src, target, cpu, tier, pgo_weights, false, budget, policy, true,
+        &src, target, cpu, tier, pgo_weights, false, budget, policy, true, budgeted,
     )
     .map_err(|d| d.render(&sf, true))
 }
@@ -907,7 +960,7 @@ pub fn compile_file_to_path_with_symbols(
     pgo_weights: Option<&HashMap<String, u64>>,
     emit_symbols: bool,
 ) -> Result<BuildArtifact, String> {
-    compile_file_to_path_with_symbols_and_budget(
+    compile_file_to_path_with_symbols_and_budget_inner(
         input_path,
         output_path,
         target,
@@ -916,6 +969,7 @@ pub fn compile_file_to_path_with_symbols(
         pgo_weights,
         emit_symbols,
         InvocationBudget::new_for_imports(),
+        false,
     )
 }
 
@@ -928,6 +982,30 @@ pub fn compile_file_to_path_with_symbols_and_budget(
     pgo_weights: Option<&HashMap<String, u64>>,
     emit_symbols: bool,
     budget: InvocationBudget,
+) -> Result<BuildArtifact, String> {
+    compile_file_to_path_with_symbols_and_budget_inner(
+        input_path,
+        output_path,
+        target,
+        cpu,
+        tier,
+        pgo_weights,
+        emit_symbols,
+        budget,
+        true,
+    )
+}
+
+fn compile_file_to_path_with_symbols_and_budget_inner(
+    input_path: &Path,
+    output_path: &Path,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    emit_symbols: bool,
+    budget: InvocationBudget,
+    budgeted: bool,
 ) -> Result<BuildArtifact, String> {
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
@@ -946,6 +1024,7 @@ pub fn compile_file_to_path_with_symbols_and_budget(
         budget,
         trust::Policy::Legacy,
         true,
+        budgeted,
     )
     .map_err(|d| d.render(&sf, true))?;
     if let Some(parent) = output_path.parent() {
@@ -974,12 +1053,13 @@ pub fn disassemble_file(
     tier: OptTier,
     filter_fn: Option<&str>,
 ) -> Result<String, String> {
-    disassemble_file_with_budget(
+    disassemble_file_with_budget_inner(
         input_path,
         cpu,
         tier,
         filter_fn,
         InvocationBudget::new_for_imports(),
+        false,
     )
 }
 
@@ -990,6 +1070,17 @@ pub fn disassemble_file_with_budget(
     filter_fn: Option<&str>,
     budget: InvocationBudget,
 ) -> Result<String, String> {
+    disassemble_file_with_budget_inner(input_path, cpu, tier, filter_fn, budget, true)
+}
+
+fn disassemble_file_with_budget_inner(
+    input_path: &Path,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter_fn: Option<&str>,
+    budget: InvocationBudget,
+    budgeted: bool,
+) -> Result<String, String> {
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
@@ -997,8 +1088,10 @@ pub fn disassemble_file_with_budget(
     charge_source_file_clone(&budget, &src, input_path)
         .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
-    disassemble_source_with_budget_and_source_charge(&src, cpu, tier, filter_fn, budget, true)
-        .map_err(|d| d.render(&sf, true))
+    disassemble_source_with_budget_and_source_charge(
+        &src, cpu, tier, filter_fn, budget, true, budgeted,
+    )
+    .map_err(|d| d.render(&sf, true))
 }
 
 /// Compiles all `test "name" { ... }` blocks in `src` (optionally filtered by substring `filter`)
@@ -1010,7 +1103,9 @@ pub fn compile_tests_source(
     tier: OptTier,
     filter: Option<&str>,
 ) -> Result<BuildArtifact, Diagnostic> {
-    compile_tests_source_with_budget(src, target, cpu, tier, filter, InvocationBudget::new())
+    compile_tests_source_with_budget_and_source_charge(
+        src, target, cpu, tier, filter, InvocationBudget::new(), false, false,
+    )
 }
 
 pub fn compile_tests_source_with_budget(
@@ -1022,7 +1117,7 @@ pub fn compile_tests_source_with_budget(
     budget: InvocationBudget,
 ) -> Result<BuildArtifact, Diagnostic> {
     compile_tests_source_with_budget_and_source_charge(
-        src, target, cpu, tier, filter, budget, false,
+        src, target, cpu, tier, filter, budget, false, true,
     )
 }
 
@@ -1034,8 +1129,10 @@ fn compile_tests_source_with_budget_and_source_charge(
     filter: Option<&str>,
     budget: InvocationBudget,
     source_precharged: bool,
+    budgeted: bool,
 ) -> Result<BuildArtifact, Diagnostic> {
     let t0 = Instant::now();
+    let tier_budget = budget.clone();
     let compiler = if source_precharged {
         SinglePassCompiler::with_cpu_and_tier_and_precharged_budget(src, target, cpu.clone(), tier, budget)
     } else {
@@ -1044,7 +1141,15 @@ fn compile_tests_source_with_budget_and_source_charge(
     let mut program = compiler
         .with_test_mode(filter.map(|s| s.to_string()))
         .compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
+    let _ = optimize_program_for_invocation(
+        &mut program,
+        tier,
+        &cpu,
+        None,
+        trust::Policy::Legacy,
+        &tier_budget,
+        budgeted,
+    )?;
     let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
     let verification_stats=verified.stats();
     let bytes = match target {
@@ -1073,7 +1178,7 @@ pub fn compile_tests_file_to_path(
     tier: OptTier,
     filter: Option<&str>,
 ) -> Result<BuildArtifact, String> {
-    compile_tests_file_to_path_with_budget(
+    compile_tests_file_to_path_with_budget_inner(
         input_path,
         output_path,
         target,
@@ -1081,6 +1186,7 @@ pub fn compile_tests_file_to_path(
         tier,
         filter,
         InvocationBudget::new_for_imports(),
+        false,
     )
 }
 
@@ -1093,6 +1199,21 @@ pub fn compile_tests_file_to_path_with_budget(
     filter: Option<&str>,
     budget: InvocationBudget,
 ) -> Result<BuildArtifact, String> {
+    compile_tests_file_to_path_with_budget_inner(
+        input_path, output_path, target, cpu, tier, filter, budget, true,
+    )
+}
+
+fn compile_tests_file_to_path_with_budget_inner(
+    input_path: &Path,
+    output_path: &Path,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter: Option<&str>,
+    budget: InvocationBudget,
+    budgeted: bool,
+) -> Result<BuildArtifact, String> {
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
@@ -1101,7 +1222,7 @@ pub fn compile_tests_file_to_path_with_budget(
         .map_err(|error| import_budget_error(&budget, error))?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     let artifact = compile_tests_source_with_budget_and_source_charge(
-        &src, target, cpu, tier, filter, budget, true,
+        &src, target, cpu, tier, filter, budget, true, budgeted,
     )
     .map_err(|d| d.render(&sf, true))?;
     if let Some(parent) = output_path.parent() {
