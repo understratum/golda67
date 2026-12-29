@@ -2139,3 +2139,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   остаток ~294 инстанса Host-групп, P2 реализация, P4
   R24.4/backend-доказательства, P5 B6/eager-lazy, P9
   широта матрицы, P10 релиз.
+- 2026-12-29: агент 3 запросил точную спецификацию R24.3
+  (a)–(d): draft вводит Result-API и эвристические формулы.
+  РЕШЕНИЕ КООРДИНАТОРА: спецификация вклеена досуловно в ответ
+  (вариант Paste the specification); вариант «existing APIs
+  only, без нового типа» отклонён — существующий bool/
+  WitnessVerdict не выражает ResourceErr, а интеграция уже
+  одобрена. Result-API (Admit/Deny/ResourceErr) УТВЕРЖДЁН;
+  эвристические формулы draft'а ОТКЛОНЕНЫ: заряды только
+  измеренные по факту работ в точках заряда (nodes за узел
+  обхода, work за шаг, depth через NestingGuard,
+  allocation_bytes по deep-size клонов), без множителей,
+  синтетических резервов глубины и новых счётчиков/констант.
+  Тесты (a) differential verdicts+финалы при достаточном
+  бюджете; (b) truthful-bound регрессия (бюджет между draft-
+  оценкой и истинным зарядом => E0905 + deep-equal rollback);
+  (c) k−1/k/k+1 от замеренной дельты успешного прогона;
+  (d) no-refund после deny и после Err + sticky E0905.
