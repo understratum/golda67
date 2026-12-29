@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use crate::ast::{CompiledProgram, OptTier, SirFunc, StructDef, SuperoptReport};
 use crate::cpu::CpuFeatures;
+use crate::input_budgets::InvocationBudget;
 use crate::trust::Policy;
 
 /// Compilation Budget Tiers (`-O0`..`-O3`) + Incremental Function-Hash Cache +
@@ -398,6 +399,26 @@ fn reject_scoped_optimization(prog:&CompiledProgram)->Result<(),crate::diag::Dia
         crate::sir_verify::VerificationLimits::default().max_nodes)
 }
 
+/// Check an invocation budget without charging it. The legacy tier path passes
+/// `None` and therefore retains its original behavior, including no budget
+/// boundary checks. Budgeted callers share the caller's invocation budget.
+fn ensure_tier_budget(
+    budget: Option<&InvocationBudget>,
+    prog: &CompiledProgram,
+) -> Result<(), crate::diag::Diagnostic> {
+    if let Some(budget) = budget {
+        let span = prog
+            .funcs
+            .first()
+            .map(|function| function.span)
+            .unwrap_or_else(|| crate::span::Span::new(0, 0));
+        budget
+            .ensure_ok()
+            .map_err(|error| budget.resource_diagnostic(span, &error))?;
+    }
+    Ok(())
+}
+
 pub fn optimize_program_with_tier(
     prog: &mut CompiledProgram,
     tier: OptTier,
@@ -407,6 +428,25 @@ pub fn optimize_program_with_tier(
     optimize_program_with_tier_policy(prog, tier, cpu, pgo_weights, crate::trust::Policy::Legacy)
 }
 
+/// Budgeted counterpart of [`optimize_program_with_tier`]. The supplied budget
+/// is shared with the frontend and is never replaced by a fresh allowance.
+pub fn optimize_program_with_tier_with_budget(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    budget: &InvocationBudget,
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy_with_budget(
+        prog,
+        tier,
+        cpu,
+        pgo_weights,
+        crate::trust::Policy::Legacy,
+        budget,
+    )
+}
+
 pub fn optimize_program_with_tier_policy(
     prog: &mut CompiledProgram,
     tier: OptTier,
@@ -414,6 +454,32 @@ pub fn optimize_program_with_tier_policy(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: crate::trust::Policy,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None)
+}
+
+/// Budgeted counterpart of [`optimize_program_with_tier_policy`]. Only Phase B
+/// uses the budgeted whole-program implementation; verifier, scoped-scan,
+/// worker and cache internals intentionally remain on their existing paths.
+pub fn optimize_program_with_tier_policy_with_budget(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+    budget: &InvocationBudget,
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, Some(budget))
+}
+
+fn optimize_program_with_tier_policy_inner(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+    budget: Option<&InvocationBudget>,
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    ensure_tier_budget(budget, prog)?;
     crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
     total_report.p7_policy = policy;
@@ -423,12 +489,16 @@ pub fn optimize_program_with_tier_policy(
     // insert, inlining or string/symbol rewrite may touch the snapshot, so
     // worker binding and effect ordering survive by construction. Forged
     // SIR never reaches this branch — verification already rejected it.
-    if reject_scoped_optimization(prog).is_err() {
+    let scoped_result = reject_scoped_optimization(prog);
+    ensure_tier_budget(budget, prog)?;
+    if scoped_result.is_err() {
         prog.report = total_report.clone();
+        ensure_tier_budget(budget, prog)?;
         return Ok(total_report);
     }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
+        ensure_tier_budget(budget, prog)?;
         return Ok(total_report);
     }
 
@@ -462,6 +532,7 @@ pub fn optimize_program_with_tier_policy(
     if futamura_changed {
         crate::sir_verify::verify_program(prog)?;
     }
+    ensure_tier_budget(budget, prog)?;
 
     // Phase A.0 (`O2`/`O3`): Pre-Supercompile Straight-Line Array-SROA + Scalar Collapse.
     // Collapses loop-free Futamura-specialized stack/register VMs (`regs[0..K]`, `stack[0..K]`)
@@ -483,6 +554,7 @@ pub fn optimize_program_with_tier_policy(
     if pre_supercompile_changed {
         crate::sir_verify::verify_program(prog)?;
     }
+    ensure_tier_budget(budget, prog)?;
 
     // Phase A (`O2`/`O3`): Turchin Supercompilation (Driving, Futamura, Deforestation, KMP, Homeomorphic Whistle)
     let mut supercompile_changed = false;
@@ -505,11 +577,21 @@ pub fn optimize_program_with_tier_policy(
     if supercompile_changed {
         crate::sir_verify::verify_program(prog)?;
     }
+    ensure_tier_budget(budget, prog)?;
 
     // Phase B (`O2`/`O3`): Whole-Program Call-Graph TCO + ICF + Cost-Guided Inlining + Dead Function Pruning
     if matches!(tier, OptTier::O2 | OptTier::O3) {
-        crate::whole_prog::run_whole_program_opt(prog, &mut total_report);
+        if let Some(budget) = budget {
+            crate::whole_prog::run_whole_program_opt_with_budget(
+                prog,
+                &mut total_report,
+                budget,
+            )?;
+        } else {
+            crate::whole_prog::run_whole_program_opt(prog, &mut total_report);
+        }
     }
+    ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
 
@@ -557,6 +639,7 @@ pub fn optimize_program_with_tier_policy(
         }
     }
     prog.funcs = new_funcs;
+    ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
 
@@ -564,6 +647,7 @@ pub fn optimize_program_with_tier_policy(
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         crate::pgo_branch::run_pgo_layout_and_switch_opt(prog, pgo_weights, &mut total_report);
     }
+    ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
 
@@ -571,6 +655,7 @@ pub fn optimize_program_with_tier_policy(
     if tier == OptTier::O3 {
         let mv = crate::multiversion::find_multiversion_candidates(&prog.funcs, cpu);
         total_report.multiversioned_funcs += mv.len();
+        ensure_tier_budget(budget, prog)?;
         if let Some(ref pre) = pre_opt_snapshot {
             match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
                 Ok(validated) => total_report.alive2_validated_rewrites += validated,
@@ -580,9 +665,11 @@ pub fn optimize_program_with_tier_policy(
             }
         }
     }
+    ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
     prog.report = total_report.clone();
+    ensure_tier_budget(budget, prog)?;
     Ok(total_report)
 }
 
@@ -1030,3 +1117,6 @@ pub fn optimize_revision_with_tier(
     let candidate=transaction.commit()?;
     Ok((candidate,report))
 }
+
+#[cfg(test)]
+mod r24_budget_tests;
