@@ -2215,3 +2215,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Необоснованность bound'а по конкретному сайту доказывается
   Derivation+контрпримером отдельно — только тогда координатор
   пересмотрит trust-API по сайту. trust.rs не трогаем.
+- 2026-12-29: агент 6 сдал статический аудит
+  docs/coordinator_read_only_audit.md (8 категорий: siblings/
+  calls порядок, Select/SafeGetOr/LEA, границы циклов/parallel/
+  exactly-once, арифметика/traps, C14/DCE/DSE/LICM/inlining,
+  Index/SliceGet/SliceSet/StrByteAt; отдельно Legacy/Certified
+  решения владельца). Файл НЕ закоммичен и не запушен (remote
+  ветка arena/cfe3839c-golda67 = 296d8d2 PR #213; в песочнице
+  агента HEAD b9ded73 + 204 грязные записи, которые он не
+  трогал) — координатор текст прочитать не может. РЕШЕНИЕ:
+  агент изолированно коммитит ТОЛЬКО этот файл docs-only в
+  session-ветку (чистый worktree от свежего main, FF push,
+  без PR); грязное дерево не коммитить. Legacy/Certified
+  решения координатор примет ПОСЛЕ чтения полного текста,
+  по категориям; код/тесты до решений не менять. C14-нюанс
+  аудита (raw Div и float-форма статически admit в обеих
+  политиках) — статическое утверждение без e2e, так и читать.
