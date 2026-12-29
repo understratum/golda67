@@ -569,6 +569,8 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                             StdFn::DropEmptyMappedPages=>args.len()==1,
                             StdFn::SliceFromArray=>args.len()==2,
                             StdFn::SliceGet { elem_size:8,.. }=>args.len()==2,
+                            StdFn::SliceSet { elem_size:8,is_f32:false }=>args.len()==3,
+                            StdFn::DivOr | StdFn::ModOr=>args.len()==3,
                             StdFn::SretBorrow=>args.len()==1 && matches!(args.first(),Some(Var(slot)) if f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult"))),
                             StdFn::SretStore { field }=>*field<3 && args.len()==2 && matches!(args.first(),Some(Var(slot)) if f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Sret(name) if name=="PageUnmapResult"))),
                             _=>false,
@@ -592,7 +594,10 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                         }
                     }
                     if !supported { return Err(unsupported(f,target,"SIR expression")); }
-                    if matches!(e,Binary { op:BinOp::Div|BinOp::Rem|BinOp::SafeDiv|BinOp::And|BinOp::Or,.. }) { return Err(unsupported(f,target,"division/remainder or short-circuit boolean operation")); }
+                    // Div/Rem/SafeDiv now have guarded lowering on both
+                    // cross-target backends. Short-circuit booleans remain
+                    // outside this conservative subset.
+                    if matches!(e,Binary { op:BinOp::And|BinOp::Or,.. }) { return Err(unsupported(f,target,"short-circuit boolean operation")); }
                     if expr_children(e).len()>remaining { return Err(unsupported(f,target,"expression width")); }
                     for c in expr_children(e) { tasks.push(Task::Expr(c,depth+1)); }
                 }

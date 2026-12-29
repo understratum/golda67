@@ -6064,14 +6064,86 @@ impl CodegenX86_64 {
         self.emit_scalar_op_rcx(op);
     }
 
+    fn emit_div_trap_102(&mut self) {
+        self.emit(&[0xBF, 102, 0, 0, 0]); // mov edi, 102
+        self.emit_call_rt("__rt_exit");
+        self.emit(&[0x0F, 0x0B]); // ud2 if the exit syscall unexpectedly returns
+    }
+
+    /// Execute `idiv` only after excluding both hardware trap conditions.
+    /// On entry `rax` is the dividend and `rcx` is the divisor.
+    fn emit_div_or_rem_guarded(&mut self, op: BinOp) {
+        debug_assert!(matches!(op, BinOp::Div | BinOp::Rem));
+        self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz trap
+        let jz_zero = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0x83, 0xF9, 0xFF, 0x0F, 0x85]); // cmp rcx, -1; jne divide
+        let jne_divisor = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0xBA]);
+        self.emit(&i64::MIN.to_le_bytes()); // rdx = MIN_I64
+        self.emit(&[0x48, 0x39, 0xD0, 0x0F, 0x85]); // cmp rax, rdx; jne divide
+        let jne_dividend = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        let trap = self.code.len();
+        self.patch_rel32(jz_zero, trap);
+        self.emit_div_trap_102();
+        let divide = self.code.len();
+        self.patch_rel32(jne_divisor, divide);
+        self.patch_rel32(jne_dividend, divide);
+        self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+        if op == BinOp::Rem {
+            self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        }
+    }
+
+    /// `div_or`/`mod_or`: evaluate a and b first, but emit the fallback
+    /// expression only on the zero or signed-overflow path.
+    fn emit_div_or_mod_or(
+        &mut self,
+        args: &[SirExpr],
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+        rem: bool,
+    ) {
+        self.emit_expr(&args[0], func, name_to_idx);
+        self.code.push(0x50); // push a
+        self.emit_expr(&args[1], func, name_to_idx);
+        self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rcx = b, rax = a
+        self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz fallback
+        let jz_fallback = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0x83, 0xF9, 0xFF, 0x0F, 0x85]); // cmp rcx, -1; jne divide
+        let jne_divisor = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0xBA]);
+        self.emit(&i64::MIN.to_le_bytes());
+        self.emit(&[0x48, 0x39, 0xD0, 0x0F, 0x84]); // cmp rax, rdx; je fallback
+        let je_overflow = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        let divide = self.code.len();
+        self.patch_rel32(jne_divisor, divide);
+        self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+        if rem {
+            self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        }
+        let jmp_done = self.emit_jmp_placeholder();
+        let fallback = self.code.len();
+        self.patch_rel32(jz_fallback, fallback);
+        self.patch_rel32(je_overflow, fallback);
+        self.emit_expr(&args[2], func, name_to_idx);
+        let done = self.code.len();
+        self.patch_rel32(jmp_done, done);
+    }
+
     fn emit_scalar_op_rcx(&mut self,op:BinOp) {
         match op {
             BinOp::Add => self.emit(&[0x48, 0x01, 0xC8]),    // add rax, rcx
             BinOp::Sub => self.emit(&[0x48, 0x29, 0xC8]),    // sub rax, rcx
             BinOp::Mul => self.emit(&[0x48, 0x0F, 0xAF, 0xC1]), // imul rax, rcx
-            BinOp::Div => {
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-            }
+            BinOp::Div => self.emit_div_or_rem_guarded(op),
             BinOp::SafeDiv => {
                 // Total safe division `a /? b`: returns 0 if `b == 0` or `(a == MIN_I64 && b == -1)`!
                 self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz ret_zero
@@ -6096,10 +6168,7 @@ impl CodegenX86_64 {
                 let done_pos = self.code.len();
                 self.patch_rel32(jmp_done, done_pos);
             }
-            BinOp::Rem => {
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-            }
+            BinOp::Rem => self.emit_div_or_rem_guarded(op),
             BinOp::BitAnd => self.emit(&[0x48, 0x21, 0xC8]), // and rax, rcx
             BinOp::BitOr => self.emit(&[0x48, 0x09, 0xC8]),  // or rax, rcx
             BinOp::BitXor => self.emit(&[0x48, 0x31, 0xC8]), // xor rax, rcx
@@ -7441,37 +7510,10 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
             }
             StdFn::DivOr => {
-                // `div_or(a, b, fallback)`
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50); // push a
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rcx = b, rax = a
-                self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz fb
-                let jz_fb = self.code.len();
-                self.emit(&[0, 0, 0, 0]);
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                let jmp_done = self.emit_jmp_placeholder();
-                let fb_pos = self.code.len();
-                self.patch_rel32(jz_fb, fb_pos);
-                self.emit_expr(&args[2], func, name_to_idx);
-                let done = self.code.len();
-                self.patch_rel32(jmp_done, done);
+                self.emit_div_or_mod_or(args, func, name_to_idx, false);
             }
             StdFn::ModOr => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.emit(&[0x48, 0x89, 0xC1, 0x58]);
-                self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]);
-                let jz_fb = self.code.len();
-                self.emit(&[0, 0, 0, 0]);
-                self.emit(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]); // cqo; idiv rcx; mov rax, rdx
-                let jmp_done = self.emit_jmp_placeholder();
-                let fb_pos = self.code.len();
-                self.patch_rel32(jz_fb, fb_pos);
-                self.emit_expr(&args[2], func, name_to_idx);
-                let done = self.code.len();
-                self.patch_rel32(jmp_done, done);
+                self.emit_div_or_mod_or(args, func, name_to_idx, true);
             }
             StdFn::WrappingAdd => {
                 self.emit_binop(BinOp::Add, &args[0], &args[1], func, name_to_idx);
@@ -7640,24 +7682,15 @@ impl CodegenX86_64 {
                 self.emit_load_rax_rsi_rcx_typed(elem_size, signed, is_f32);
             }
             StdFn::SliceSet { elem_size, is_f32 } => {
-                if let SirExpr::Var(s_slot) = &args[0] {
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.code.push(0x50); // push idx
-                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
-                    self.code.push(0x59); // pop rcx (idx)
-                    let off = self.slot_rbp_off[*s_slot];
-                    let neg_ptr = -off;
-                    self.emit(&[0x48, 0x8B, 0xB5]);
-                    self.emit(&neg_ptr.to_le_bytes()); // mov rsi, [rbp - off] (ptr)
-                    self.emit_load_rdx_rbp(off - 8); // mov rdx, [rbp - off + 8] (len)
-                } else {
-                    self.emit_expr(&args[0], func, name_to_idx);
-                    self.emit(&[0x50, 0x52]); // push ptr, push len
-                    self.emit_expr(&args[1], func, name_to_idx);
-                    self.code.push(0x50); // push idx
-                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
-                    self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
-                }
+                // Use the same base -> index -> value order for Var and
+                // computed bases. In particular, do not reload a Var base
+                // only after evaluating the later operands.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x50, 0x52]); // push ptr, push len
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50); // push idx
+                self.emit_expr(&args[2], func, name_to_idx); // rax = val
+                self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
                 self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
                 self.emit(&[0xBF, 102, 0, 0, 0]);
                 self.emit_call_rt("__rt_exit");

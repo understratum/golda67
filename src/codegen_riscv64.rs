@@ -88,6 +88,38 @@ impl<'a> Riscv64Emitter<'a> {
         self.code.extend_from_slice(&insn.to_le_bytes());
     }
 
+    fn emit_branch(&mut self, rs2: u8, rs1: u8, funct3: u32) -> usize {
+        let at = self.code.len();
+        self.emit32(Self::enc_b(0, rs2, rs1, funct3, 0b1100011));
+        at
+    }
+
+    fn patch_branch(&mut self, at: usize, target: usize, rs2: u8, rs1: u8, funct3: u32) {
+        let rel = target as i64 - at as i64;
+        if !(-4096..=4094).contains(&rel) {
+            self.failure = Some("RV64 conditional branch exceeds signed 13-bit range".into());
+            return;
+        }
+        let insn = Self::enc_b(rel as i32, rs2, rs1, funct3, 0b1100011);
+        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    fn emit_jump(&mut self) -> usize {
+        let at = self.code.len();
+        self.emit32(Self::enc_j(0, 0, 0b1101111));
+        at
+    }
+
+    fn patch_jump(&mut self, at: usize, target: usize) {
+        let rel = target as i64 - at as i64;
+        if !(-1_048_576..=1_048_574).contains(&rel) {
+            self.failure = Some("RV64 jump exceeds signed 21-bit range".into());
+            return;
+        }
+        let insn = Self::enc_j(rel as i32, 0, 0b1101111);
+        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
     fn enc_r(funct7: u32, rs2: u8, rs1: u8, funct3: u32, rd: u8, opcode: u32) -> u32 {
         (funct7 << 25)
             | (u32::from(rs2 & 31) << 20)
@@ -210,10 +242,108 @@ impl<'a> Riscv64Emitter<'a> {
         self.emit32(0x0000_0000); // unimp if the syscall unexpectedly returns
     }
 
+    /// On entry a0 is the dividend and a1 is the divisor. Guard both
+    /// conditions before using the RISC-V DIV/REM instructions.
+    fn emit_division(&mut self, op: BinOp) {
+        debug_assert!(matches!(op, BinOp::Div | BinOp::Rem));
+        let zero = self.emit_branch(0, 11, 0b000); // BEQ a1, zero, trap
+        self.emit_li(6, -1);
+        let not_minus_one = self.emit_branch(6, 11, 0b001); // BNE a1, t1, divide
+        self.emit_li(6, i64::MIN);
+        let not_overflow = self.emit_branch(6, 10, 0b001); // BNE a0, t1, divide
+
+        let trap = self.code.len();
+        self.patch_branch(zero, trap, 0, 11, 0b000);
+        self.emit_exit_102();
+        let divide = self.code.len();
+        self.patch_branch(not_minus_one, divide, 6, 11, 0b001);
+        self.patch_branch(not_overflow, divide, 6, 10, 0b001);
+        let funct3 = if op == BinOp::Div { 0b100 } else { 0b110 };
+        self.emit32(Self::enc_r(0b0000001, 11, 10, funct3, 10, 0b0110011));
+    }
+
+    fn emit_safe_division(&mut self) {
+        let zero = self.emit_branch(0, 11, 0b000); // BEQ a1, zero, zero_value
+        self.emit_li(6, -1);
+        let not_minus_one = self.emit_branch(6, 11, 0b001);
+        self.emit_li(6, i64::MIN);
+        let not_overflow = self.emit_branch(6, 10, 0b001);
+
+        let zero_value = self.code.len();
+        self.patch_branch(zero, zero_value, 0, 11, 0b000);
+        self.emit_li(10, 0);
+        let done_jump = self.emit_jump();
+        let divide = self.code.len();
+        self.patch_branch(not_minus_one, divide, 6, 11, 0b001);
+        self.patch_branch(not_overflow, divide, 6, 10, 0b001);
+        self.emit32(Self::enc_r(0b0000001, 11, 10, 0b100, 10, 0b0110011));
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
+    fn emit_div_or_mod_or(&mut self, args: &[SirExpr], rem: bool) {
+        self.emit_expr(&args[0]);
+        self.emit_push_a0();
+        self.emit_expr(&args[1]);
+        self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // a1 = b
+        self.emit_pop_reg(10); // a0 = a
+        let zero_fallback = self.emit_branch(0, 11, 0b000); // BEQ a1, zero, fallback
+        self.emit_li(6, -1);
+        let not_minus_one = self.emit_branch(6, 11, 0b001);
+        self.emit_li(6, i64::MIN);
+        let not_overflow = self.emit_branch(6, 10, 0b001);
+
+        let fallback = self.code.len();
+        self.patch_branch(zero_fallback, fallback, 0, 11, 0b000);
+        self.emit_expr(&args[2]);
+        let done_jump = self.emit_jump();
+        let divide = self.code.len();
+        self.patch_branch(not_minus_one, divide, 6, 11, 0b001);
+        self.patch_branch(not_overflow, divide, 6, 10, 0b001);
+        let funct3 = if rem { 0b110 } else { 0b100 };
+        self.emit32(Self::enc_r(0b0000001, 11, 10, funct3, 10, 0b0110011));
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
+    fn emit_slice_set(&mut self, args: &[SirExpr], elem_size: u8, is_f32: bool) {
+        if elem_size != 8 || is_f32 {
+            self.failure = Some("RV64 target SliceSet currently supports 64-bit integer elements only".into());
+            // The verifier returns E0902 for this form. Do not emit a
+            // placeholder result or silently skip the store.
+            self.emit_li(10, 0);
+            return;
+        }
+        self.emit_expr(&args[0]);
+        self.emit_push_reg(10); // ptr
+        self.emit_push_reg(11); // len
+        self.emit_expr(&args[1]);
+        self.emit_push_reg(10); // index
+        self.emit_expr(&args[2]);
+        self.emit32(Self::enc_i(0, 10, 0, 5, 0b0010011)); // t0 = value
+        self.emit_pop_reg(12); // a2 = index
+        self.emit_pop_reg(11); // a1 = len
+        self.emit_pop_reg(10); // a0 = ptr
+        let negative = self.emit_branch(0, 12, 0b100); // BLT a2, zero, trap
+        let out_of_bounds = self.emit_branch(11, 12, 0b111); // BGEU a2, a1, trap
+        self.emit32(Self::enc_i(3, 12, 0b001, 12, 0b0010011)); // SLLI a2, a2, 3
+        self.emit32(Self::enc_r(0, 12, 10, 0, 10, 0b0110011)); // ADD a0, a0, a2
+        self.emit32(Self::enc_s(0, 5, 10, 0b011, 0b0100011)); // SD t0, 0(a0)
+        let done_jump = self.emit_jump();
+        let trap = self.code.len();
+        self.patch_branch(negative, trap, 0, 12, 0b100);
+        self.patch_branch(out_of_bounds, trap, 11, 12, 0b111);
+        self.emit_exit_102();
+        let done = self.code.len();
+        self.patch_jump(done_jump, done);
+    }
+
     fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
         if elem_size != 8 {
             self.failure = Some("RV64 target SliceGet currently supports 64-bit elements only".into());
-            self.emit_li(10, -22);
+            // emit_verified returns this failure as E0902; never expose a
+            // fabricated -22 result for an unsupported form.
+            self.emit_li(10, 0);
             return;
         }
         self.emit_expr(&args[0]);
@@ -665,10 +795,8 @@ impl<'a> Riscv64Emitter<'a> {
                     BinOp::Add => self.emit32(Self::enc_r(0, 11, 10, 0b000, 10, 0b0110011)),
                     BinOp::Sub => self.emit32(Self::enc_r(0b0100000, 11, 10, 0b000, 10, 0b0110011)),
                     BinOp::Mul => self.emit32(Self::enc_r(0b0000001, 11, 10, 0b000, 10, 0b0110011)),
-                    BinOp::Div | BinOp::SafeDiv => {
-                        self.emit32(Self::enc_r(0b0000001, 11, 10, 0b100, 10, 0b0110011))
-                    }
-                    BinOp::Rem => self.emit32(Self::enc_r(0b0000001, 11, 10, 0b110, 10, 0b0110011)),
+                    BinOp::Div | BinOp::Rem => self.emit_division(*op),
+                    BinOp::SafeDiv => self.emit_safe_division(),
                     BinOp::BitAnd | BinOp::And => {
                         self.emit32(Self::enc_r(0, 11, 10, 0b111, 10, 0b0110011))
                     }
@@ -764,9 +892,14 @@ impl<'a> Riscv64Emitter<'a> {
                 }
                 self.emit_li(10, 0);
             }
+            SirExpr::StdCall { func: StdFn::DivOr, args } => self.emit_div_or_mod_or(args, false),
+            SirExpr::StdCall { func: StdFn::ModOr, args } => self.emit_div_or_mod_or(args, true),
             SirExpr::StdCall { func: StdFn::SliceGet { elem_size, .. },
                 args,
             } => self.emit_slice_get(args, *elem_size),
+            SirExpr::StdCall { func: StdFn::SliceSet { elem_size, is_f32 }, args } => {
+                self.emit_slice_set(args, *elem_size, *is_f32)
+            }
             SirExpr::StdCall {
                 func: StdFn::SliceFromArray,
                 args,

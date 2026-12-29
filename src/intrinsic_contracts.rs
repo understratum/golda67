@@ -952,7 +952,13 @@ impl StdFn {
                 false,
                 elem_size == 8,
             ),
-            SliceSet { .. } => mk(Arity::Exact(3), &[A::Slice, A::Int, A::Word], R::Void, true, false),
+            SliceSet { elem_size, is_f32 } => mk(
+                Arity::Exact(3),
+                &[A::Slice, A::Int, A::Word],
+                R::Void,
+                true,
+                elem_size == 8 && !is_f32,
+            ),
             SliceLen => mk(Arity::Exact(1), &[A::Slice], R::Int, false, false),
             SliceSum { .. } => mk(Arity::Exact(1), &[A::Slice], R::Int, false, false),
             SliceSubslice { .. } => mk(Arity::Exact(3), &[A::Slice, A::Int, A::Int], R::Slice, false, false),
@@ -1086,9 +1092,10 @@ mod str_slice_array_schema_tests {
 
     #[test]
     fn cross_target_members_are_exactly_the_lowered_ones() {
-        // AArch64 lowers SliceFromArray and SliceGet(8-byte); RISC-V lowers SliceGet(8-byte)
-        // and SliceFromArray only with local array storage (checked at SIR level in tests).
-        // Sret pair (P1 phase 5): arms exist in codegen_aarch64.rs and codegen_riscv64.rs.
+        // AArch64 lowers SliceFromArray and SliceGet/SliceSet(8-byte); RISC-V lowers
+        // SliceGet/SliceSet(8-byte) and SliceFromArray only with local array storage
+        // (checked at SIR level in tests). Sret pair (P1 phase 5): arms exist in
+        // codegen_aarch64.rs and codegen_riscv64.rs.
         // SharedBorrow/SharedRead have no cross-target arm. Fat members are not in the verifier's
         // `page_sir_supported` admission list, so they are not cross-target either (the codegen
         // arms are unreachable on AArch64/RISC-V).
@@ -1098,6 +1105,7 @@ mod str_slice_array_schema_tests {
                 func,
                 StdFn::SliceFromArray
                     | StdFn::SliceGet { elem_size: 8, .. }
+                    | StdFn::SliceSet { elem_size: 8, is_f32: false }
                     | StdFn::SretBorrow
                     | StdFn::SretStore { .. }
             );
