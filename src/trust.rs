@@ -406,7 +406,7 @@ fn eval_stmts(
                 if *steps == 0 {
                     return Flow::Return(0);
                 }
-                let c = (match eval_expr(cond, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) });
+                let c = match eval_expr(cond, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) };
                 if c == 0 {
                     break;
                 }
@@ -439,11 +439,11 @@ fn eval_stmts(
                                 then_bb,
                                 else_bb,
                             } => {
-                                let c = (match eval_expr(cond, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) });
+                                let c = match eval_expr(cond, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) };
                                 cur_bb = if c != 0 { *then_bb } else { *else_bb };
                             }
                             SirCfgTerm::Return(Some(e)) => {
-                                let v = (match eval_expr(e, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) });
+                                let v = match eval_expr(e, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) };
                                 return Flow::Return(v);
                             }
                             SirCfgTerm::Return(None) => return Flow::Return(0),
