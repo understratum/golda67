@@ -2395,3 +2395,34 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   artifact_runtime_tests у агента (E0016 фикстуры) —
   вне PR-scope, в журнал как caveat, не блокер при
   зелёном PR-CI.
+- 2026-12-29: R24.3 ЗАКРЫТ — PR #231 смержен
+  координатором после live-проверки (4cf6184, one-shot
+  6/6 на head ab63abac, base 3be3c54, один файл
+  whole_prog.rs, trust.rs не тронут). Агент закрыл
+  оба пункта: тест (b) growing-window
+  main→foo(foo(4)) — старая оценка C*G*(M+1)=40,
+  старый полный путь e123db0 = 250 work (проходил
+  при лимите 1000), текущая полная транзакция
+  48 949; лимит теста 40 000: первый эвент admitted
+  (count=1, p7_admitted=1), второй witness (окно
+  измерено на текущих roots, 29 248) получает
+  E0905/CtfeWork, reservation не закоммичена,
+  rollback программы/report побайтово, failure
+  sticky. Таблица формул в PR-body (13 341 байт,
+  REST-readback совпал): компоненты
+  charge_inline_checker с измеренными входами
+  обоих эвентов, tries=3 = три cf_try сайта,
+  remaps=2l+1, прочие сайты (replay/rebuild,
+  registry/layout, reachability, emission,
+  local/string clones); пересечения с R24.1/R24.2
+  envelope честно помечены как cumulative;
+  старая callgraph-резервация удалена, не
+  тарифицируется дважды. Валидация агента:
+  focused 29/29, lib 253/253, compiler 146/146.
+  Остаточные долги как записано: точный внутренний
+  rescan trust.rs — A4; propagation через tiers.rs
+  — R24.4 (eligible, ждёт отдельного решения);
+  artifact_runtime E0016 падения полного cargo
+  test — вне scope, caveat сохранён. Разблокировано:
+  frontend-пакет агента 3 (pending drain,
+  floor/overflow lowering).
