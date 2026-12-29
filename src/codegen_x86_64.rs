@@ -73,6 +73,16 @@ struct LoopLabels {
     continue_patches: Vec<usize>,
 }
 
+/// Qword offsets in the current rsp frame for values already evaluated by a
+/// ParReduce prologue.  Keeping the values in the frame is what lets the
+/// mmap-failure fallback reuse them instead of evaluating the source again.
+#[derive(Clone, Copy)]
+struct ParReduceStackSlots {
+    start: usize,
+    end: usize,
+    init: usize,
+}
+
 pub struct CodegenX86_64 {
     diagnostic: bool,
     target: TargetOs,
@@ -6737,11 +6747,22 @@ impl CodegenX86_64 {
         const P6_ACC: usize = 8; // accumulator (child loop + parent combine)
         const P6_CHUNK: usize = 9; // chunk size = ceil(LEN / N)
         const P6_START: usize = 10; // absolute range start (body sees start + local index)
-        const P6_FRAME: usize = 11; // 11 qwords = 88 bytes (16-byte aligned)
+        const P6_END: usize = 11; // cached source end, also used by fallback
+        const P6_FRAME: usize = 12; // 12 qwords = 96 bytes (16-byte aligned)
 
         // Frame for all temporaries. rsp stays 16-byte aligned across the
         // call_rt invocations below (we only touch [rsp + off], never push).
-        self.emit(&[0x48, 0x83, 0xEC, (P6_FRAME * 8) as u8]); // sub rsp, 88
+        self.emit_sub_rsp_bytes(P6_FRAME * 8);
+
+        // Source operands are evaluated once, in their specified order.  The
+        // cached values, rather than the expressions, are used by both the
+        // fork path and the mmap-failure serial fallback below.
+        self.emit_expr(start, func, name_to_idx);
+        self.emit_store_rax_rsp(P6_START);
+        self.emit_expr(end, func, name_to_idx);
+        self.emit_store_rax_rsp(P6_END);
+        self.emit_expr(init, func, name_to_idx);
+        self.emit_store_rax_rsp(P6_INIT);
 
         // N = workers(); clamp to >= 1: if N <= 0 then N = 1.
         self.emit_call_rt("__rt_sched_workers"); // rax = N
@@ -6749,12 +6770,20 @@ impl CodegenX86_64 {
         self.emit(&[0x48, 0x0F, 0x4E, 0xC1]); // cmovle rax, rcx  (N <= 0 -> 1)
         self.emit_store_rax_rsp(P6_N);
 
-        // LEN = end - start; also save `start` so each worker can compute its
-        // absolute chunk bounds [start + i*chunk, start + min((i+1)*chunk, LEN)).
-        self.emit_expr(end, func, name_to_idx); // rax = end
+        // Empty and reversed ranges go directly to the cached serial loop.
+        // Besides avoiding a pointless fork/mmap, this keeps chunk division
+        // away from a non-positive length.
+        self.emit_load_rax_rsp(P6_START);
+        self.emit_cmp_rax_rsp(P6_END);
+        self.emit(&[0x0F, 0x8D]); // jge serial_fallback
+        let jge_empty = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        // LEN = cached end - cached start; also retain start so each worker
+        // can compute its absolute chunk bounds.
+        self.emit_load_rax_rsp(P6_END);
         self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-        self.emit_expr(start, func, name_to_idx); // rax = start
-        self.emit_store_rax_rsp(P6_START); // save start
+        self.emit_load_rax_rsp(P6_START);
         self.emit(&[0x48, 0x2B, 0xD0]); // sub rdx, rax  (rdx = end - start)
         self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
         self.emit_store_rax_rsp(P6_LEN);
@@ -6780,10 +6809,6 @@ impl CodegenX86_64 {
         self.emit_mov_rcx_rsp(P6_N); // rcx = N
         self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx (64-bit; rax = chunk)
         self.emit_store_rax_rsp(P6_CHUNK);
-
-        // INIT -> [rsp + P6_INIT].
-        self.emit_expr(init, func, name_to_idx);
-        self.emit_store_rax_rsp(P6_INIT);
 
         // i = 0.
         self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
@@ -6826,8 +6851,18 @@ impl CodegenX86_64 {
         self.emit(&[0, 0, 0, 0]);
 
         // ---- child body ----
-        // acc = INIT
-        self.emit_load_rax_rsp(P6_INIT);
+        // Each partial starts at the operator identity.  The parent starts
+        // with INIT during the fixed-order combine, so INIT is used once in
+        // the mathematical fold rather than once per worker plus once in the
+        // parent.
+        let identity = match op {
+            ReduceOp::Add | ReduceOp::BitXor | ReduceOp::BitOr => 0,
+            ReduceOp::Mul => 1,
+            ReduceOp::BitAnd => -1,
+            ReduceOp::Min => i64::MAX,
+            ReduceOp::Max => i64::MIN,
+        };
+        self.emit_mov_rax_imm(identity);
         self.emit_store_rax_rsp(P6_ACC);
         // iter_slot = cs
         self.emit_load_rax_rsp(P6_CS);
@@ -6934,22 +6969,26 @@ impl CodegenX86_64 {
         // ---- serial fallback (mmap failed) ----
         let serial_fallback = self.code.len();
         self.patch_rel32(js_serial, serial_fallback);
-        self.emit_serial_par_reduce(
+        self.patch_rel32(jge_empty, serial_fallback);
+        self.emit_serial_par_reduce_cached(
             iter_slot,
-            start,
-            end,
-            init,
             op,
             body_expr,
+            ParReduceStackSlots {
+                start: P6_START,
+                end: P6_END,
+                init: P6_INIT,
+            },
             func,
             name_to_idx,
         );
-        // emit_serial_par_reduce leaves rax = acc and rsp balanced (post-sub).
+        // The cached serial loop leaves rax = acc and restores its own two
+        // temporary pushes; the enclosing P6 frame remains until the epilogue.
 
         // ---- done: restore frame ----
         let done_pos = self.code.len();
         self.patch_rel32(jmp_done, done_pos);
-        self.emit(&[0x48, 0x83, 0xC4, (P6_FRAME * 8) as u8]); // add rsp, 88
+        self.emit_add_rsp_bytes(P6_FRAME * 8);
     }
 
     /// Phase-6b dispatcher: real multi-core `par_reduce` with serial fallback.
@@ -6999,49 +7038,65 @@ impl CodegenX86_64 {
             }
         }
 
-        // General deterministic reduction loop
-        self.emit_expr(init, func, name_to_idx);
-        self.code.push(0x50); // [rsp + 8] = acc
+        // Materialize the general serial form once, in source order.  The
+        // four-qword frame keeps rsp 16-byte aligned across expression calls.
+        let slots = ParReduceStackSlots {
+            start: 0,
+            end: 1,
+            init: 2,
+        };
+        self.emit_sub_rsp_bytes(32);
         self.emit_expr(start, func, name_to_idx);
-        self.store_rax_slot(iter_slot);
+        self.emit_store_rax_rsp(slots.start);
         self.emit_expr(end, func, name_to_idx);
-        self.code.push(0x50); // [rsp] = end (2 pushes = 16-byte aligned!)
+        self.emit_store_rax_rsp(slots.end);
+        self.emit_expr(init, func, name_to_idx);
+        self.emit_store_rax_rsp(slots.init);
+        self.emit_serial_par_reduce_cached(iter_slot, op, body_expr, slots, func, name_to_idx);
+        self.emit_add_rsp_bytes(32);
+    }
+
+    /// Run the serial reduction using values already materialized in `slots`.
+    /// This routine never emits `start`, `end`, or `init`; in particular it is
+    /// safe to call after the fork prologue has taken its mmap-failure branch.
+    fn emit_serial_par_reduce_cached(
+        &mut self,
+        iter_slot: usize,
+        op: ReduceOp,
+        body_expr: &SirExpr,
+        slots: ParReduceStackSlots,
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) {
+        self.emit_load_rax_rsp(slots.start);
+        self.store_rax_slot(iter_slot);
+        self.emit_load_rax_rsp(slots.end);
+        self.code.push(0x50); // [rsp] = cached end
+        // The push moved rsp down one qword, so the old init slot is now
+        // one qword farther away.
+        self.emit_load_rax_rsp(slots.init + 1);
+        self.code.push(0x50); // [rsp] = acc, [rsp + 8] = cached end
 
         let head = self.code.len();
         self.load_rax_slot(iter_slot);
-        self.emit(&[0x48, 0x3B, 0x04, 0x24]); // cmp rax, [rsp]
+        self.emit_cmp_rax_rsp(1); // cmp rax, [rsp + 8] (cached end)
         self.emit(&[0x0F, 0x8D]); // jge done
         let jge_done = self.code.len();
         self.emit(&[0, 0, 0, 0]);
 
         self.emit_expr(body_expr, func, name_to_idx);
-        // Combine `rax` into `[rsp + 8]` using associative `op`!
-        self.emit(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // mov rcx, [rsp + 8] (acc)
-        match op {
-            ReduceOp::Add => self.emit(&[0x48, 0x01, 0xC1]), // add rcx, rax
-            ReduceOp::Mul => self.emit(&[0x48, 0x0F, 0xAF, 0xC8]), // imul rcx, rax
-            ReduceOp::BitXor => self.emit(&[0x48, 0x31, 0xC1]),
-            ReduceOp::BitAnd => self.emit(&[0x48, 0x21, 0xC1]),
-            ReduceOp::BitOr => self.emit(&[0x48, 0x09, 0xC1]),
-            ReduceOp::Min => {
-                self.emit(&[0x48, 0x39, 0xC1]); // cmp rcx, rax
-                self.emit(&[0x48, 0x0F, 0x4F, 0xC8]); // cmovg rcx, rax
-            }
-            ReduceOp::Max => {
-                self.emit(&[0x48, 0x39, 0xC1]);
-                self.emit(&[0x48, 0x0F, 0x4C, 0xC8]); // cmovl rcx, rax
-            }
-        }
-        self.emit(&[0x48, 0x89, 0x4C, 0x24, 0x08]); // mov [rsp + 8], rcx
+        self.emit_mov_rcx_rsp(0); // rcx = acc
+        self.emit_op_combine(op);
+        self.emit_store_rcx_rsp(0); // [rsp] = acc
 
         self.inc_slot(iter_slot);
-        let jb = self.emit_jmp_placeholder();
-        self.patch_rel32(jb, head);
+        let back = self.emit_jmp_placeholder();
+        self.patch_rel32(back, head);
 
         let done = self.code.len();
         self.patch_rel32(jge_done, done);
-        self.code.push(0x59); // pop end
-        self.code.push(0x58); // pop rax (final acc!)
+        self.code.push(0x58); // pop rax (final acc)
+        self.emit_add_rsp_bytes(8); // discard cached end
     }
 
     /// 4-way Superscalar ILP Unrolled Reduction (`rax, rcx, r8, r9` independent accumulators)
@@ -7185,13 +7240,24 @@ impl CodegenX86_64 {
             }
         }
 
-        self.emit_expr(init, func, name_to_idx);
-        self.code.push(0x50); // push init
+        // Preserve the source order even in the portable fallback of the
+        // specialized array-sum path.  A fixed, 16-byte-multiple frame keeps
+        // nested operand calls aligned; the values are cached rather than
+        // evaluated again while marshaling the SIMD registers.
+        self.emit_sub_rsp_bytes(32);
         self.emit_expr(start, func, name_to_idx);
-        self.code.push(0x50); // push start
+        self.emit_store_rax_rsp(0);
         self.emit_expr(end, func, name_to_idx);
-        // r10 = end, pop rdi (start), pop r8 (acc0)
-        self.emit(&[0x49, 0x89, 0xC2, 0x5F, 0x41, 0x58]);
+        self.emit_store_rax_rsp(1);
+        self.emit_expr(init, func, name_to_idx);
+        self.emit_store_rax_rsp(2);
+        self.emit_load_rax_rsp(2); // init/acc0
+        self.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax
+        self.emit_load_rax_rsp(0); // start
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit_load_rax_rsp(1); // end (also leave rax = end)
+        self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+        self.emit_add_rsp_bytes(32);
         let base_off = self.slot_rbp_off[base_slot];
         self.emit_lea_rsi_rbp(base_off);
         self.emit(&[0x48, 0x8D, 0x34, 0xFE]); // lea rsi, [rsi + rdi*8]

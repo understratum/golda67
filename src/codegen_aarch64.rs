@@ -36,6 +36,39 @@ pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>)->Resu
     Ok(build_elf64_for_machine(&cg.code, &cg.rodata, BASE_VADDR_A64, EM_AARCH64, 0))
 }
 
+fn max_for_range_depth(stmts: &[SirStmt]) -> usize {
+    fn visit(stmts: &[SirStmt], depth: usize, maximum: &mut usize) {
+        for stmt in stmts {
+            match stmt {
+                SirStmt::ForRange { body, .. } => {
+                    *maximum = (*maximum).max(depth + 1);
+                    visit(body, depth + 1, maximum);
+                }
+                SirStmt::If { then_body, else_body, .. } => {
+                    visit(then_body, depth, maximum);
+                    visit(else_body, depth, maximum);
+                }
+                SirStmt::While { body, .. } => visit(body, depth, maximum),
+                SirStmt::Switch { cases, default_body, .. } => {
+                    for (_, body) in cases {
+                        visit(body, depth, maximum);
+                    }
+                    visit(default_body, depth, maximum);
+                }
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for block in blocks {
+                        visit(&block.stmts, depth, maximum);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut maximum = 0;
+    visit(stmts, 0, &mut maximum);
+    maximum
+}
+
 struct CallFixupA64 {
     instr_byte_offset: usize,
     target: String,
@@ -52,6 +85,8 @@ struct Aarch64Emitter<'a> {
     slot_offsets: Vec<i32>, // positive byte offset from `x29` (`fp`) or `sp` within frame
     slot_is_slice: Vec<bool>,
     frame_size: u32,
+    range_temp_base: i32,
+    range_depth: usize,
 }
 
 impl<'a> Aarch64Emitter<'a> {
@@ -77,6 +112,8 @@ impl<'a> Aarch64Emitter<'a> {
             slot_offsets: Vec::new(),
             slot_is_slice: Vec::new(),
             frame_size: 16,
+            range_temp_base: 0,
+            range_depth: 0,
         }
     }
 
@@ -511,6 +548,13 @@ impl<'a> Aarch64Emitter<'a> {
             self.slot_is_slice.push(matches!(&loc.ty, crate::ast::Type::Slice { .. }));
             cur += (loc.qword_count.max(1) as i32) * 8;
         }
+        // Cached range ends live in the fixed frame, not in the transient
+        // expression-call stack.  Thus returns, breaks, and nested loops need
+        // no dynamic unwinding and each nested loop has its own live end.
+        let range_depth = max_for_range_depth(&func.body);
+        self.range_temp_base = cur;
+        self.range_depth = 0;
+        cur += (range_depth as i32) * 8;
         self.frame_size = ((cur as u32) + 15) & !15;
 
         // Prologue: `SUB SP, SP, #frame` ; `STP X29, X30, [SP]` ; `MOV X29, SP`
@@ -795,12 +839,20 @@ impl<'a> Aarch64Emitter<'a> {
                 body, ..
             } => {
                 let iter_off = self.slot_offsets[*iter_slot];
+                let end_off = self.range_temp_base + (self.range_depth as i32) * 8;
+                self.range_depth += 1;
+
+                // Materialize both bounds before entering the header.  In
+                // particular, `end` is not re-evaluated after a body mutation
+                // or on the final, empty-range check.
                 self.emit_expr(start);
                 self.emit_str_fp_off(0, iter_off);
-                let hdr = self.code.len();
                 self.emit_expr(end);
-                self.emit_mov_reg(1, 0); // `X1 = end`
+                self.emit_str_fp_off(0, end_off);
+
+                let hdr = self.code.len();
                 self.emit_ldr_fp_off(0, iter_off); // `X0 = iter`
+                self.emit_ldr_fp_off(1, end_off); // `X1 = cached end`
                 self.emit32(0xEB01_001F); // `CMP X0, X1`
                 let bge_off = self.code.len();
                 self.emit32(0x5400_000A); // `B.GE exit`
@@ -816,6 +868,7 @@ impl<'a> Aarch64Emitter<'a> {
                 let rel_exit = ((exit_off as isize) - (bge_off as isize)) / 4;
                 let bge = 0x5400_000A | (((rel_exit as i32 as u32) & 0x7FFFF) << 5);
                 self.code[bge_off..bge_off + 4].copy_from_slice(&bge.to_le_bytes());
+                self.range_depth -= 1;
             }
             SirStmt::CfgGraph { entry, blocks } => {
                 if blocks.is_empty() {

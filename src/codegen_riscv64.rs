@@ -43,6 +43,39 @@ pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>)->Resu
     ))
 }
 
+fn max_for_range_depth(stmts: &[SirStmt]) -> usize {
+    fn visit(stmts: &[SirStmt], depth: usize, maximum: &mut usize) {
+        for stmt in stmts {
+            match stmt {
+                SirStmt::ForRange { body, .. } => {
+                    *maximum = (*maximum).max(depth + 1);
+                    visit(body, depth + 1, maximum);
+                }
+                SirStmt::If { then_body, else_body, .. } => {
+                    visit(then_body, depth, maximum);
+                    visit(else_body, depth, maximum);
+                }
+                SirStmt::While { body, .. } => visit(body, depth, maximum),
+                SirStmt::Switch { cases, default_body, .. } => {
+                    for (_, body) in cases {
+                        visit(body, depth, maximum);
+                    }
+                    visit(default_body, depth, maximum);
+                }
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for block in blocks {
+                        visit(&block.stmts, depth, maximum);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut maximum = 0;
+    visit(stmts, 0, &mut maximum);
+    maximum
+}
+
 struct CallFixupRv {
     instr_off: usize,
     target: String,
@@ -59,6 +92,8 @@ struct Riscv64Emitter<'a> {
     slot_is_slice: Vec<bool>,
     param_is_slice: Vec<bool>,
     frame_size: i32,
+    range_temp_base: i32,
+    range_depth: usize,
 }
 
 impl<'a> Riscv64Emitter<'a> {
@@ -81,6 +116,8 @@ impl<'a> Riscv64Emitter<'a> {
             slot_is_slice: Vec::new(),
             param_is_slice: Vec::new(),
             frame_size: 32,
+            range_temp_base: 0,
+            range_depth: 0,
         }
     }
 
@@ -487,6 +524,13 @@ impl<'a> Riscv64Emitter<'a> {
             self.slot_is_slice.push(matches!(&loc.ty, crate::ast::Type::Slice { .. }));
             cur -= bytes;
         }
+        // Keep cached range ends in fixed frame storage.  The depth-based
+        // slots remain live across nested loops and need no return/break
+        // unwinding of the transient expression stack.
+        let range_depth = max_for_range_depth(&func.body);
+        self.range_temp_base = cur;
+        self.range_depth = 0;
+        cur -= (range_depth as i32) * 8;
         self.frame_size = ((-cur) + 15) & !15;
 
         // Prologue: `ADDI sp, sp, -frame` ; `SD ra, (frame-8)(sp)` ; `SD s0, (frame-16)(sp)` ; `ADDI s0, sp, frame`
@@ -646,6 +690,40 @@ impl<'a> Riscv64Emitter<'a> {
                     let j = Self::enc_j(rel as i32, 0, 0b1101111);
                     self.code[j_end..j_end + 4].copy_from_slice(&j.to_le_bytes());
                 }
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body, ..
+            } => {
+                let iter_off = self.slot_offsets[*iter_slot];
+                let end_off = self.range_temp_base - (self.range_depth as i32) * 8;
+                self.range_depth += 1;
+
+                // Cache both bounds before the loop header.  The end value is
+                // read from the fixed frame on every comparison, never from a
+                // fresh evaluation of the source expression.
+                self.emit_expr(start);
+                self.emit_sd_fp(10, iter_off);
+                self.emit_expr(end);
+                self.emit_sd_fp(10, end_off);
+
+                let hdr = self.code.len();
+                self.emit_ld_fp(10, iter_off); // a0 = iter
+                self.emit_ld_fp(11, end_off); // a1 = cached end
+                let bge_off = self.emit_branch(11, 10, 0b101); // BGE iter, end
+                for s in body {
+                    self.emit_stmt(s, tail_hdr);
+                }
+                self.emit_ld_fp(10, iter_off);
+                self.emit32(Self::enc_i(1, 10, 0, 10, 0b0010011)); // ADDI a0, a0, 1
+                self.emit_sd_fp(10, iter_off);
+                let back = self.emit_jump();
+                self.patch_jump(back, hdr);
+                let exit = self.code.len();
+                self.patch_branch(bge_off, exit, 11, 10, 0b101);
+                self.range_depth -= 1;
             }
             SirStmt::CfgGraph { entry, blocks } => {
                 if blocks.is_empty() {
