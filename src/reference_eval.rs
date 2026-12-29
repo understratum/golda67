@@ -362,7 +362,7 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let view=expression(&args[0],env,p,fuel,depth,obs,heap)?;
                     let idx=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
                     let Value::Slice { buffer, offset, len }=view else {return Err(EvalError::Type)};
-                    if idx<0||(idx as usize)>=len { if *is_f32 {Value::FloatBits(0)} else {Value::Int(0)} }
+                    if idx<0||(idx as usize)>=len { return Err(EvalError::Bounds); }
                     else {
                         let raw=heap.read_bytes(buffer,offset+(idx as usize)*(*elem_size as usize),*elem_size as usize)?;
                         slice_get_value(raw,*signed,*bits,*is_f32)
@@ -375,7 +375,8 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let idx=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
                     let val=expression(&args[2],env,p,fuel,depth,obs,heap)?;
                     let Value::Slice { buffer, offset, len }=view else {return Err(EvalError::Type)};
-                    if idx>=0&&(idx as usize)<len {
+                    if idx<0||(idx as usize)>=len { return Err(EvalError::Bounds); }
+                    {
                         let mut word=scalar_word(&val)?;
                         if *is_f32 { word=(f64::from_bits(word as u64) as f32).to_bits() as i64; }
                         let byte_offset=offset+(idx as usize)*(*elem_size as usize);
@@ -400,6 +401,18 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                         Value::Heap(b)=>Value::Int(heap.word_len(b)? as i64),
                         Value::Slice { len, .. }=>Value::Int(len as i64),
                         _=>return Err(EvalError::Type),
+                    }
+                },
+                StrByteAt=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    // Total form (OOB idx or unknown StrId -> -1, mirroring
+                    // trust/CTFE). The scalar zone holds no string values,
+                    // so only a StrId-literal base resolves; any other base
+                    // is Unsupported -- distinguishable from a -1 result.
+                    let idx=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    match &args[0] {
+                        SirExpr::StrId(i)=>Value::Int(p.strings.get(*i).and_then(|st| if idx>=0&&(idx as usize)<st.len() { Some(st.as_bytes()[idx as usize] as i64) } else { None }).unwrap_or(-1)),
+                        _=>return Err(EvalError::Unsupported),
                     }
                 },
                 _=>{
@@ -444,9 +457,12 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
             match hit { Some(v)=>v, None=>expression(fallback,env,p,fuel,depth,obs,heap)? }
         },
         // Class-C scalar forms (F2): semantics mirror the capsule oracle
-        // (`trust::eval_expr`) exactly, including its totalizations, so the
-        // two oracles cover the same SIR. Pinned by the parity grid in
-        // `parity_tests` below.
+        // (`trust::eval_expr`), so the two oracles cover the same SIR.
+        // Evaluator slice 1: Div/Rem/Index/SliceGet/SliceSet error
+        // identically in both (ZeroDivisor/Overflow/Bounds), Select and
+        // SafeGetOr are lazy in both, SafeDiv is total in both.
+        // RuntimeDivMagic remains deliberately totalized in both
+        // (d==0 -> 0, MIN/-1 wraps; pinned below).
         Popcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).count_ones())),
         Tzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).trailing_zeros())),
         Lzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).leading_zeros())),
@@ -563,8 +579,11 @@ fn statements(ss:&[SirStmt],env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mu
             }
             SirStmt::ForRange { iter_slot,start,end,body,.. }=>{
                 let mut cur=int(expression(start,env,p,fuel,depth,obs,heap)?)?;
+                // End evaluated exactly once, after start, before the loop
+                // (cached) -- audit finding 4. Re-evaluating per iteration
+                // would observe body mutations of the end expression.
+                let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
                 loop {
-                    let e=int(expression(end,env,p,fuel,depth,obs,heap)?)?;
                     if cur>=e { break; }
                     write(env,*iter_slot,Value::Int(cur))?;
                     match statements(body,env,p,fuel,depth,obs,heap)? { Flow::Return(v)=>return Ok(Flow::Return(v)), Flow::Break=>break, _=>{} }
@@ -773,7 +792,12 @@ mod parity_tests {
         ];
         let mut steps = 1_000_000usize;
         let mut stdout = String::new();
-        let got = crate::trust::eval_expr(e, &mut slots, fmap, &p.strings, &mut stdout, &mut steps);
+        // Evaluator slice 1: trust::eval_expr now errors on trapping
+        // forms instead of totalizing to 0. This helper only runs when
+        // the reference produced a scalar, so a trust error here is a
+        // genuine parity break, not an inconclusive case.
+        let got = crate::trust::eval_expr(e, &mut slots, fmap, &p.strings, &mut stdout, &mut steps)
+            .unwrap_or_else(|e| panic!("trust eval error {e:?} on {name} with env {vals:?} (reference gave {want})"));
         assert_eq!(got, want, "parity mismatch on {name} with env {vals:?}");
         Some(want)
     }

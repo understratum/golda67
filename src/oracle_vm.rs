@@ -65,7 +65,7 @@ enum Op {
     Call { function: usize, arguments: usize }, Return, Fail(EvalError),
     BufAlloc { kind:u8 }, BufFree { kind:u8 }, BufWrite, BufReadOr { target:usize }, SliceFromBuf,
     SliceGet { elem_size:u8, signed:bool, bits:u8, is_f32:bool }, SliceSet { elem_size:u8, is_f32:bool },
-    SliceSubslice { elem_size:u8 }, BufLen,
+    SliceSubslice { elem_size:u8 }, BufLen, StrByteAt { string: usize },
 }
 #[derive(Debug)]
 struct Instruction { fuel: usize, op: Op }
@@ -79,6 +79,10 @@ pub struct PreparedProgram {
     /// Number of program strings; seeds the shared allocation-ordinal
     /// scheme (memory_oracle pre-allocates one object per string).
     string_count: usize,
+    /// Program string bytes by id: the scalar zone holds no string
+    /// values, so StrByteAt compiles only for StrId-literal bases and
+    /// reads this table at run time (total: OOB idx -> -1).
+    strings: Vec<Vec<u8>>,
 }
 #[derive(Default)]
 pub struct Scratch {
@@ -94,7 +98,7 @@ enum Task<'a> {
 }
 struct Builder<'a> {
     tasks: Vec<Task<'a>>, code: Vec<Instruction>, pending_fuel: usize, labels: Vec<Option<usize>>,
-    names: &'a HashMap<String, usize>, limits: Limits, remaining: &'a mut usize,
+    names: &'a HashMap<String, usize>, strings: &'a [String], limits: Limits, remaining: &'a mut usize,
 }
 impl<'a> Builder<'a> {
     fn label(&mut self) -> Result<usize, EvalError> {
@@ -218,6 +222,16 @@ impl<'a> Builder<'a> {
                                     if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
                                     self.task(Task::Emit(Op::BufLen))?;
                                     self.task(Task::Expr(&args[0],next))?;
+                                },
+                                StrByteAt=>{
+                                    // Total form (-1 out of bounds). The VM scalar zone
+                                    // holds no string values, so only a StrId-literal
+                                    // base compiles; any other base stays Unsupported
+                                    // (distinguishable from a -1 result, never 0).
+                                    let string=match args.first() { Some(SirExpr::StrId(i)) if *i<self.strings.len()=>*i, _=>usize::MAX };
+                                    if args.len()!=2||string==usize::MAX{self.emit(Op::Fail(EvalError::Unsupported))?;continue;}
+                                    self.task(Task::Emit(Op::StrByteAt{string}))?;
+                                    self.task(Task::Expr(&args[1],next))?;
                                 },
                                 _=>{
                                     if let Some(arity)=fp_arity(*func){
@@ -480,7 +494,7 @@ impl PreparedProgram {
                 region_used = true;
                 let slice = f.body.get(range.0..range.1).ok_or(EvalError::Bounds)?;
                 if !region_slice_closed(slice) { return Err(EvalError::Unsupported); }
-                let mut code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(slice)?;
+                let mut code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, limits, remaining: &mut remaining }.build(slice)?;
                 // build() appends a fall-off-the-end Fail; drop exactly that
                 // terminal instruction and end the slice with our own return.
                 if matches!(code.last().map(|i| &i.op), Some(Op::Fail(EvalError::Unsupported))) { code.pop(); }
@@ -493,12 +507,12 @@ impl PreparedProgram {
                 }
                 functions.push(Function { code, params, ret: Ty::Void, locals: f.locals.len() });
             } else {
-                let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(&f.body)?;
+                let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, limits, remaining: &mut remaining }.build(&f.body)?;
                 functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len() });
             }
         }
         if region.is_some() && !region_used { return Err(EvalError::MissingFunction); }
-        Ok(Self { functions, names, limits, string_count: p.strings.len() })
+        Ok(Self { functions, names, limits, string_count: p.strings.len(), strings: p.strings.iter().map(|s| s.as_bytes().to_vec()).collect() })
     }
     pub fn execute(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> Result<Value, EvalError> {
         self.execute_observed(name, args, fuel, scratch).0
@@ -733,12 +747,9 @@ impl PreparedProgram {
                     let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
                     let view = pop(&mut s.values, frame.values_base)?;
                     let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
-                    let v = if idx < 0 || (idx as usize) >= len {
-                        if *is_f32 { Value::FloatBits(0) } else { Value::Int(0) }
-                    } else {
-                        let raw = s.heap.read_bytes(buffer, offset + (idx as usize) * (*elem_size as usize), *elem_size as usize)?;
-                        slice_get_value(raw, *signed, *bits, *is_f32)
-                    };
+                    if idx < 0 || (idx as usize) >= len { return Err(EvalError::Bounds); }
+                    let raw = s.heap.read_bytes(buffer, offset + (idx as usize) * (*elem_size as usize), *elem_size as usize)?;
+                    let v = slice_get_value(raw, *signed, *bits, *is_f32);
                     push(&mut s.values, v, self.limits.values)?;
                 }
                 Op::SliceSet { elem_size, is_f32 } => {
@@ -746,13 +757,12 @@ impl PreparedProgram {
                     let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
                     let view = pop(&mut s.values, frame.values_base)?;
                     let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
-                    if idx >= 0 && (idx as usize) < len {
-                        let mut word = scalar_word(&val)?;
-                        if *is_f32 { word = (f64::from_bits(word as u64) as f32).to_bits() as i64; }
-                        let byte_offset = offset + (idx as usize) * (*elem_size as usize);
-                        let canon = s.heap.write_bytes(buffer, byte_offset, *elem_size as usize, word)?;
-                        s.observations.push(Observation::HeapWrite { buffer, offset: byte_offset, value: canon });
-                    }
+                    if idx < 0 || (idx as usize) >= len { return Err(EvalError::Bounds); }
+                    let mut word = scalar_word(&val)?;
+                    if *is_f32 { word = (f64::from_bits(word as u64) as f32).to_bits() as i64; }
+                    let byte_offset = offset + (idx as usize) * (*elem_size as usize);
+                    let canon = s.heap.write_bytes(buffer, byte_offset, *elem_size as usize, word)?;
+                    s.observations.push(Observation::HeapWrite { buffer, offset: byte_offset, value: canon });
                     push(&mut s.values, Value::Void, self.limits.values)?;
                 }
                 Op::SliceSubslice { elem_size } => {
@@ -771,6 +781,13 @@ impl PreparedProgram {
                         _ => return Err(EvalError::Type),
                     };
                     push(&mut s.values, Value::Int(n as i64), self.limits.values)?;
+                }
+                Op::StrByteAt { string } => {
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let byte = self.strings.get(*string)
+                        .and_then(|s| if idx >= 0 && (idx as usize) < s.len() { Some(s[idx as usize] as i64) } else { None })
+                        .unwrap_or(-1);
+                    push(&mut s.values, Value::Int(byte), self.limits.values)?;
                 }
                 Op::Fail(e) => return Err(e.clone()),
             }
@@ -925,7 +942,7 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
 // length before allocation; jump/call/local references are validated.
 // Decoding never panics on malformed input, it returns Err.
 const REPLAY_MAGIC: &[u8; 4] = b"GVMP";
-const REPLAY_VERSION: u8 = 1;
+const REPLAY_VERSION: u8 = 2; // v2: program string table (StrByteAt) + Op::StrByteAt(33)
 
 fn w_u8(out: &mut Vec<u8>, v: u8) { out.push(v); }
 fn w_u64(out: &mut Vec<u8>, v: u64) { out.extend_from_slice(&v.to_le_bytes()); }
@@ -1020,6 +1037,7 @@ fn w_op(out: &mut Vec<u8>, op: &Op) {
         Op::SliceSet { elem_size, is_f32 } => { w_u8(out, 30); w_u8(out, *elem_size); w_u8(out, *is_f32 as u8); }
         Op::SliceSubslice { elem_size } => { w_u8(out, 31); w_u8(out, *elem_size); }
         Op::BufLen => w_u8(out, 32),
+        Op::StrByteAt { string } => { w_u8(out, 33); w_usize(out, *string); }
     }
 }
 
@@ -1103,6 +1121,7 @@ impl<'a> Cursor<'a> {
                   Op::SliceSet { elem_size, is_f32: is_f32 == 1 } }
             31 => { let elem_size = self.u8()?; if !matches!(elem_size, 1|2|4|8) { return Err(EvalError::Unsupported); } Op::SliceSubslice { elem_size } }
             32 => Op::BufLen,
+            33 => { let string = self.usize()?; Op::StrByteAt { string } }
             23 => Op::Fail(err_from_tag(self.u8()?)?),
             _ => return Err(EvalError::Unsupported),
         })
@@ -1122,6 +1141,7 @@ impl PreparedProgram {
             w_usize(&mut out, v);
         }
         w_usize(&mut out, self.string_count);
+        for s in &self.strings { w_usize(&mut out, s.len()); out.extend_from_slice(s); }
         w_usize(&mut out, self.functions.len());
         for (index, f) in self.functions.iter().enumerate() {
             let name = self.names.iter().find(|(_, &i)| i == index).map(|(n, _)| n.as_str()).unwrap_or("");
@@ -1158,6 +1178,11 @@ impl PreparedProgram {
         };
         let string_count = c.usize()?;
         if string_count > 1_000_000 { return Err(EvalError::ResourceLimit); }
+        let mut strings: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..string_count {
+            let len = c.usize()?;
+            strings.push(c.take(len)?.to_vec());
+        }
         let n_functions = c.usize()?;
         c.bounded(n_functions, limits.functions)?;
         let mut names: HashMap<String, usize> = HashMap::new();
@@ -1216,10 +1241,13 @@ impl PreparedProgram {
                     Op::FpIntrinsic(op, n) => {
                         if fp_arity(*op) != Some(*n) { return Err(EvalError::Unsupported); }
                     }
+                    Op::StrByteAt { string } => {
+                        if *string >= strings.len() { return Err(EvalError::Bounds); }
+                    }
                     _ => {}
                 }
             }
         }
-        Ok(Self { functions, names, limits, string_count })
+        Ok(Self { functions, names, limits, string_count, strings })
     }
 }
