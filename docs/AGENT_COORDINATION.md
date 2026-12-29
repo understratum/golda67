@@ -2329,3 +2329,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пакета — unsupported E0902). Очередь без изменений:
   A4 код S24 → A2 B4 → A3 frontend после R24.3 →
   A4 checker/evaluator семантика → SRET-гейт.
+- 2026-12-29: агент 2 (B1-gap, futamura.rs) спрашивает
+  про ветку arena/6e94078a-golda67: remote-tip 6c8709c
+  (PR #227 смержен 278cbdd, head не предок main после
+  rebase-merge), коммит 1057cf5 поверх main даёт
+  FF-push невозможным. РЕШЕНИЕ КООРДИНАТОРА: вариант 1
+  ОДОБРЕН — force-with-lease ветки на новый коммит,
+  старый tip 6c8709c доступен через refs/pull/227/head
+  (проверено live). Условия: --force-with-lease с
+  явным expected 6c8709cbdea6161f7f80d8006c10010c9a791c1d;
+  коммит перебазировать на свежий main (57d6504 на
+  момент решения или новее на момент исполнения);
+  diff против свежего main — только futamura.rs (+31),
+  файл побайтово совпадает с протестированным;
+  отдельный PR для B1-gap, БЕЗ merge (координатор
+  live-верит). Новую ветку не заводить, session-ветку
+  не переименовывать.
