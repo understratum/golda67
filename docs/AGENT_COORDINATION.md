@@ -2100,3 +2100,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   len rematerialization — сначала карта+пробник без кода;
   код (trust.rs) только после мержа API агента 3 (сигнал
   координатора, один писатель в trust.rs).
+- 2026-12-29: агент 4 сдал фазу 0 S24/C16 (read-only карта +
+  пробник, кода нет, trust.rs не тронут, дерево чисто).
+  Карта принята: сайт — owner step 3b после LICM; precondition
+  params.first == (Str, p0); guard count_slot_writes(body,p0)==0
+  (0/1 membership в collect_mutations scalars, слеп к Call-
+  упоминаниям, mem-базам и expr-stores); кандидат Let{n, StrLen
+  [Var(p0)]} с guard по rest; применение — две фазы
+  (sentinel Var(MAX) как в S21/S23, incl. CfgGraph-термы),
+  Let сохраняется; счётчиков у сайта нет. Пробник: ДОСТИЖИМО
+  с plain sources (в отличие от S21–S23) — пины p7 на число
+  адмишенов по программе замерять/объяснять каждый; запись p0
+  с исходника запрещена (E0109, params immutable), Call между
+  Let и use сайт пропускает (guard слеп) — форма для deny-
+  усиления. РЕШЕНИЯ: Q1 — зеркало сайта, судим по срезу от Let,
+  чтений до def не требовать (сайт их не трогает, witness не
+  расширять). Q2 — одобрено усиление F4-lite licm_scan_writes
+  по окну для p0 и n (Call-kill упоминаний, mems, expr-store
+  скан), safe-direction как в S23; Call-форма из пробника —
+  поведенческий пин. Код фазы 1 — после сигнала о мерже
+  trust-API агента 3.
