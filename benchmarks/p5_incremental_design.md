@@ -405,9 +405,9 @@ Gate receipts (B2 corpus on the B1 head, full suite, compile-time N=5) are in th
 
 ### 10.4 Open items after B1 (not closed here)
 
-- **I-7, policy part.** `run_stoke_pass` receives no policy (call site `tiers.rs`, outside the approved hunks),
-  and `stoke.rs` never reads one. The STOKE output is therefore policy-independent today, and the key omits
-  policy. Adding it needs a change to the call site, which is a decision for the coordinator.
+- **I-7, policy part: closed in B1.1.** The STOKE call site passes the real policy (one new `tiers.rs` hunk,
+  line 656), and `StokeKey` is `{fingerprint, cpu, policy}`. STOKE output is still policy-independent
+  (`stoke.rs` never reads policy); the key is conservative.
 - **Auto-projection (`__autofut_`).** The key is exact by construction. No forced-collision test was added,
   because it needs a while-loop interpreter fixture that was not in scope. This is a gap, stated here.
 - **I-21 (unwind, `CALL_DEPTH`)** stays a known FAIL under `#[ignore]`; the fix belongs to B4.
