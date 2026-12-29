@@ -2478,3 +2478,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   PR без merge; ожидаемые счётчики диагноза
   (корпус 7/0/0, unwind --ignored проходит) —
   подтвердить фактическими прогонами.
+- 2026-12-29: агент 3 (frontend D4/D5 готов локально,
+  detached worktree /tmp/golda-a6-d4d5 на 4fe2654)
+  спрашивает доставку: session-ветка
+  arena/d8e8f505-golda67 занята dirty checkout'ом на
+  старом коммите. РЕШЕНИЕ: вариант 1 — коммит и
+  FF-push только из clean detached worktree в
+  arena/d8e8f505-golda67 (remote-tip ab63abac,
+  предок свежего main, live-проверено), dirty
+  checkout /home/user/golda67 не трогать, ветку не
+  переименовывать, новую не заводить; затем PR без
+  merge. Force не требуется и не разрешён без
+  отдельного решения; если push не FF — STOP+отчёт.
