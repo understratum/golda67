@@ -2426,3 +2426,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   test — вне scope, caveat сохранён. Разблокировано:
   frontend-пакет агента 3 (pending drain,
   floor/overflow lowering).
+- 2026-12-29: агент 2 PR #232 (futamura __autofut_
+  forced-collision тест, +31 cfg(test)) координатором
+  смержен (e713f4a): checks 6/6 на 7e36fac, MERGEABLE,
+  prod-тела не тронуты, негативный контроль агента
+  (hash-only → left 656565) засчитан. Разбор красного
+  гейта на main (координатор, по тестам): падения
+  inline_expansion_tests site_reproducer_arg0_denied
+  и site_block_registry_nested_denied — НЕ регрессия
+  бэкенда, а устаревшие ожидания, пинившие до-#229
+  дефектный R→L порядок как «baseline» (41,7,49);
+  фактический вывод 7,41,49 — корректный source
+  L→R по решению D1. Фикс отдельным PR агента 6
+  (владелец #229): ожидания → source order +
+  восстановить дискриминацию hard-deny ассертом на
+  whole_prog_inlined (run_src его возвращает, тесты
+  сейчас игнорируют), т.к. output-only при новом
+  порядке не различает deny и hoist. Полный сьют
+  main до фикса: только эти 2 падения (агент 2,
+  2911 passed/2 failed на 57d6504). Дальше по
+  очереди агента 2: B4 I-21 variant A.
