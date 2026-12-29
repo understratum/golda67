@@ -2674,3 +2674,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   total); parity-пины по каждой дивергенции.
   Checker droppable/C14/DCE-гейты — срез 2
   отдельным PR после среза 1.
+- 2026-12-29: R24.4 ЗАКРЫТ — PR #236 агента 3
+  координатором проверен по diff и смержен
+  (f203646, 6/6 на 7524fd9): аддитивные budgeted
+  counterparts tiers (legacy wrappers через None без
+  ensure_ok/зарядов — байт-поведение сохранено),
+  Phase B через run_whole_program_opt_with_budget,
+  ensure_tier_budget на входе/scoped/O0/границах фаз/
+  финале budgeted-пути, wiring lib.rs явных
+  *_with_budget API (бюджет клонируется до move в
+  SinglePassCompiler) и frontend compile() capture
+  до compile_unoptimized. Тесты агента: differential
+  cold/warm, k-граница+sticky, poisoned scoped/O0,
+  shared frontend→tier, остановка перед Phase C;
+  lib 268/262 baseline, compiler 146/146.
+  Non-goals соблюдены: CLI check legacy, revision
+  без адаптера, verifier/scoped/workers/cache не
+  тронуты, whole-pipeline атомарность не заявлена.
+  Попавшийся по ходу баг wiring (Phase-B заряды в
+  legacy lib-paths, 21 падение) агентом найден
+  сравнением с baseline и исправлен до delivery.
