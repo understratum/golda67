@@ -2732,3 +2732,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   accounting: сайты/варианты/риски/diff/тесты),
   verifier/workers/cache — следующими пакетами
   после решения по revision.
+- 2026-12-29: агент 3 сдал revision-адаптер пакет
+  (read-only, база f203646; сайты tiers:1109/verified:
+  90,123-132 сверены координатором). РЕШЕНИЕ:
+  Option 1 одобрен — узкий Phase-B срез по образцу
+  R24.4: аддитивный optimize_revision_with_tier_
+  with_budget (legacy wrapper без изменений),
+  ensure_ok до edit() (fail-fast до deep clone) и
+  перед commit(); tiers budgeted API внутри;
+  verified.rs НЕ тронут. Явный residual в PR-body:
+  deep clone verified.rs:124 и commit verifier/Arc
+  вне бюджета; full adapter accounting — Option 2
+  отдельным пакетом после дизайна deep-size
+  measurement без пересечения с Phase-B charges
+  (готового budgeted deep-clone API нет — блокер
+  зафиксирован пакетом). Exact k среза 1 =
+  только Phase-B заряды; тесты: over-limit E0905
+  по трём осям + sticky, baseline неизменен/usable,
+  exact публикует только revalidated, differential
+  O0-O3 vs legacy. Отдельный PR без merge.
