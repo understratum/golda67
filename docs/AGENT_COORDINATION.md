@@ -2302,3 +2302,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   mapped_*; Assert→E0902 на AArch64 cross) без заявления
   их корректности; E0201/E0202 в lifetime-пинах не
   различены — отметить явно.
+- 2026-12-29: агент 6 — docs-PR #228 смержен (244322d,
+  аудит теперь в main). Backend-порядок пакет PR #229
+  координатором проверен live и смержен (57d6504):
+  one-shot 6/6 pass на head 58bccb5, base свежий
+  244322d, MERGEABLE; diff 6 файлов (codegen
+  x86_64/aarch64/riscv64, qemu-targets.yml, новые
+  backend_evaluation_order_tests.rs, ожидание в
+  lazy_scalar_tests.rs). Поставлено: x86 general call
+  материализует аргументы L→R в temp-область (16B
+  align, reverse-marshal читает только снапшоты,
+  rsp-поправка на push); LEA base→index на трёх
+  таргетах; AArch64 Select cond-first lazy (явный
+  CMP после condition); x86 eager Select только при
+  trap-free предикате (Div/Rem/loads/calls/float/
+  nested — branched); SliceGet exit 102 на
+  AArch64/RISC-V + x86 base без порчи регистров
+  index. Execution-пины native+QEMU в CI (локально
+  у агента toolchain нет — прогоны только CI, так и
+  читать); x86 eager-гард запинен на уровне emission
+  (e2e-фикстура 1/0 отвергнута verifier range-proof);
+  aggregate snapshots + physical ABI contracts
+  зелёны расширенным CI. НЕ в пакете (след. пакет
+  агента 6, ещё не выдан): Div/Rem/SafeDiv guards на
+  всех таргетах, SliceSet trap-arms (non-x86 до
+  пакета — unsupported E0902). Очередь без изменений:
+  A4 код S24 → A2 B4 → A3 frontend после R24.3 →
+  A4 checker/evaluator семантика → SRET-гейт.
