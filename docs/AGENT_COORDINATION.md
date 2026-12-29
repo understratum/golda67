@@ -2514,3 +2514,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   P2 реализация, P4 R24.4, P5 B6/eager-lazy,
   P9 breadth, P10 релиз. ETA без P8 прежняя:
   2–3 недели оптимистично, 4 пессимистично.
+- 2026-12-29: PR #234 (агент 3, frontend D4/D5)
+  координатором проверен по diff и смержен
+  (7a09cf2, 6/6 на acee1bc): ForRange — drain
+  прелюдий + симметричный снапшот обеих границ при
+  эффектах в любой (mutable-start/end пины,
+  structural Var-ассерт); div_floor/mod_floor —
+  runtime-коррекция, края b=0→0 и MIN/−1→MIN/0 как
+  константный путь, DivOr обойдён ветвями; overflow —
+  снапшот операндов один раз, overflow_mul(a,0)=false
+  отдельной веткой; generated And/Or → lazy Select
+  (cross-target E0902 закрыт, all-target пин).
+  PR #233 (агент 6) смержен следом (5d016ea, 6/6):
+  inline_expansion ожидания → source order +
+  inl==0 deny-пины, бинарь теперь в CI qemu-step.
+  Агент 1: gate run 52536720383 (ed018f4) завершился
+  FAILURE — ждём его почанковый отчёт (RUNNING/RC);
+  до решения координатора PR/cleanup не делать,
+  main к этому моменту ушёл на 5d016ea.
