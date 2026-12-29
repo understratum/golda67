@@ -2556,3 +2556,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   AArch64/RISC-V (+порядок start→end→init в эмиссии),
   пины исполнением; evaluator-часть D4 — пакет A4
   после S24/B4. Агенты 5/7 — без назначений.
+- 2026-12-29: агент 3 сдал R24.4 decision-packet
+  (read-only, baseline main 5d016ea; сайты сверены
+  координатором: tiers.rs:511 legacy Phase-B вызов,
+  scoped identity :426-429, O0 :430-432, revision
+  :1022-1030). РЕШЕНИЕ: Option A одобрен в узкой
+  формулировке — Phase-B propagation бюджета;
+  Option B (полный tiers pipeline: verifier/scoped/
+  workers/cache/capsule) отклонён как расширение
+  scope в R22/R25/R26, Option C (fresh budget в
+  tiers) отклонён как не закрывающий инвокацию.
+  В объёме: аддитивные budgeted counterparts
+  optimize_program_with_tier(_policy) (legacy
+  wrappers сохранены, internal optional-budget);
+  run_whole_program_opt_with_budget на :511 с `?`;
+  ensure_ok на входе/границах/early-returns/финале
+  budgeted-пути (poisoned ⇒ E0905, здоровый бюджет +
+  scoped E0901 ⇒ прежний identity Ok); wiring
+  lib.rs/frontend.rs клонов бюджета до move в
+  SinglePassCompiler и capture до compile_unoptimized.
+  ВНЕ объёма (явные non-goals в PR): CLI main.rs
+  check остаётся legacy; budgeted-адаптер
+  optimize_revision_with_tier — отдельным решением;
+  verifier/scoped-scan/workers/cache/live reachability
+  residuals не тронуты; whole-pipeline атомарности
+  не заявлять (транзакционность только Phase-B).
+  Тесты по плану пакета пп.1–5 (differential O2/O3,
+  k−1/k/k+1 по трём осям со sticky-переиспользованием,
+  poisoned early-exits incl. scoped, shared
+  frontend→tier бюджет, E0905 останавливает Phase C).
+  Отдельный PR без merge, чистый worktree от main.
