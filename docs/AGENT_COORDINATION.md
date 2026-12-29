@@ -2231,3 +2231,48 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   по категориям; код/тесты до решений не менять. C14-нюанс
   аудита (raw Div и float-форма статически admit в обеих
   политиках) — статическое утверждение без e2e, так и читать.
+- 2026-12-29: координатор прочитал аудит агента 6 целиком
+  (c187ec0, 234 строки; статика без прогонов). РЕШЕНИЯ
+  ВЛАДЕЛЬЦА Legacy/Certified по категориям: (1) Порядок:
+  норма — source L→R везде; x86 general-call R→L = дефект
+  (фикс A6 материализацией), Certified до фикса не
+  сертифицирует effectful general-call на этом пути.
+  (2) Select/SafeGetOr:
+  норма lazy; eager допустим только при droppable+trap-free
+  обеих ветвей/fallback (Div/Index в eager-предикате — нет);
+  AArch64 cond-first lazy; trust — lazy семантика. (3) LEA:
+  норма base→index; effectful операнды материализуются в
+  порядке или reject; register-only не затронут. (4) Границы:
+  start→end→init, end exactly once cached (per-iteration
+  re-eval в reference/trust = дефект), fallback без re-eval
+  (значения, не выражения), pending-прелюдии drain до
+  заголовков. (5) DivOr/ModOr total: fallback при 0 и
+  MIN/−1, fallback lazy; floor-коррекция обязательна
+  (nonconstant lowering — баг); overflow-intrinsics snapshot
+  операндов ровно раз + верная zero-семантика; Div/Rem
+  trap на 0 и MIN/−1 на всех таргетах (guards), SafeDiv
+  total→0 с guard'ами везде; trust 0 вместо error — баг.
+  (6) C14: droppable(init) + запрет bypass early-exit между
+  def и use — hard gate в обеих политиках; FloatBin div/rem
+  не-droppable без NaN-доказательства. (7) Certified:
+  trap/NaN/nontermination preservation fail-closed по
+  DCE/DSE/LICM/C14; droppable-обязательства — correctness
+  hard gate в обеих политиках (Legacy admit-with-record —
+  только для semantics-preserving policy-denials, не для
+  снятия трапов); сканы через Return — termination-аудит.
+  (8) SRET/CfgGraph inlining: Certified требует witness-
+  гейта или явного exemption-proof; Legacy ungated только
+  при сохранении порядка/эффектов уровня S15; normal events
+  hard-deny обеих политик сохраняем. Bounds/load: Index —
+  precondition in-bounds (продюсеры доказывают; raw OOB =
+  ошибка evaluators, trust 0 неверен; C13 Index-hoist
+  требует BCE-discharge как SliceGet — амендмент A4);
+  SliceGet OOB = trap exit102 на всех таргетах (evaluators
+  error вместо 0; aarch64/riscv −22 фикс); SliceSet OOB =
+  trap (evaluators error вместо no-op; non-x86 arms — пакет
+  A6 честных trap-арм, до него unsupported E0902);
+  StrByteAt = −1 total (memory-oracle 0 чинить, ref/VM arms
+  добавить). Пакеты по порядку: docs-PR аудита (A6) →
+  backend order/traps (A6) → S24 код (A4, trust свободен) →
+  B4 (A2) → frontend lowering (A3 после R24.3) → checker/
+  evaluator семантика (A4) → SRET-гейт (после R24.3).
