@@ -1679,7 +1679,8 @@ pub fn run_whole_program_opt_with_budget(
         .map_err(|error| ac.resource(error))?;
     run_sret_inliner(&mut candidate, &mut candidate_report);
 
-    // R24.3's existing call-site reservation is intentionally unchanged.
+    // Registry construction, substitution/replay, and frozen S15 admission
+    // are charged at their actual budgeted operations below.
     run_callgraph_inliner_budgeted(&mut candidate, &mut candidate_report, &mut ac)
         .map_err(|error| ac.resource(error))?;
 
