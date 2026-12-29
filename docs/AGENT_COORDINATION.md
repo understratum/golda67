@@ -2002,3 +2002,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   построению общим хелпером, фикстура while-интерпретатора —
   follow-up). I-21 → B4, B6 отложен, eager/lazy гэп открыт.
   Следующий шаг агента 2: B1.1 (policy в StokeKey).
+- 2026-12-29: агент 2 сдал B1.1 PR #227 (head 6c8709c, база
+  89e43c4, 3 файла +97/−35). Координатор сверил вживую:
+  CLEAN/MERGEABLE, чеки 6/6 pass, tiers.rs — ровно одна ханка
+  @@656 (call site STOKE), frozen ноль; PR СМЕРЖЕН
+  координатором (merge 278cbdd). Реализация: run_stoke_pass/
+  stoke_try_synthesize принимают Policy, StokeKey =
+  {fingerprint, cpu, policy}; прод-вызов один (tiers:656),
+  внешних вызывающих нет (инвентаризация grep'ом по репо).
+  Отступление принято: вместо Policy в ключе локальный
+  KeyPolicy (Hash) с исчерпывающим From<Policy> — Policy без
+  Hash, а trust.rs занят API агента 3 (один писатель); новый
+  вариант Policy ломает сборку (fail-closed). Тест forced-
+  collision по политикам + негативный контроль (без политики
+  left:1 right:0, восстановлено побайтово cmp). Гейты кода
+  3b17046: focused stoke 4 pass; полный сьют FULL_EXIT=0
+  (142 бинаря, 2907 passed/0/2; lib 253, compiler 146);
+  B2-корпус 204/52, unwind FAIL тот же; медиана корпуса
+  N=5 15302 мс — env-специфична, с B1 несравнима (раскрыто);
+  compile-time дельта НЕ замерялась и не заявляется —
+  принято дословно для key-only правки. I-7 ЗАКРЫТ целиком,
+  B1.1 закрыт. Инцидент окружения агента 2: песочница
+  пересобрана (локально чужие 73 файла не тронуты, работа в
+  отдельном worktree); локальный stash и /tmp/overlay_p5
+  пропали, overlay живёт только в origin refs/stash
+  (67861d3a) — решение владельца pending, единственный
+  открытый owner-пункт. Следующий шаг агента 2: B4-диагноз
+  I-21 (read-only: CALL_DEPTH lifecycle, root cause, варианты
+  фикса с владельцами файлов; код — после апрува, особенно
+  если фикс тронет trust.rs за API агента 3).
