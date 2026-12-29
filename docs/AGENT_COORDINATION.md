@@ -2824,3 +2824,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   fork-failure; specialized reductions exactly-once
   ревизия. Legacy/Certified по остаткам не нужны —
   нормы уже приняты решениями D1–D8/bounds.
+- 2026-12-29: агент 6 по backend-пакету №2 нашёл
+  блокер: у par_for нет fork-failure пути, а raw SIR
+  может содержать тела, невалидные для простого
+  serial fallback. РЕШЕНИЕ: (1) доставка кода впредь
+  — стандарт detached worktree + явный refspec
+  HEAD:arena/cfe3839c-golda67 (как #238), dirty
+  checkout не трогать, новая ветка/сессия не нужны;
+  (2) по существу — сначала СТАТИЧЕСКИЙ ОТЧЁТ без
+  кода: достижимость emit_fork_par_for (какие тела
+  реально доходят — verified-only или raw), валиден
+  ли serial fallback для каждого достижимого класса
+  тел, варианты fork-failure семантики (serial
+  fallback на кэше / fail-closed trap / иное) с
+  рекомендацией; специализированные reductions —
+  exactly-once ревизия статусом (чинить можно только
+  однозначные зеркала паттернов #238, остальное в
+  отчёт). Код par_for — после выбора варианта
+  координатором.
