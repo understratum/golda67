@@ -6109,7 +6109,9 @@ impl CodegenX86_64 {
     ) {
         self.emit_expr(&args[0], func, name_to_idx);
         self.code.push(0x50); // push a
+        self.emit(&[0x6A, 0x00]); // alignment qword while evaluating b
         self.emit_expr(&args[1], func, name_to_idx);
+        self.emit_add_rsp_bytes(8); // discard alignment qword
         self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rcx = b, rax = a
         self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz fallback
         let jz_fallback = self.code.len();
@@ -6133,6 +6135,7 @@ impl CodegenX86_64 {
         let fallback = self.code.len();
         self.patch_rel32(jz_fallback, fallback);
         self.patch_rel32(je_overflow, fallback);
+        // The saved dividend and alignment slot are already released here.
         self.emit_expr(&args[2], func, name_to_idx);
         let done = self.code.len();
         self.patch_rel32(jmp_done, done);
@@ -7689,7 +7692,9 @@ impl CodegenX86_64 {
                 self.emit(&[0x50, 0x52]); // push ptr, push len
                 self.emit_expr(&args[1], func, name_to_idx);
                 self.code.push(0x50); // push idx
+                self.emit(&[0x6A, 0x00]); // keep nested value calls 16-byte aligned
                 self.emit_expr(&args[2], func, name_to_idx); // rax = val
+                self.emit_add_rsp_bytes(8); // discard alignment qword
                 self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
                 self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
                 self.emit(&[0xBF, 102, 0, 0, 0]);

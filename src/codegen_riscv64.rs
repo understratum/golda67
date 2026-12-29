@@ -338,8 +338,15 @@ impl<'a> Riscv64Emitter<'a> {
         self.patch_jump(done_jump, done);
     }
 
-    fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
-        if elem_size != 8 {
+    fn emit_slice_get(
+        &mut self,
+        args: &[SirExpr],
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+        is_f32: bool,
+    ) {
+        if elem_size != 8 || !signed || bits != 64 || is_f32 {
             self.failure = Some("RV64 target SliceGet currently supports 64-bit elements only".into());
             // emit_verified returns this failure as E0902; never expose a
             // fabricated -22 result for an unsupported form.
@@ -353,23 +360,17 @@ impl<'a> Riscv64Emitter<'a> {
         self.emit32(Self::enc_i(0, 10, 0, 5, 0b0010011)); // t0 = index
         self.emit_pop_reg(11); // a1 = len
         self.emit_pop_reg(10); // a0 = ptr
-        let negative = self.code.len();
-        self.emit32(Self::enc_b(0, 0, 5, 0b100, 0b1100011)); // BLT t0, zero, invalid
-        let out_of_bounds = self.code.len();
-        self.emit32(Self::enc_b(0, 11, 5, 0b111, 0b1100011)); // BGEU t0, a1, invalid
+        let negative = self.emit_branch(0, 5, 0b100); // BLT t0, zero, invalid
+        let out_of_bounds = self.emit_branch(11, 5, 0b111); // BGEU t0, a1, invalid
         self.emit32(Self::enc_i(3, 5, 0b001, 5, 0b0010011)); // SLLI t0, t0, 3
         self.emit32(Self::enc_r(0, 5, 10, 0, 10, 0b0110011)); // ADD a0, a0, t0
         self.emit32(Self::enc_i(0, 10, 0b011, 10, 0b0000011)); // LD a0, 0(a0)
-        let skip_invalid = self.code.len(); self.emit32(Self::enc_j(0, 0, 0b1101111));
+        let skip_invalid = self.emit_jump();
         let invalid = self.code.len(); self.emit_exit_102();
         let end = self.code.len();
-        for at in [negative, out_of_bounds] {
-            let rel = (invalid as i32) - (at as i32);
-            let insn = if at == negative { Self::enc_b(rel, 0, 5, 0b100, 0b1100011) } else { Self::enc_b(rel, 11, 5, 0b111, 0b1100011) };
-            self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
-        }
-        let rel = (end as i32) - (skip_invalid as i32);
-        self.code[skip_invalid..skip_invalid + 4].copy_from_slice(&Self::enc_j(rel, 0, 0b1101111).to_le_bytes());
+        self.patch_branch(negative, invalid, 0, 5, 0b100);
+        self.patch_branch(out_of_bounds, invalid, 11, 5, 0b111);
+        self.patch_jump(skip_invalid, end);
     }
 
     fn emit_page_runtime_call(&mut self, func: StdFn, args: &[SirExpr]) {
@@ -894,9 +895,10 @@ impl<'a> Riscv64Emitter<'a> {
             }
             SirExpr::StdCall { func: StdFn::DivOr, args } => self.emit_div_or_mod_or(args, false),
             SirExpr::StdCall { func: StdFn::ModOr, args } => self.emit_div_or_mod_or(args, true),
-            SirExpr::StdCall { func: StdFn::SliceGet { elem_size, .. },
+            SirExpr::StdCall {
+                func: StdFn::SliceGet { elem_size, signed, bits, is_f32 },
                 args,
-            } => self.emit_slice_get(args, *elem_size),
+            } => self.emit_slice_get(args, *elem_size, *signed, *bits, *is_f32),
             SirExpr::StdCall { func: StdFn::SliceSet { elem_size, is_f32 }, args } => {
                 self.emit_slice_set(args, *elem_size, *is_f32)
             }

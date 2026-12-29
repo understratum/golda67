@@ -945,12 +945,12 @@ impl StdFn {
             StrParseFloat => mk(Arity::Exact(1), &[A::Str], R::Float, false, false),
             SliceFromBuf => mk(Arity::Exact(2), &[A::Owned, A::Int], R::Slice, false, false),
             SliceFromArray => mk(Arity::Exact(2), &[A::Array, A::Int], R::Slice, false, true),
-            SliceGet { elem_size, is_f32, .. } => mk(
+            SliceGet { elem_size, signed, bits, is_f32 } => mk(
                 Arity::Exact(2),
                 &[A::Slice, A::Int],
                 if is_f32 { R::Float } else { R::Int },
                 false,
-                elem_size == 8,
+                elem_size == 8 && signed && bits == 64 && !is_f32,
             ),
             SliceSet { elem_size, is_f32 } => mk(
                 Arity::Exact(3),
@@ -1104,7 +1104,7 @@ mod str_slice_array_schema_tests {
             let expected = matches!(
                 func,
                 StdFn::SliceFromArray
-                    | StdFn::SliceGet { elem_size: 8, .. }
+                    | StdFn::SliceGet { elem_size: 8, signed: true, bits: 64, is_f32: false }
                     | StdFn::SliceSet { elem_size: 8, is_f32: false }
                     | StdFn::SretBorrow
                     | StdFn::SretStore { .. }

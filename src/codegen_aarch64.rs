@@ -293,8 +293,15 @@ impl<'a> Aarch64Emitter<'a> {
         self.patch_jump(done_jump, done);
     }
 
-    fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
-        if elem_size != 8 {
+    fn emit_slice_get(
+        &mut self,
+        args: &[SirExpr],
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+        is_f32: bool,
+    ) {
+        if elem_size != 8 || !signed || bits != 64 || is_f32 {
             self.failure = Some("AArch64 target SliceGet currently supports 64-bit elements only".into());
             // emit_verified returns this failure as E0902; do not expose a
             // fabricated -22 result if an invalid form reaches this helper.
@@ -309,20 +316,17 @@ impl<'a> Aarch64Emitter<'a> {
         self.emit_pop_reg(1);
         self.emit_pop_reg(0);
         self.emit32(0xF100_005F); // CMP X2, #0
-        let negative = self.code.len(); self.emit32(0x5400_000B); // B.LT invalid
+        let negative = self.emit_cond_branch(0xB); // B.LT invalid
         self.emit32(0xEB01_005F); // CMP X2, X1
-        let out_of_bounds = self.code.len(); self.emit32(0x5400_0002); // B.HS invalid
+        let out_of_bounds = self.emit_cond_branch(0x2); // B.HS invalid
         self.emit32(0xD340_0000 | (61 << 16) | (60 << 10) | (2 << 5) | 2); // LSL X2, X2, #3
         self.emit32(0xF862_6800); // LDR X0, [X0, X2]
-        let skip_invalid = self.code.len(); self.emit32(0x1400_0000);
+        let skip_invalid = self.emit_jump();
         let invalid = self.code.len(); self.emit_exit_102();
         let end = self.code.len();
-        for (at, cond) in [(negative, 0xB_u32), (out_of_bounds, 0x2_u32)] {
-            let rel = ((invalid as isize - at as isize) / 4) as i32;
-            self.code[at..at + 4].copy_from_slice(&(0x5400_0000 | (((rel as u32) & 0x7FFFF) << 5) | cond).to_le_bytes());
-        }
-        let rel = ((end as isize - skip_invalid as isize) / 4) as i32;
-        self.code[skip_invalid..skip_invalid + 4].copy_from_slice(&(0x1400_0000 | ((rel as u32) & 0x03FF_FFFF)).to_le_bytes());
+        self.patch_cond_branch(negative, invalid, 0xB);
+        self.patch_cond_branch(out_of_bounds, invalid, 0x2);
+        self.patch_jump(skip_invalid, end);
     }
 
     fn emit_page_runtime_call(&mut self, func: StdFn, args: &[SirExpr]) {
@@ -1101,7 +1105,13 @@ impl<'a> Aarch64Emitter<'a> {
                 }
                 StdFn::DivOr => self.emit_div_or_mod_or(args, false),
                 StdFn::ModOr => self.emit_div_or_mod_or(args, true),
-                StdFn::SliceGet { elem_size, .. } => self.emit_slice_get(args, *elem_size),
+                StdFn::SliceGet { elem_size, signed, bits, is_f32 } => self.emit_slice_get(
+                    args,
+                    *elem_size,
+                    *signed,
+                    *bits,
+                    *is_f32,
+                ),
                 StdFn::SliceSet { elem_size, is_f32 } => self.emit_slice_set(args, *elem_size, *is_f32),
                 StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite => {
                     self.emit_page_runtime_call(*func, args);

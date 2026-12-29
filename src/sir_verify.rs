@@ -568,7 +568,7 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                             StdFn::MappedWrite=>args.len()==3,
                             StdFn::DropEmptyMappedPages=>args.len()==1,
                             StdFn::SliceFromArray=>args.len()==2,
-                            StdFn::SliceGet { elem_size:8,.. }=>args.len()==2,
+                            StdFn::SliceGet { elem_size:8,signed:true,bits:64,is_f32:false }=>args.len()==2,
                             StdFn::SliceSet { elem_size:8,is_f32:false }=>args.len()==3,
                             StdFn::DivOr | StdFn::ModOr=>args.len()==3,
                             StdFn::SretBorrow=>args.len()==1 && matches!(args.first(),Some(Var(slot)) if f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult"))),

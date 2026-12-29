@@ -405,6 +405,46 @@ fn slice_set_order_program() -> CompiledProgram {
     program
 }
 
+fn slice_set_computed_base_order_program() -> CompiledProgram {
+    let array = Type::Array(Box::new(Type::int()), 1);
+    let computed_base = SirExpr::StdCall {
+        func: StdFn::SliceFromArray,
+        args: vec![v(0), call("mark", vec![i(40)])],
+    };
+    let set = SirExpr::StdCall {
+        func: StdFn::SliceSet {
+            elem_size: 8,
+            is_f32: false,
+        },
+        args: vec![
+            computed_base,
+            call("mark", vec![i(41)]),
+            call("mark", vec![i(42)]),
+        ],
+    };
+    let main = function(
+        "main",
+        vec![],
+        vec![array],
+        Type::int(),
+        vec![
+            bind(
+                0,
+                SirExpr::ArrayRepeat {
+                    slot: 0,
+                    val: Box::new(i(7)),
+                    len: 1,
+                },
+            ),
+            expr(set),
+            ret(i(0)),
+        ],
+    );
+    let mut program = program(vec![main]);
+    program.funcs.push(mark_function());
+    program
+}
+
 fn fixtures() -> Vec<(&'static str, CompiledProgram, i32)> {
     vec![
         ("argument_order", argument_order_program(), 41),
@@ -497,6 +537,7 @@ fn fixtures() -> Vec<(&'static str, CompiledProgram, i32)> {
         ("slice_set_oob", slice_set_program(i(1), i(99), false), 102),
         ("slice_set_roundtrip", slice_set_program(i(0), i(91), true), 91),
         ("slice_set_index_before_value", slice_set_order_program(), 41),
+        ("slice_set_computed_base_first", slice_set_computed_base_order_program(), 40),
     ]
 }
 
@@ -589,6 +630,59 @@ fn unsupported_slice_set_shape_is_e0902_for_cross_targets() {
     for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         let error = golda::sir_verify::verify_target(&program, target).unwrap_err();
         assert_eq!(error.code, "E0902", "{target:?}: {}", error.title);
+        assert!(
+            error.title.contains("SliceSet") && error.title.contains("not implemented"),
+            "{target:?}: {}",
+            error.title
+        );
+    }
+}
+
+#[test]
+fn unsupported_slice_get_descriptor_is_e0902_for_cross_targets() {
+    let elem = Type::int();
+    let array = Type::Array(Box::new(elem.clone()), 1);
+    let slice = Type::Slice {
+        elem: Box::new(elem),
+        mutable: true,
+    };
+    for func in [
+        StdFn::SliceGet {
+            elem_size: 8,
+            signed: false,
+            bits: 64,
+            is_f32: false,
+        },
+        StdFn::SliceGet {
+            elem_size: 8,
+            signed: true,
+            bits: 64,
+            is_f32: true,
+        },
+    ] {
+        let main = function(
+            "main",
+            vec![array.clone(), slice.clone()],
+            vec![],
+            Type::int(),
+            vec![
+                expr(SirExpr::StdCall {
+                    func,
+                    args: vec![v(1), i(0)],
+                }),
+                ret(i(0)),
+            ],
+        );
+        let program = program(vec![main]);
+        for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
+            let error = golda::sir_verify::verify_target(&program, target).unwrap_err();
+            assert_eq!(error.code, "E0902", "{func:?} {target:?}: {}", error.title);
+            assert!(
+                error.title.contains("SliceGet") && error.title.contains("not implemented"),
+                "{func:?} {target:?}: {}",
+                error.title
+            );
+        }
     }
 }
 
