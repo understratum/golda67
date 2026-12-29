@@ -2654,3 +2654,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   checkout НЕ сверять и не трогать (204 записи как
   есть), новая ветка/сессия не нужны; затем PR без
   merge. Не-FF push ⇒ STOP+отчёт, force запрещён.
+- 2026-12-29: B4 ЗАКРЫТ — PR #237 агента 2
+  координатором проверен по diff и смержен
+  (b4eb516, 6/6 на bda4679): CallDepthGuard RAII в
+  trust eval_func заменяет оба restore (panic-unwind
+  восстанавливает глубину), heap-тесты I-22 красные
+  на pristine main и зелёные при A alone (STOP/
+  дизайн E не сработали), unwind-тест корпуса снят
+  с ignore (7/0/0, матрица 204/52 без изменений;
+  построчное сравнение с baseline — только
+  p5-строки). I-21/I-22 закрыты. Разблокирован
+  пакет агента 4 evaluator-семантика (срез 1):
+  trust Select/SafeGetOr lazy; Div/Rem error на 0 и
+  MIN/−1 во всех evaluators (SafeDiv total 0);
+  ForRange end ровно раз в reference/trust;
+  bounds/load: Index/SliceGet/SliceSet OOB = error
+  (не 0/no-op), StrByteAt OOB = −1 (memory-oracle
+  0 чинить, Unsupported-arm'ы добавить где норма
+  total); parity-пины по каждой дивергенции.
+  Checker droppable/C14/DCE-гейты — срез 2
+  отдельным PR после среза 1.
