@@ -170,3 +170,25 @@ fn for_range_drains_direct_and_aggregate_bound_preludes() {
         assert_eq!(out, "10\n20\n3\n0\n3\n3\n", "{tier:?}");
     }
 }
+
+#[test]
+fn for_range_captures_pure_start_before_effectful_end() {
+    let src = r#"
+        fn set(a: &mut [int], x: int) -> int { a[0] = x; return x }
+        fn main() -> int {
+            let mut values: [int; 1] = [0]
+            let mut total = 0
+            for i in values[0]..set(&mut values, 3) { total += i }
+            println(total)
+            println(values[0])
+            return 0
+        }
+    "#;
+    let program = compile_program(src);
+    golda::sir_verify::verify_program(&program).unwrap();
+    for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+        let (code, out) = run_native(src, "for_mutable_start", tier);
+        assert_eq!(code, 0, "{tier:?}");
+        assert_eq!(out, "3\n3\n", "{tier:?}");
+    }
+}

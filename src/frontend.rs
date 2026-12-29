@@ -11980,10 +11980,19 @@ impl SinglePassCompiler {
         let mut end_e = self.parse_expr()?;
         let end_needs_snapshot = !self.pending_stmts.is_empty()
             || !Self::expr_is_pure(&end_e.sir, &self.fn_sigs);
+        let mut end_pre = std::mem::take(&mut self.pending_stmts);
+        if end_needs_snapshot && !start_needs_snapshot {
+            // A pure start may read a variable that the end preludes mutate.
+            // Capture it now, before those preludes, without adding a temp for
+            // bounds that are both pure and free of pending preludes.
+            self.snapshot_pending_operand(&mut start_e)?;
+            let mut start_snapshot = std::mem::take(&mut self.pending_stmts);
+            start_pre.append(&mut start_snapshot);
+        }
         if end_needs_snapshot {
             self.snapshot_pending_operand(&mut end_e)?;
+            end_pre.extend(std::mem::take(&mut self.pending_stmts));
         }
-        let mut end_pre = std::mem::take(&mut self.pending_stmts);
         if !start_e.ty.is_int() || !end_e.ty.is_int() {
             return Err(Diagnostic::error(
                 "E0100",
