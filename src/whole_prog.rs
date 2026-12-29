@@ -157,16 +157,15 @@ fn wp_push_local_named(
     values: &mut Vec<LocalSlot>,
     prefix: &str,
     index: usize,
-    ty: Type,
+    ty: &Type,
 ) -> Result<(), BudgetError> {
     ac.charge_inl_name(prefix, index)?;
-    // `ty` is the owned value being moved into the new local.  Its clone at
-    // the call site is charged here; the name is formatted only after its
-    // allocation has been accounted for.
-    ac.charge_type_clone(&ty)?;
+    // Charge before cloning the borrowed type into the new local.  The name
+    // is formatted only after its allocation has been accounted for.
+    ac.charge_type_clone(ty)?;
     let local = LocalSlot {
         name: format!("{prefix}{index}"),
-        ty,
+        ty: ty.clone(),
         qword_count: 1,
     };
     ac.push_bounded(values, local)
@@ -2119,7 +2118,6 @@ fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Opti
 /// (structural hard-deny at any policy). First deny rolls the
 /// statement back to the last admitted event.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn wp_path_clone(ac: &mut WpAccounting<'_>, path: &[WpStep]) -> Result<Vec<WpStep>, BudgetError> {
     ac.charge_path_clone(path)?;
     Ok(path.to_vec())
@@ -3025,7 +3023,7 @@ fn inline_in_expr_budgeted(
                                     caller_locals,
                                     "__inl_arg_",
                                     tmp,
-                                    param_ty.clone(),
+                                    param_ty,
                                 )?;
                                 ac.push_bounded(
                                     prelude,
@@ -3083,14 +3081,22 @@ fn inline_in_expr_budgeted(
                                     ac.insert_bounded(&mut slot_map, ps, arg_e)?;
                                 } else {
                                     let tmp = caller_locals.len();
-                                    let ty = match callee_locals.get(ps) {
-                                        Some((_, local)) => {
-                                            ac.charge_type_clone(&local.ty)?;
-                                            local.ty.clone()
-                                        }
-                                        None => crate::ast::Type::int(),
-                                    };
-                                    wp_push_local_named(ac, caller_locals, "__inl_p_", tmp, ty)?;
+                                    match callee_locals.get(ps) {
+                                        Some((_, local)) => wp_push_local_named(
+                                            ac,
+                                            caller_locals,
+                                            "__inl_p_",
+                                            tmp,
+                                            &local.ty,
+                                        )?,
+                                        None => wp_push_local_named(
+                                            ac,
+                                            caller_locals,
+                                            "__inl_p_",
+                                            tmp,
+                                            &crate::ast::Type::int(),
+                                        )?,
+                                    }
                                     ac.push_bounded(
                                         prelude,
                                         SirStmt::Let {
@@ -3105,14 +3111,22 @@ fn inline_in_expr_budgeted(
                                 let init = wp_expr_clone(ac, init_e)?;
                                 let mapped_init = wp_subst_slots(ac, init, &slot_map)?;
                                 let new_slot = caller_locals.len();
-                                let ty = match callee_locals.get(*old_slot) {
-                                    Some((_, local)) => {
-                                        ac.charge_type_clone(&local.ty)?;
-                                        local.ty.clone()
-                                    }
-                                    None => crate::ast::Type::int(),
-                                };
-                                wp_push_local_named(ac, caller_locals, "__inl_l_", new_slot, ty)?;
+                                match callee_locals.get(*old_slot) {
+                                    Some((_, local)) => wp_push_local_named(
+                                        ac,
+                                        caller_locals,
+                                        "__inl_l_",
+                                        new_slot,
+                                        &local.ty,
+                                    )?,
+                                    None => wp_push_local_named(
+                                        ac,
+                                        caller_locals,
+                                        "__inl_l_",
+                                        new_slot,
+                                        &crate::ast::Type::int(),
+                                    )?,
+                                }
                                 ac.push_bounded(
                                     prelude,
                                     SirStmt::Let {
@@ -4238,7 +4252,7 @@ fn compute_reachable_funcs_budgeted(
     let mut stack = Vec::new();
     ac.reserve_set(&mut visited, 1)?;
     ac.reserve_vec(&mut stack, 1)?;
-    ac.allocation_bytes(root.len())?;
+    ac.charge_string_clone(root)?;
     stack.push(root.to_string());
 
     while let Some(cur) = stack.pop() {
@@ -4249,7 +4263,7 @@ fn compute_reachable_funcs_budgeted(
         // Charge both the set slot and the owned root/callee name before the
         // clone.  A duplicate is skipped without manufacturing another name.
         ac.reserve_set(&mut visited, 1)?;
-        ac.allocation_bytes(cur.len())?;
+        ac.charge_string_clone(&cur)?;
         visited.insert(cur.clone());
         if let Some(f) = map.get(cur.as_str()) {
             let mut callees = HashSet::new();
@@ -4369,7 +4383,7 @@ fn collect_callees_expr_internal(
     match e {
         SirExpr::Call { func_name, args } => {
             ac.reserve_set(out, 1)?;
-            ac.allocation_bytes(func_name.len())?;
+            ac.charge_string_clone(func_name)?;
             out.insert(func_name.clone());
             for arg in args {
                 collect_callees_expr_internal(arg, out, ac)?;
