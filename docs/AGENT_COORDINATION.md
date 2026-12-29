@@ -2631,3 +2631,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пакет агента 4 (checker/evaluator семантика по
   аудиту A6) — после мержа B4 (общий trust.rs,
   порядок A2→A4 по регионам eval_func/checker).
+- 2026-12-29: агент 6 правильно указал, что у
+  ordinary ForRange поля init нет (ast.rs:1496 —
+  только start/end), а start→end→init — это
+  ParReduce. РЕШЕНИЕ КООРДИНАТОРА по объёму
+  backend D4-пакета: вариант 2 (ForRange +
+  ParReduce), только backend-эмиссия: ForRange end
+  ровно раз/cached на AArch64/RISC-V; ParReduce —
+  порядок start→end→init и exactly-once выражений,
+  включая fork/fallback путь без re-eval. Evaluator
+  D4 (reference_eval/trust) — пакет агента 4 после
+  B4, не трогать; frontend не трогать (#234 закрыт).
+  Пины исполнением где формы достижимы на таргете,
+  недостижимые — честный emission-уровень/E0902.
