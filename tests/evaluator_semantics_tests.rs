@@ -432,8 +432,8 @@ fn forrange_end_evaluated_once_mutation_pin() {
         .and_then(|pp| pp.execute("main", &[], &mut 1_000_000, &mut Scratch::default()));
     assert_eq!(
         vv,
-        Ok(RefValue::Int(100)),
-        "VM re-evaluates end per head check (known VM-leg divergence)"
+        Ok(RefValue::Int(3)),
+        "VM caches end in a hidden local (evaluated once, like the other engines)"
     );
 }
 
