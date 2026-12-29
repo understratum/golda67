@@ -187,6 +187,8 @@ pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
     if let Some((_, Type::Str, p0)) = func.params.first() {
         let p0 = *p0;
         if count_slot_writes(&body, p0) == 0 {
+            // S24/C16 gate frame snapshot (checker reads params only).
+            let frame_snapshot = func.clone();
             for idx in 0..body.len() {
                 let cand = match &body[idx] {
                     SirStmt::Let {
@@ -206,7 +208,28 @@ pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
                 };
                 if let Some((n_slot, repl)) = cand {
                     if count_slot_writes(&body[(idx + 1)..], n_slot) == 0 {
-                        replace_slot_with_expr_in_stmts(&mut body[(idx + 1)..], n_slot, &repl);
+                        // S24/C16 gate: per-application admission
+                        // on the live body slice from the defining
+                        // Let; the applied rewrite is the site's
+                        // own two passes for this one candidate.
+                        let after_slice = {
+                            let mut v = body[idx..].to_vec();
+                            replace_slot_with_expr_in_stmts(&mut v[1..], n_slot, &repl);
+                            v
+                        };
+                        let witness = crate::trust::StmtWitness {
+                            rule: "len_rematerialization".to_string(),
+                            before: body[idx..].to_vec(),
+                            after: after_slice,
+                            callee: Some(Box::new(frame_snapshot.clone())),
+                        };
+                        if crate::trust::admit_len_rematerialization(&witness, report) {
+                            replace_slot_with_expr_in_stmts(
+                                &mut body[(idx + 1)..],
+                                n_slot,
+                                &repl,
+                            );
+                        }
                     }
                 }
             }
