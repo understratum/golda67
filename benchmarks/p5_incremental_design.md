@@ -368,3 +368,48 @@ to low. The corpus test `p5_fuel_boundary_never_agrees_when_exhausted` records t
   a valid lazy-template source is needed (not found in this package).
 - I-21 (CALL_DEPTH after unwind) is confirmed as an executable FAIL: after a panic at depth ~90, a clean
   depth-20 evaluation returns `None` instead of `Some(19)` (test `p5_unwind_in_interpreter_does_not_poison_thread`, ignored).
+
+## 10. B1 closed: seams and exact identities (doc addendum after the B1 PR)
+
+Implements the approved option (b) from section 8 and the fixes for I-1, I-7, I-8, I-10/I-11, I-13..I-15.
+Gate receipts (B2 corpus on the B1 head, full suite, compile-time N=5) are in the PR body, not repeated here.
+
+### 10.1 What changed
+
+- **I-1 (policy in the per-function cache), `src/tiers.rs`.** Hunks H0–H6 only, as listed in 8.2:
+  `use crate::trust::Policy`, field `policy` in `CacheEntry`, `lookup_with_policy` compares it, the call site
+  and the insert pass the real policy. The Certified XOR at the key is unchanged. The `lookup` shorthand
+  with Legacy is `#[cfg(test)]`, so ~20 existing test call sites do not change. Test H6
+  `forced_collision_across_policies_never_substitutes` forces equal bucket hashes.
+- **I-10/I-11 and I-13..I-15 (Futamura cache), `src/frontend.rs`.** Every reuse is keyed by
+  `kind:name:static_mask:static_values` (kinds `fut1`, `auto`, `fut2`, `fut3`). The 64-bit FNV hash no longer
+  decides reuse; it only seeds the readable target name. A name already owned by a different static tuple gets
+  a numeric suffix (`fresh_futamura_target_name`). Lazy predicates build the same key. The `__fut2_` predicate
+  derives its mask as `[true, false, ...]`, which is exactly the `static_param_indices == [0]` it checks.
+- **I-7 (STOKE key), `src/stoke.rs`.** The key is `StokeKey { fingerprint, cpu }`. A hit still re-checks cost
+  and bitvector equivalence on the current expression.
+- **I-8 (STOKE notes on hit), `src/stoke.rs`.** A hit pushes the same `STOKE_NOTE` as a miss.
+
+### 10.2 Test-only seams (compiled out of production)
+
+- `futamura::test_seams::ForcedStaticHash`: forces `StaticVal::fnv1a_hash_slice` on the current thread.
+- `stoke::test_seams::ForcedFingerprint`: forces `fingerprint_outputs` on the current thread.
+- Both are RAII guards that restore the previous value. Production bodies are unchanged.
+
+### 10.3 Negative controls (the tests must fail on the old behaviour)
+
+- Forced collision, first/second/third projection (`__fut1_`, `__fut2_`, `__fut3_`): with the `origin/main`
+  frontend, all three fail with `left: 1212, right: 1213`. With the fix they pass.
+- STOKE notes on hit: removing the hit note makes `cache_hit_reports_the_same_notes_as_the_miss` fail
+  (`left: []`).
+
+### 10.4 Open items after B1 (not closed here)
+
+- **I-7, policy part: closed in B1.1.** The STOKE call site passes the real policy (one new `tiers.rs` hunk,
+  line 656), and `StokeKey` is `{fingerprint, cpu, policy}`. STOKE output is still policy-independent
+  (`stoke.rs` never reads policy); the key is conservative.
+- **Auto-projection (`__autofut_`).** The key is exact by construction. No forced-collision test was added,
+  because it needs a while-loop interpreter fixture that was not in scope. This is a gap, stated here.
+- **I-21 (unwind, `CALL_DEPTH`)** stays a known FAIL under `#[ignore]`; the fix belongs to B4.
+- **I-23** stays low, per section 9.3.
+- **B6** stays deferred (section 8.3). **Eager/lazy coverage** stays a gap (section 9.4).
