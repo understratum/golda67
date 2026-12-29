@@ -450,7 +450,7 @@ fn hoist_assign_at(blocks: &[SirCfgBlock], id: usize) -> Option<(usize, SirExpr)
     })
 }
 
-fn eval_with(f: SirFunc, strings: Vec<String>, args: Vec<SirExpr>) -> i64 {
+fn eval_out(f: SirFunc, strings: Vec<String>, args: Vec<SirExpr>) -> golda::trust::InterpOutput {
     let main_fn = SirFunc {
         name: "main".to_string(),
         params: Vec::new(),
@@ -471,7 +471,11 @@ fn eval_with(f: SirFunc, strings: Vec<String>, args: Vec<SirExpr>) -> i64 {
         enums: Vec::new(),
         report: SuperoptReport::default(),
     };
-    golda::trust::eval_sir_program(&prog, 100_000).return_code
+    golda::trust::eval_sir_program(&prog, 100_000)
+}
+
+fn eval_with(f: SirFunc, strings: Vec<String>, args: Vec<SirExpr>) -> i64 {
+    eval_out(f, strings, args).return_code
 }
 
 /// StrByteAt DFA chain: root tests 'a', else-chain tests
@@ -559,7 +563,14 @@ fn site_index_chain_hoists_and_executes() {
     assert_eq!(eval_with(f.clone(), vec![], vec![int(0)]), 1);
     assert_eq!(eval_with(f.clone(), vec![], vec![int(1)]), 2);
     assert_eq!(eval_with(f.clone(), vec![], vec![int(2)]), 3);
-    assert_eq!(eval_with(f, vec![], vec![int(9)]), 0);
+    // Pin shift (evaluator slice 1, bounds table), measured: idx 9 is
+    // OOB for the len-5 array. The pre-slice trust oracle fabricated 0
+    // for OOB Index, taking the miss branch to a 0 return; Index OOB is
+    // now EvalError::Bounds (as in reference/memory), so the run errors
+    // (return_code -1, error Bounds) before any branch result.
+    let out = eval_out(f, vec![], vec![int(9)]);
+    assert_eq!(out.return_code, -1);
+    assert_eq!(out.error, Some(golda::reference_eval::EvalError::Bounds));
 }
 
 /// SliceGet graph shapes shared by the guarded (accept) and
@@ -733,5 +744,12 @@ fn site_batch_strbyte_accepts_slicegget_denies() {
     assert_eq!(eval_with(f.clone(), strings.clone(), vec![int(0), int(1), int(0)]), 12);
     assert_eq!(eval_with(f.clone(), strings.clone(), vec![int(0), int(0), int(1)]), 21);
     assert_eq!(eval_with(f.clone(), strings.clone(), vec![int(0), int(1), int(1)]), 22);
-    assert_eq!(eval_with(f, strings, vec![int(0), int(5), int(1)]), 0);
+    // Pin shift (evaluator slice 1, bounds table), measured: SliceGet
+    // idx 5 is OOB. The pre-slice trust oracle fabricated 0, yielding a
+    // 0 return; SliceGet OOB is now EvalError::Bounds in every
+    // evaluator, so the run errors (return_code -1, error Bounds). The
+    // in-bounds executions above (11/12/21/22) are unchanged.
+    let out = eval_out(f, strings, vec![int(0), int(5), int(1)]);
+    assert_eq!(out.return_code, -1);
+    assert_eq!(out.error, Some(golda::reference_eval::EvalError::Bounds));
 }
