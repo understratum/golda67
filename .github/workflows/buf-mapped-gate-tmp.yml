@@ -199,31 +199,57 @@ jobs:
           grep -E "FAILED$" gate-logs/full-c4.log | head -15 | while IFS= read -r l; do echo "::error title=full-c4-failed::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
           grep -A2 "panicked at" gate-logs/full-c4.log | head -24 | while IFS= read -r l; do echo "::error title=full-c4-panic::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           exit 0
-      - name: full-bins-examples-doc
-        id: full_bins_examples_doc
+      - name: full-bins-examples
+        id: full_bins_examples
         continue-on-error: true
         timeout-minutes: 45
         shell: bash
         run: |
           set +e
           mkdir -p gate-logs
-          cargo test --no-fail-fast --bins --examples --doc > gate-logs/full-bins-examples-doc.log 2>&1
-          echo $? > gate-logs/full-bins-examples-doc.rc
-          cat gate-logs/full-bins-examples-doc.rc
-      - name: full-bins-examples-doc diagnostics
+          cargo test --no-fail-fast --bins --examples > gate-logs/full-bins-examples.log 2>&1
+          echo $? > gate-logs/full-bins-examples.rc
+          cat gate-logs/full-bins-examples.rc
+      - name: full-bins-examples diagnostics
         if: always()
         continue-on-error: true
         shell: bash
         run: |
           set +e
-          rc=$(cat gate-logs/full-bins-examples-doc.rc 2>/dev/null || echo missing)
-          echo "::notice title=full-bins-examples-doc::RC=$rc"
-          if [ ! -f gate-logs/full-bins-examples-doc.log ]; then echo "::error title=full-bins-examples-doc::no log (step did not run)"; exit 0; fi
-          grep -E "^test result|targets? failed" gate-logs/full-bins-examples-doc.log | tail -3 | while IFS= read -r l; do echo "::notice title=full-bins-examples-doc::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
-          last=$(grep -E "^test |Running|Doc-tests" gate-logs/full-bins-examples-doc.log | tail -1 | cut -c1-200 | sed 's/%/%25/g')
-          echo "::notice title=full-bins-examples-doc-last-marker::$last"
-          grep -E "FAILED$" gate-logs/full-bins-examples-doc.log | head -15 | while IFS= read -r l; do echo "::error title=full-bins-examples-doc-failed::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
-          grep -A2 "panicked at" gate-logs/full-bins-examples-doc.log | head -24 | while IFS= read -r l; do echo "::error title=full-bins-examples-doc-panic::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          rc=$(cat gate-logs/full-bins-examples.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-bins-examples::RC=$rc"
+          if [ ! -f gate-logs/full-bins-examples.log ]; then echo "::error title=full-bins-examples::no log (step did not run)"; exit 0; fi
+          grep -E "^test result|targets? failed" gate-logs/full-bins-examples.log | tail -3 | while IFS= read -r l; do echo "::notice title=full-bins-examples::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
+          last=$(grep -E "^test |Running|Doc-tests" gate-logs/full-bins-examples.log | tail -1 | cut -c1-200 | sed 's/%/%25/g')
+          echo "::notice title=full-bins-examples-last-marker::$last"
+          grep -E "FAILED$" gate-logs/full-bins-examples.log | head -15 | while IFS= read -r l; do echo "::error title=full-bins-examples-failed::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
+          grep -A2 "panicked at" gate-logs/full-bins-examples.log | head -24 | while IFS= read -r l; do echo "::error title=full-bins-examples-panic::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-doc
+        id: full_doc
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --doc > gate-logs/full-doc.log 2>&1
+          echo $? > gate-logs/full-doc.rc
+          cat gate-logs/full-doc.rc
+      - name: full-doc diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-doc.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-doc::RC=$rc"
+          if [ ! -f gate-logs/full-doc.log ]; then echo "::error title=full-doc::no log (step did not run)"; exit 0; fi
+          grep -E "^test result|targets? failed" gate-logs/full-doc.log | tail -3 | while IFS= read -r l; do echo "::notice title=full-doc::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
+          last=$(grep -E "^test |Running|Doc-tests" gate-logs/full-doc.log | tail -1 | cut -c1-200 | sed 's/%/%25/g')
+          echo "::notice title=full-doc-last-marker::$last"
+          grep -E "FAILED$" gate-logs/full-doc.log | head -15 | while IFS= read -r l; do echo "::error title=full-doc-failed::$(printf '%s' "$l" | cut -c1-240 | sed 's/%/%25/g')"; done
+          grep -A2 "panicked at" gate-logs/full-doc.log | head -24 | while IFS= read -r l; do echo "::error title=full-doc-panic::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           exit 0
       - name: Verdict (all gate parts)
         if: always()
@@ -238,7 +264,8 @@ jobs:
           rc=$(cat gate-logs/full-c2.rc 2>/dev/null || echo missing); echo "full-c2=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/full-c3.rc 2>/dev/null || echo missing); echo "full-c3=$rc"; [ "$rc" = "0" ] || fail=1
           rc=$(cat gate-logs/full-c4.rc 2>/dev/null || echo missing); echo "full-c4=$rc"; [ "$rc" = "0" ] || fail=1
-          rc=$(cat gate-logs/full-bins-examples-doc.rc 2>/dev/null || echo missing); echo "full-bins-examples-doc=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-bins-examples.rc 2>/dev/null || echo missing); echo "full-bins-examples=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-doc.rc 2>/dev/null || echo missing); echo "full-doc=$rc"; [ "$rc" = "0" ] || fail=1
           exit $fail
       - name: Upload logs
         if: always()
