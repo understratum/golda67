@@ -165,9 +165,21 @@ fn p6_switch_handbuilt_tree_vm_agree_all_inputs() {
 fn p6_forrange_and_break_continue_tree_vm_native_agree() {
     let src = "fn main() -> int { let mut s = 0\nfor i in 0..10 { if i == 3 { continue } if i == 7 { break } s = s + i }\nreturn s }";
     let p = sir(src);
-    let rec = tree_vm_agree(&p, "main", &[]);
+    let tree = reference_eval::evaluate_observed(&p, "main", &[], &mut FUEL);
+    let vm = PreparedProgram::new(&p).unwrap();
+    let replay = vm.replay_record("main", &[], FUEL, &mut Scratch::default());
+    // Evaluator slice 1 (audit finding 4; decision: ForRange end evaluated
+    // exactly once): the tree oracle caches `end` before the loop, while
+    // the VM head still re-evaluates it on every check (i=0..7 -> 8 evals).
+    // Outcome/observations agree exactly; fuel_used differs by exactly the
+    // 7 extra literal-node evaluations (measured: tree 94, VM 101; the
+    // pre-fix pin asserted full-record equality). VM head caching is a
+    // separate VM-leg change, out of slice-1 scope.
+    assert_eq!(tree.outcome, replay.outcome);
+    assert_eq!(tree.observations, replay.observations);
     // 0+1+2+4+5+6 = 18 (3 skipped by continue, 7 stops via break)
-    assert_eq!(rec.outcome, Ok(Value::Int(18)));
+    assert_eq!(tree.outcome, Ok(Value::Int(18)));
+    assert_eq!(replay.fuel_used, tree.fuel_used + 7, "VM re-evaluates end per head check; tree evaluates once");
     assert_eq!(native_exit(src, "forrange"), 18);
 }
 
