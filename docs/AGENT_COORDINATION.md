@@ -2802,3 +2802,25 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Локальная ветка -w4 у агента была создана и сразу
   удалена, remote не затронут (зафиксировано,
   последствий нет). P1: 85→87 по факту мержа.
+- 2026-12-29: агент 6 сдал backend closure inventory
+  (read-only статика по f203646; на момент аудита
+  #238 был OPEN — с тех пор смержен 426800c, поэтому
+  ForRange-end-caching aarch64/riscv и ParReduce
+  порядок/fallback в main УЖЕ закрыты #238, повторно
+  не делать). Принято как supplement к аудиту.
+  Остатки распределены: (1) evaluator-семантика →
+  срез 1 агента 4 (уже выдан) + дополнение: DivOr/
+  ModOr в reference/VM/memory — total с lazy fallback
+  на 0 и MIN/−1 вместо Unsupported; trust Select/
+  SafeGetOr lazy, trust Div/Rem error, bounds/load
+  error-семантика, StrByteAt −1. (2) frontend-лиды
+  агента 6 → пакет агента 3 №2: div_trunc/div_exact
+  runtime без снапшота и MIN/−1 расхождение с
+  constant wrapping_div; @select pending preludes
+  без prelude-splitting как у expression-if; generic
+  stdcall fallback preludes DivOr/ModOr не lazy.
+  (3) backend-лиды → пакет агента 6 №2: par_for
+  end→start порядок и отсутствие serial fallback при
+  fork-failure; specialized reductions exactly-once
+  ревизия. Legacy/Certified по остаткам не нужны —
+  нормы уже приняты решениями D1–D8/bounds.
