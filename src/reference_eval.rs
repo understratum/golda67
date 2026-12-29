@@ -457,9 +457,12 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
             match hit { Some(v)=>v, None=>expression(fallback,env,p,fuel,depth,obs,heap)? }
         },
         // Class-C scalar forms (F2): semantics mirror the capsule oracle
-        // (`trust::eval_expr`) exactly, including its totalizations, so the
-        // two oracles cover the same SIR. Pinned by the parity grid in
-        // `parity_tests` below.
+        // (`trust::eval_expr`), so the two oracles cover the same SIR.
+        // Evaluator slice 1: Div/Rem/Index/SliceGet/SliceSet error
+        // identically in both (ZeroDivisor/Overflow/Bounds), Select and
+        // SafeGetOr are lazy in both, SafeDiv is total in both.
+        // RuntimeDivMagic remains deliberately totalized in both
+        // (d==0 -> 0, MIN/-1 wraps; pinned below).
         Popcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).count_ones())),
         Tzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).trailing_zeros())),
         Lzcnt(a)=>Value::Int(i64::from((int(expression(a,env,p,fuel,depth,obs,heap)?)? as u64).leading_zeros())),
@@ -789,7 +792,12 @@ mod parity_tests {
         ];
         let mut steps = 1_000_000usize;
         let mut stdout = String::new();
-        let got = crate::trust::eval_expr(e, &mut slots, fmap, &p.strings, &mut stdout, &mut steps);
+        // Evaluator slice 1: trust::eval_expr now errors on trapping
+        // forms instead of totalizing to 0. This helper only runs when
+        // the reference produced a scalar, so a trust error here is a
+        // genuine parity break, not an inconclusive case.
+        let got = crate::trust::eval_expr(e, &mut slots, fmap, &p.strings, &mut stdout, &mut steps)
+            .unwrap_or_else(|e| panic!("trust eval error {e:?} on {name} with env {vals:?} (reference gave {want})"));
         assert_eq!(got, want, "parity mismatch on {name} with env {vals:?}");
         Some(want)
     }
