@@ -2694,3 +2694,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Попавшийся по ходу баг wiring (Phase-B заряды в
   legacy lib-paths, 21 падение) агентом найден
   сравнением с baseline и исправлен до delivery.
+- 2026-12-29: SNAPSHOT №10 (с №9 в main легли
+  #233/#234/#235/#236/#237). ОЦЕНКА ~80% сейчас
+  (№9 ~78%). Волны: P0 ~98; P1 ~85 (69/385, срез
+  агента 1 в перепрогоне gate); P2 ~46; P3 ~61
+  (frontend D4/D5 #234 в main; evaluator-срез A4
+  выдан); P4 ~52 (R24.4 закрыт #236; остаток —
+  Option-B пункты verifier/workers/cache и
+  revision-адаптер, все под отдельными решениями);
+  P5 ~35 (B4 #237 закрыт — I-21/I-22; B6 отложен,
+  eager/lazy гэп открыт); P6 ~92 (inline-пины в CI
+  #233; backend D4 #238 — QEMU обе цели pass,
+  unreachable-cwd pending на момент snapshot'а,
+  в «сейчас» не засчитан до мержа); P7 ~98 (S24
+  #235 — класс C закрыт, остаток 0 + S15-оговорка);
+  P8 ~9; P9 ~70; P10 ~9. ПРОГНОЗ после in-flight
+  (A1 срез 91/385, A6 #238, A4 evaluator срез 1):
+  ~83% (P1 ~87, P6 ~94, P3 ~63). Хвост: P1 ~294
+  Host, P2 реализация, P4 Option-B пункты, P5
+  B6/eager-lazy, P9 breadth, P10 релиз, P8 owner.
+  ETA без P8 прежняя 2–3 недели / 4 pessimistic.
