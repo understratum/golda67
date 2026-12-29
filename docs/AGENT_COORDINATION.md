@@ -2276,3 +2276,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   backend order/traps (A6) → S24 код (A4, trust свободен) →
   B4 (A2) → frontend lowering (A3 после R24.3) → checker/
   evaluator семантика (A4) → SRET-гейт (после R24.3).
+- 2026-12-29: агент 1, Buf/Mapped gate run 52500140032
+  (cac8ebe): все части RC=0 (lib 253, focused 12+8,
+  compiler 146, c1/c3/c4/bins/doc), кроме full-c2 —
+  timeout 45 мин, RC=missing; последний маркер
+  utimes_microsecond_readback_all_tiers (таргет
+  linux_process_time_stage14_tests), Running-маркера нет
+  (маркер только test-строк). Тот же чанк в пред. run
+  прошёл ~31 мин ⇒ потолок/нестабильность, не pass.
+  РЕШЕНИЕ: вариант A с усилениями. c2 делится:
+  linux_process_time_stage14_tests — отдельным чанком,
+  остальные 34 — отдельным; partition-скрипт PARTITION_OK
+  пересобирается (140 tests/*.rs ровно по одному разу).
+  Всем чанкам — Running-маркеры таргета в аннотацию.
+  Таймаут 45 мин НЕ продлевать; RC=missing не pass;
+  ignore/пропуск таргета без решения координатора
+  запрещён. Изолированный таргет сам таймаутится или
+  таймаутится rest-чанк ⇒ STOP с Running-таргетом +
+  последним test-маркером, дальше не дробить без
+  координатора. Полный зелёный на финальном SHA ⇒
+  cleanup временного workflow ⇒ PR без merge; в PR —
+  дословная RC-таблица, отчёт по таймаутам и находки
+  1–4 запиненными (E0904 на O3 для BufWrite_BufRead;
+  BufCopy same-owner accepted; E0901 на return-арифметике
+  mapped_*; Assert→E0902 на AArch64 cross) без заявления
+  их корректности; E0201/E0202 в lifetime-пинах не
+  различены — отметить явно.
