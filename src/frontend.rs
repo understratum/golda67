@@ -12662,6 +12662,19 @@ impl SinglePassCompiler {
             (BinOp::Or, SirExpr::Bool(true), _) => SirExpr::Bool(true),
             (BinOp::Or, _, SirExpr::Bool(true)) => SirExpr::Bool(true),
             (BinOp::Or, SirExpr::Bool(false), rhs) => rhs.clone(),
+            // Keep generated logical predicates in the lazy Select form:
+            // cross-target verifiers reject Binary(And/Or), while Select
+            // preserves the same short-circuit evaluation on every backend.
+            (BinOp::And, lhs, rhs) => SirExpr::Select {
+                cond: Box::new((*lhs).clone()),
+                then_val: Box::new((*rhs).clone()),
+                else_val: Box::new(SirExpr::Bool(false)),
+            },
+            (BinOp::Or, lhs, rhs) => SirExpr::Select {
+                cond: Box::new((*lhs).clone()),
+                then_val: Box::new(SirExpr::Bool(true)),
+                else_val: Box::new((*rhs).clone()),
+            },
             (BinOp::Add, SirExpr::Int(a), SirExpr::Int(b)) => {
                 SirExpr::Int(a.wrapping_add(*b))
             }

@@ -211,3 +211,28 @@ fn for_range_captures_pure_bounds_around_effectful_bounds() {
         assert_eq!(out, "3\n3\n0\n0\n", "{tier:?}");
     }
 }
+
+#[test]
+fn runtime_floor_lowering_compiles_for_all_targets() {
+    let src = r#"
+        fn div(a: int, b: int) -> int { return @div_floor(a, b) }
+        fn modulo(a: int, b: int) -> int { return @mod_floor(a, b) }
+        fn main() -> int {
+            let mut a = -7
+            let mut b = 3
+            return div(a, b) + modulo(a, b)
+        }
+    "#;
+    for target in [
+        TargetOs::LinuxX86_64,
+        TargetOs::WindowsX86_64,
+        TargetOs::LinuxAarch64,
+        TargetOs::LinuxRiscv64,
+        TargetOs::BareMetalX86_64,
+    ] {
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|error| panic!("{target:?} {tier:?}: {error:?}"));
+        }
+    }
+}
