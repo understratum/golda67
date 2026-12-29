@@ -2463,3 +2463,18 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   операндов наблюдаема (счётчик/печать ровно раз).
   Отдельный PR, без merge. End-caching ForRange в
   evaluators/backends — не этот пакет.
+- 2026-12-29: СИГНАЛ агенту 2 на код B4 (I-21 variant A)
+  выдан: условие sequencing (R24.3/trust-API решён,
+  trust.rs свободен) выполнено мержем #231.
+  Реализация по принятому диагнозу: RAII
+  CallDepthGuard в eval_func (паттерн CtfeCallGuard),
+  Drop заменяет оба restore; обязательные heap-тесты
+  I-22 (fresh-thread эквивалентность после unwind:
+  slice-heap и expression capsule с вызовами);
+  красные heap-тесты при A alone ⇒ STOP + дизайн E
+  на апрув, без расширения. Два known-red
+  inline_expansion ожидания — не его фикс (пакет
+  агента 6), в отчёте B4-PR явно отделить. Отдельный
+  PR без merge; ожидаемые счётчики диагноза
+  (корпус 7/0/0, unwind --ignored проходит) —
+  подтвердить фактическими прогонами.
