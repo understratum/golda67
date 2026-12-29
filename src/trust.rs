@@ -4114,7 +4114,7 @@ pub struct StmtWitness {
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
     LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
-    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold, CfgBlockMerge, CfgBranchLoadHoist }
+    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold, CfgBlockMerge, CfgBranchLoadHoist, LenRematerialization }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4135,6 +4135,7 @@ impl StmtRule {
             "cfg_branch_temp_fold" => Self::CfgBranchTempFold,
             "cfg_block_merge" => Self::CfgBlockMerge,
             "cfg_branch_load_hoist" => Self::CfgBranchLoadHoist,
+            "len_rematerialization" => Self::LenRematerialization,
             _ => return None,
         })
     }
@@ -4327,6 +4328,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::CfgBranchTempFold => check_cfg_branch_temp_fold(w),
         StmtRule::CfgBlockMerge => check_cfg_block_merge(w),
         StmtRule::CfgBranchLoadHoist => check_cfg_branch_load_hoist(w),
+        StmtRule::LenRematerialization => check_len_rematerialization(w),
     }
 }
 
@@ -8564,6 +8566,238 @@ pub fn admit_cfg_branch_load_hoist(
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     match check_cfg_branch_load_hoist(w) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+/// `len_rematerialization` (C16): replacing reads of a local
+/// bound to `len(text)` (param 0, Str) by fresh `StrLen`
+/// computations after the defining Let (owner step 3b,
+/// ssa_opt.rs `run_ssa_mem_licm_dce`). Witness = body slice
+/// from the defining Let through the end of the body; the
+/// frame snapshot rides in `callee` (S15 pattern). Judged on
+/// the slice only (Q1): reads/writes before the Let neither
+/// help nor hurt -- the site replaces in `body[idx+1..]`
+/// only, and the checker mirrors exactly that window.
+/// The checker re-derives: the frame precondition
+/// (`params.first() == (_, Str, p0)`), n != p0, the candidate
+/// Let being exactly `Let{n, StrLen[Var(p0)]}`; builds the
+/// expected after itself by mirroring the site's two passes
+/// (pass 1: `replace_exact_subexpr` Var(n) -> sentinel
+/// Var(MAX) on top-level statement exprs; pass 2: sentinel
+/// subst of Var(n)/Var(MAX) -> fresh `StrLen[Var(p0)]`
+/// through nested bodies and CfgGraph block statements and
+/// Branch/Return terms); the Let itself is kept, as the
+/// site keeps it. Exact structural equality required.
+/// `StrLen` is total and pure: the oracle resolves the
+/// string handle (unknown handle -> empty -> length 0, no
+/// trap) and the VM loads the length field of the fat
+/// pointer -- the identical read the original Let already
+/// performed at its own point, so re-executing it at use
+/// points introduces no new trap or effect; the only
+/// semantic requirement is that Var(p0) still denotes the
+/// same string at every replaced read.
+/// Window obligations (Q2 strengthening, safe direction as
+/// S23): neither n nor p0 may be written in the window
+/// under F4-lite write rules -- direct Let/Assign writes,
+/// Call kills (any Call mentioning Var(n)/Var(p0) in its
+/// arguments counts as a write), mem-base writes and
+/// expr-side slot stores are all denied. The site's own
+/// guard (`count_slot_writes` over `collect_mutations`
+/// scalars) is blinder: it misses Call mentions, so a Call
+/// between the Let and a use is admitted by the site and
+/// denied here -- a pinned behavioral delta with identical
+/// semantics. Hard deny at any policy.
+fn cf_subst_sentinel_expr(e: &mut SirExpr, slot: usize, repl: &SirExpr) {
+    // Arm-for-arm mirror of ssa_opt::subst_var_sentinel_expr.
+    if matches!(e, SirExpr::Var(v) if *v == slot || *v == usize::MAX) {
+        *e = repl.clone();
+        return;
+    }
+    match e {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. }
+        | SirExpr::ArrayRepeat { val: a, .. } => cf_subst_sentinel_expr(a, slot, repl),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            cf_subst_sentinel_expr(lhs, slot, repl);
+            cf_subst_sentinel_expr(rhs, slot, repl);
+        }
+        SirExpr::Select { cond: a, then_val: b, else_val: c }
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c) => {
+            cf_subst_sentinel_expr(a, slot, repl);
+            cf_subst_sentinel_expr(b, slot, repl);
+            cf_subst_sentinel_expr(c, slot, repl);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                cf_subst_sentinel_expr(a, slot, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cf_subst_sentinel_stmt(s: &mut SirStmt, slot: usize, repl: &SirExpr) {
+    // Arm-for-arm mirror of ssa_opt::subst_var_sentinel_stmt.
+    match s {
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::FieldAssign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => cf_subst_sentinel_expr(e, slot, repl),
+        SirStmt::IndexAssign { idx, val, .. } => {
+            cf_subst_sentinel_expr(idx, slot, repl);
+            cf_subst_sentinel_expr(val, slot, repl);
+        }
+        SirStmt::If { cond, then_body, else_body } => {
+            cf_subst_sentinel_expr(cond, slot, repl);
+            for x in then_body {
+                cf_subst_sentinel_stmt(x, slot, repl);
+            }
+            for x in else_body {
+                cf_subst_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::While { cond, body } => {
+            cf_subst_sentinel_expr(cond, slot, repl);
+            for x in body {
+                cf_subst_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::ForRange { start, end, body, .. } => {
+            cf_subst_sentinel_expr(start, slot, repl);
+            cf_subst_sentinel_expr(end, slot, repl);
+            for x in body {
+                cf_subst_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            cf_subst_sentinel_expr(scrut, slot, repl);
+            for (_, b) in cases {
+                for x in b {
+                    cf_subst_sentinel_stmt(x, slot, repl);
+                }
+            }
+            for x in default_body {
+                cf_subst_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for x in &mut b.stmts {
+                    cf_subst_sentinel_stmt(x, slot, repl);
+                }
+                match &mut b.term {
+                    SirCfgTerm::Branch { cond, .. } => cf_subst_sentinel_expr(cond, slot, repl),
+                    SirCfgTerm::Return(Some(e)) => cf_subst_sentinel_expr(e, slot, repl),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cf_replace_slot_with_expr(stmts: &mut [SirStmt], slot: usize, repl: &SirExpr) {
+    // Arm-for-arm mirror of ssa_opt::replace_slot_with_expr_in_stmts
+    // (pass 1 sentinel-marking on top exprs, pass 2 subst).
+    let target = SirExpr::Var(slot);
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::Let { init: e, .. }
+            | SirStmt::Assign { val: e, .. }
+            | SirStmt::FieldAssign { val: e, .. }
+            | SirStmt::Expr(e)
+            | SirStmt::Return(Some(e)) => cf_replace_exact(e, &target, usize::MAX),
+            _ => {}
+        }
+        cf_subst_sentinel_stmt(s, slot, repl);
+    }
+}
+
+fn check_len_rematerialization(w: &StmtWitness) -> WitnessVerdict {
+    let Some(frame) = &w.callee else {
+        return deny(WD::PatternMismatch);
+    };
+    let Some((_, Type::Str, p0)) = frame.params.first() else {
+        return deny(WD::PatternMismatch);
+    };
+    let p0 = *p0;
+    if w.before.len() != w.after.len() || w.before.is_empty() {
+        return deny(WD::PatternMismatch);
+    }
+    let repl = SirExpr::StdCall { func: StdFn::StrLen, args: vec![SirExpr::Var(p0)] };
+    let n_slot = match &w.before[0] {
+        SirStmt::Let { slot, init } if *init == repl => *slot,
+        _ => return deny(WD::PatternMismatch),
+    };
+    if n_slot == p0 {
+        return deny(WD::PatternMismatch);
+    }
+    let mut exp = w.before.clone();
+    cf_replace_slot_with_expr(&mut exp[1..], n_slot, &repl);
+    if exp != w.after {
+        return deny(WD::PatternMismatch);
+    }
+    // Q2 window obligations: neither slot written in the
+    // window under F4-lite rules (direct writes, Call kills
+    // of Var mentions, mem bases, expr-side slot stores).
+    let mut wr = LicmWrites::default();
+    if !licm_scan_writes(&w.before[1..], &mut wr) {
+        return deny(WD::DroppedEffect);
+    }
+    if wr.all_mems
+        || wr.scalars.contains(&n_slot)
+        || wr.scalars.contains(&p0)
+        || wr.mems.contains(&n_slot)
+        || wr.mems.contains(&p0)
+    {
+        return deny(WD::DroppedEffect);
+    }
+    let prot: HashSet<usize> = HashSet::from([n_slot, p0]);
+    if w.before[1..].iter().any(|s| cf_stmt_store_into(s, &prot)) {
+        return deny(WD::DroppedEffect);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `len_rematerialization`: deterministic
+/// obligations (frame precondition + site-mirrored built
+/// expected-after + Q2 window scan), hard deny at ANY
+/// policy; the site applies each rematerialization only
+/// post-admission.
+pub fn admit_len_rematerialization(
+    w: &StmtWitness,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_len_rematerialization(w) {
         WitnessVerdict::Accept => {
             report.p7_admitted += 1;
             true
