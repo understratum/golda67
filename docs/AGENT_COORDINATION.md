@@ -2345,3 +2345,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   отдельный PR для B1-gap, БЕЗ merge (координатор
   live-верит). Новую ветку не заводить, session-ветку
   не переименовывать.
+- 2026-12-29: агент 6 backend-пакет №2 PR #230
+  координатором проверен live и смержен (3be3c54):
+  one-shot 6/6 pass на head 0c3ddf1, base 57d6504,
+  MERGEABLE; diff 6 файлов (codegen ×3,
+  intrinsic_contracts, sir_verify, тесты; +834/−102).
+  Поставлено: Div/Rem trap exit102 на 0 и MIN/−1 на
+  всех таргетах; SafeDiv total→0 с guard'ами;
+  DivOr/ModOr lazy fallback на 0 и MIN/−1; SliceSet
+  base→index→value + trap 102 OOB на всех таргетах
+  (x86 Var-base special-case убран в общий путь);
+  capability-admission ровно под реализованное
+  (SliceGet ужесточён до elem8+signed+bits64+!f32,
+  SliceSet elem8+!f32, Div/Rem/SafeDiv/DivOr/ModOr
+  допущены; And/Or по-прежнему unsupported) —
+  sir_verify тронут только в admission-списке.
+  Branch-range helpers fail-closed E0902 вместо
+  маскирования displacement; x86 operand-save
+  alignment pad вокруг вложенных вызовов. Пины:
+  runtime-helper фикстуры (0, MIN/−1, SafeDiv,
+  lazy fallback, SliceSet OOB/readback, computed-
+  base порядок 41/40, unsupported descriptors
+  E0902) native+QEMU в CI; локально у агента
+  toolchain нет — прогоны только CI. Backend-
+  очередь агента 6 по аудиту закрыта (осталась
+  frontend lowering часть — агент 3 после R24.3,
+  и checker/evaluator семантика — агент 4).
