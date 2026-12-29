@@ -2610,3 +2610,24 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   финальном SHA ⇒ cleanup ⇒ PR без merge по
   прежней схеме; повторный таймаут любого шага ⇒
   STOP с последней RUNNING из лога.
+- 2026-12-29: S24/C16 ЗАКРЫТ — PR #235 агента 4
+  координатором проверен по diff и смержен
+  (183540e, 6/6 на d62b48b, база 5d016ea): checker
+  len_rematerialization в trust.rs (precondition из
+  frame snapshot, кандидат ровно Let StrLen[p0],
+  expected-after зеркалом двух пассов сайта incl.
+  sentinel/CfgGraph, structural compare, licm_scan_
+  writes + expr-store скан окна для p0/n — строго
+  сильнее guard'а сайта, Call-kill запинен, hard
+  deny любой политики) + wiring per-candidate в
+  ssa_opt step 3b (deny не трогает кандидатов и
+  соседей, batch запинен) + 21 тест + docs.
+  Пины p7_admitted не сдвинулись (0 moves, вся
+  батарея зелёная); гейт стреляет в полном пайплайне
+  с plain sources (probe фазы-0 подтверждён);
+  A/B 19.67→19.83s warm. Остаток класса C: 0
+  (C1–C16 закрыты; C6 stage-2 отложен; S15
+  CfgGraph-оговорка без изменений). Следующий
+  пакет агента 4 (checker/evaluator семантика по
+  аудиту A6) — после мержа B4 (общий trust.rs,
+  порядок A2→A4 по регионам eval_func/checker).
