@@ -178,12 +178,14 @@ fn cpu_requirements_follow_immutable_revision_edits() {
     use golda::{verified::VerifiedRevision,codegen_x86_64::CodegenX86_64};
     let base=VerifiedRevision::new(program(vec![],vec![done()])).unwrap();
     let old=base.borrowed().for_target(TargetOs::LinuxX86_64).unwrap();assert_eq!(old.stats().exact_fma_operations,0);
-    let mut tx=base.edit();tx.program_mut().funcs[0].body.insert(0,print(fma(fl(1.0),fl(2.0),fl(3.0))));
+    let f0=base.function_id(&base.program().funcs[0].name).unwrap();
+    let mut tx=base.edit();tx.function_mut(&f0).unwrap().body.insert(0,print(fma(fl(1.0),fl(2.0),fl(3.0))));
     let next=tx.commit().unwrap();let receipt=next.borrowed().for_target(TargetOs::LinuxX86_64).unwrap();
     assert_eq!(receipt.stats().exact_fma_operations,1);
     CodegenX86_64::emit_verified(&receipt,&CpuFeatures::baseline(),false,false).unwrap();
     CodegenX86_64::emit_verified(&old,&CpuFeatures::baseline(),false,false).unwrap();
-    let mut tx=next.edit();tx.program_mut().funcs[0].body=vec![done()];let removed=tx.commit().unwrap();
+    let f0n=next.function_id(&next.program().funcs[0].name).unwrap();
+    let mut tx=next.edit();tx.function_mut(&f0n).unwrap().body=vec![done()];let removed=tx.commit().unwrap();
     let receipt=removed.borrowed().for_target(TargetOs::LinuxX86_64).unwrap();assert_eq!(receipt.stats().exact_fma_operations,0);
     CodegenX86_64::emit_verified(&receipt,&CpuFeatures::baseline(),false,false).unwrap();
 }

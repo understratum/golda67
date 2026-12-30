@@ -519,6 +519,19 @@ pub fn optimize_program_with_tier_policy(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: crate::trust::Policy,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None).map(|(report,_)|report)
+}
+
+/// Crate-internal (P2 S3): the legacy policy path, also returning the structural
+/// facts of the optimizer's final verification of `prog`. Used by the budget-free
+/// compile handoff; the public signatures above are unchanged.
+pub(crate) fn optimize_program_with_tier_policy_facts(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+) -> Result<(SuperoptReport, crate::verified::StructuralFacts), crate::diag::Diagnostic> {
     optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None)
 }
 
@@ -534,7 +547,7 @@ pub fn optimize_program_with_tier_policy_with_budget(
     policy: crate::trust::Policy,
     budget: &InvocationBudget,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
-    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, Some(budget))
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, Some(budget)).map(|(report,_)|report)
 }
 
 fn optimize_program_with_tier_policy_inner(
@@ -544,13 +557,16 @@ fn optimize_program_with_tier_policy_inner(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: crate::trust::Policy,
     budget: Option<&InvocationBudget>,
-) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+) -> Result<(SuperoptReport, crate::verified::StructuralFacts), crate::diag::Diagnostic> {
     ensure_tier_budget(budget, prog)?;
     // The legacy verifier entry points intentionally do not install a guard.
     // Install one only for the budgeted tiers invocation so every existing
     // structural verification pass observes the caller's shared counters.
     let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
-    crate::sir_verify::verify_program(prog)?;
+    // Mandatory entry pass. Its facts are the result unless a later pass changes
+    // the program; the O0 and scoped early returns change nothing after it.
+    // This is the same single structural pass as verify_program, with call edges.
+    let mut facts = crate::verified::verify_structural_facts(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
     total_report.p7_policy = policy;
     // A program that passes mandatory verification but still trips the
@@ -564,12 +580,12 @@ fn optimize_program_with_tier_policy_inner(
     if scoped_result.is_err() {
         prog.report = total_report.clone();
         ensure_tier_budget(budget, prog)?;
-        return Ok(total_report);
+        return Ok((total_report, facts));
     }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
         ensure_tier_budget(budget, prog)?;
-        return Ok(total_report);
+        return Ok((total_report, facts));
     }
 
     // Snapshot unoptimized SIR at `-O3` for Alive2-style Translation Validation!
@@ -780,10 +796,12 @@ fn optimize_program_with_tier_policy_inner(
     }
     ensure_tier_budget(budget, prog)?;
 
-    crate::sir_verify::verify_program(prog)?;
+    // Final pass: the last change to `prog` precedes it, so its facts describe
+    // the published program. This is the handoff source (P2 S3).
+    facts = crate::verified::verify_structural_facts(prog)?;
     prog.report = total_report.clone();
     ensure_tier_budget(budget, prog)?;
-    Ok(total_report)
+    Ok((total_report, facts))
 }
 
 fn optimize_single_function_cached(
@@ -1242,7 +1260,7 @@ pub fn optimize_revision_with_tier(
     pgo_weights:Option<&HashMap<String,u64>>,
 )->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
     let mut transaction=baseline.edit();
-    let report=optimize_program_with_tier(transaction.program_mut(),tier,cpu,pgo_weights)?;
+    let report=optimize_program_with_tier(transaction.whole_program_mut(),tier,cpu,pgo_weights)?;
     let candidate=transaction.commit()?;
     Ok((candidate,report))
 }
