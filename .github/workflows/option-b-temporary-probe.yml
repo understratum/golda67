@@ -18,7 +18,13 @@ jobs:
           rustc --version
           cargo --version
       - name: Option B boundary and capsule tests
-        run: cargo test --lib option_b_budget_tests -- --nocapture
+        shell: bash
+        run: |
+          set +e
+          cargo test --lib option_b_budget_tests -- --nocapture > option-b-tests.log 2>&1
+          status=$?
+          cat option-b-tests.log
+          exit $status
       - name: Verifier budget unit tests
         run: cargo test --lib verifier_budget -- --nocapture
       - name: Full library tests
@@ -34,7 +40,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: option-b-focused-logs
-          path: option-b-lib.log
+          path: |
+            option-b-lib.log
+            option-b-tests.log
           if-no-files-found: warn
       - name: Report focused library failure
         if: failure()
@@ -43,10 +51,12 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
+          log=option-b-tests.log
+          if [ ! -f "$log" ]; then log=option-b-lib.log; fi
           {
-            echo 'Option B full-library failure excerpt'
+            echo 'Option B focused failure excerpt'
             echo '```text'
-            grep -E -A 16 -B 4 'FAILED|panicked|failures:' option-b-lib.log | head -350 || true
+            grep -E -A 16 -B 4 'FAILED|panicked|failures:' "$log" | head -350 || true
             echo '```'
           } > option-b-failure.md
           gh pr comment "$PR_NUMBER" --body-file option-b-failure.md
