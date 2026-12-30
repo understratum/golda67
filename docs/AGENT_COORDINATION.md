@@ -3261,3 +3261,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   FrozenEnv как тип не создавался и не задаётся
   этим пакетом. Критерий приёмки прежний:
   coordinator diff + CI 6/6 + focused evidence.
+- 2026-12-29: агент 3 R25 PR #249 (head a855e8e,
+  +665/-119, 20 файлов, CI 6/6, diff прочитан
+  координатором полностью) НЕ смержен: ветка
+  от базы 1da1048 отстаёт от main (6780997, #248).
+  Merge-tree симуляция: текстовые конфликты
+  lib.rs/tiers.rs + семантический разрыв —
+  new_with_budget конструирует RevisionData без
+  call_edges (#248) и не собирает рёбра; budgeted
+  entry в sir_verify зовёт verify_program_with_
+  limits (после #248 прокладка в verify_
+  structural со сбросом рёбер). РЕШЕНИЕ: агент 3
+  мержит main в ветку, резолвит конфликты,
+  доводит budgeted-путь до verify_structural
+  (stats+edges одним проходом под Guard),
+  перегоняет focused gate включая p2-сьюты
+  (пины S1 не должны сдвинуться — счётчик тот же
+  проход; сдвиг только измеренный), cleanup
+  probe повторно. Дизайн R25 по существу принят:
+  thread-local Guard (restore на Drop), legacy
+  без guard не заряжается, poisoned budget
+  предшествует семантике, Arc — явный остаток.
+  Broad integration probe таймаут раскрыт
+  честно; focused evidence достаточно при
+  чистом мержабельном дереве.
