@@ -3025,3 +3025,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   ленивы (pending_div_or_fallback до CTFE; счётчик
   0 на валидном делителе, 1 на краях). Лиды
   инвентаря агента 6 по frontend закрыты.
+- 2026-12-29: агент 3 сдал отчёт по PR #243
+  (получен после мержа 8f02486, расхождений с
+  прочитанным diff нет): baseline-reproduce всех
+  трёх багов до кода; две регрессии refinement
+  (__std_linalg_rat_norm_den, __std_heap_checked_mul
+  в compiler 144/146) изолированы агентом до
+  generic DivOr capture (снапшот операндов даже без
+  pending preludes) и починены guard'ом — special
+  capture только при непустых fallback preludes;
+  финальная валидация lib 268, compiler 146,
+  revision 8, input-budget 6, lazy_scalar 804,
+  effect-order 21. Следующий пакет агента 3:
+  ДИЗАЙН revision Option 2 (budgeted deep-clone
+  accounting для CompiledProgram; residual #239) —
+  read-only замеры на scratch + варианты API,
+  код только после одобрения; STOP-with-plan,
+  если честной pre-clone оценки размера нет.
