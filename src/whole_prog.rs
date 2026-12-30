@@ -2857,10 +2857,14 @@ fn inline_in_stmts_budgeted(
                 ac.push_bounded(&mut out, SirStmt::While { cond, body })?;
             }
             SirStmt::CfgGraph { entry, blocks } => {
-                // RESIDUAL (S15 documented): CfgGraph terminators are
-                // inlined ungated exactly as before this slice (the
-                // prelude lands at block end, a different dominance
-                // geometry); events are counted and discarded.
+                // Slice 3 (audit finding 8): terminator events go
+                // through the common inline gate
+                // (`wp_gate_events_budgeted`, Return-template
+                // witness): the prelude lands at block end, which
+                // is exactly where the terminator evaluates, so
+                // the statement-template proof carries over.
+                // Denied events stop the gate (admitted prefix
+                // kept, locals truncated inside the gate).
                 let block_capacity = blocks.len();
                 let mut new_blocks = Vec::new();
                 ac.reserve_vec(&mut new_blocks, block_capacity)?;
@@ -2874,6 +2878,8 @@ fn inline_in_stmts_budgeted(
                             then_bb,
                             else_bb,
                         } => {
+                            let orig_cond = cond.clone();
+                            let locals_base0 = caller_locals.len();
                             let nc = inline_in_expr_budgeted(
                                 cond,
                                 caller_name,
@@ -2888,13 +2894,41 @@ fn inline_in_stmts_budgeted(
                                 WpRoot::Main,
                                 ac,
                             )?;
+                            let final_cond = if term_events.is_empty() {
+                                nc
+                            } else {
+                                let mut prefix = wp_gate_events_budgeted(
+                                    &WpTemplate::Return,
+                                    vec![(WpRoot::Main, orig_cond.clone())],
+                                    &pre_term,
+                                    &term_events,
+                                    caller_locals,
+                                    report,
+                                    func_ctx,
+                                    count,
+                                    ac,
+                                )?;
+                                match prefix.pop() {
+                                    Some(SirStmt::Return(Some(final_expr))) => {
+                                        pre_term = prefix;
+                                        final_expr
+                                    }
+                                    _ => {
+                                        caller_locals.truncate(locals_base0);
+                                        pre_term = Vec::new();
+                                        orig_cond
+                                    }
+                                }
+                            };
                             SirCfgTerm::Branch {
-                                cond: nc,
+                                cond: final_cond,
                                 then_bb,
                                 else_bb,
                             }
                         }
                         SirCfgTerm::Return(Some(e)) => {
+                            let orig_e = e.clone();
+                            let locals_base0 = caller_locals.len();
                             let ne = inline_in_expr_budgeted(
                                 e,
                                 caller_name,
@@ -2909,11 +2943,36 @@ fn inline_in_stmts_budgeted(
                                 WpRoot::Main,
                                 ac,
                             )?;
-                            SirCfgTerm::Return(Some(ne))
+                            let final_e = if term_events.is_empty() {
+                                ne
+                            } else {
+                                let mut prefix = wp_gate_events_budgeted(
+                                    &WpTemplate::Return,
+                                    vec![(WpRoot::Main, orig_e.clone())],
+                                    &pre_term,
+                                    &term_events,
+                                    caller_locals,
+                                    report,
+                                    func_ctx,
+                                    count,
+                                    ac,
+                                )?;
+                                match prefix.pop() {
+                                    Some(SirStmt::Return(Some(final_expr))) => {
+                                        pre_term = prefix;
+                                        final_expr
+                                    }
+                                    _ => {
+                                        caller_locals.truncate(locals_base0);
+                                        pre_term = Vec::new();
+                                        orig_e
+                                    }
+                                }
+                            };
+                            SirCfgTerm::Return(Some(final_e))
                         }
                         other_t => other_t,
                     };
-                    *count += term_events.len();
                     let mut new_stmts = inline_in_stmts_budgeted(
                         b.stmts,
                         caller_name,
@@ -3668,10 +3727,10 @@ fn inline_in_stmts(
                 });
             }
             SirStmt::CfgGraph { entry, blocks } => {
-                // RESIDUAL (S15 documented): CfgGraph terminators are
-                // inlined ungated exactly as before this slice (the
-                // prelude lands at block end, a different dominance
-                // geometry); events are counted and discarded.
+                // Slice 3 (audit finding 8): terminator events go
+                // through the common inline gate (`wp_gate_events`,
+                // Return-template witness) — same treatment as the
+                // budgeted walker. Denied events stop the gate.
                 let mut new_blocks = Vec::with_capacity(blocks.len());
                 for b in blocks {
                     let mut pre_term = Vec::new();
@@ -3683,6 +3742,8 @@ fn inline_in_stmts(
                             then_bb,
                             else_bb,
                         } => {
+                            let orig_cond = cond.clone();
+                            let locals_base0 = caller_locals.len();
                             let nc = inline_in_expr(
                                 cond,
                                 caller_name,
@@ -3696,13 +3757,40 @@ fn inline_in_stmts(
                                 &mut term_path,
                                 WpRoot::Main,
                             );
+                            let final_cond = if term_events.is_empty() {
+                                nc
+                            } else {
+                                let mut prefix = wp_gate_events(
+                                    &WpTemplate::Return,
+                                    vec![(WpRoot::Main, orig_cond.clone())],
+                                    &pre_term,
+                                    &term_events,
+                                    caller_locals,
+                                    report,
+                                    func_ctx,
+                                    count,
+                                );
+                                match prefix.pop() {
+                                    Some(SirStmt::Return(Some(final_expr))) => {
+                                        pre_term = prefix;
+                                        final_expr
+                                    }
+                                    _ => {
+                                        caller_locals.truncate(locals_base0);
+                                        pre_term = Vec::new();
+                                        orig_cond
+                                    }
+                                }
+                            };
                             SirCfgTerm::Branch {
-                                cond: nc,
+                                cond: final_cond,
                                 then_bb,
                                 else_bb,
                             }
                         }
                         SirCfgTerm::Return(Some(e)) => {
+                            let orig_e = e.clone();
+                            let locals_base0 = caller_locals.len();
                             let ne = inline_in_expr(
                                 e,
                                 caller_name,
@@ -3716,11 +3804,35 @@ fn inline_in_stmts(
                                 &mut term_path,
                                 WpRoot::Main,
                             );
-                            SirCfgTerm::Return(Some(ne))
+                            let final_e = if term_events.is_empty() {
+                                ne
+                            } else {
+                                let mut prefix = wp_gate_events(
+                                    &WpTemplate::Return,
+                                    vec![(WpRoot::Main, orig_e.clone())],
+                                    &pre_term,
+                                    &term_events,
+                                    caller_locals,
+                                    report,
+                                    func_ctx,
+                                    count,
+                                );
+                                match prefix.pop() {
+                                    Some(SirStmt::Return(Some(final_expr))) => {
+                                        pre_term = prefix;
+                                        final_expr
+                                    }
+                                    _ => {
+                                        caller_locals.truncate(locals_base0);
+                                        pre_term = Vec::new();
+                                        orig_e
+                                    }
+                                }
+                            };
+                            SirCfgTerm::Return(Some(final_e))
                         }
                         other_t => other_t,
                     };
-                    *count += term_events.len();
                     let mut new_stmts = inline_in_stmts(
                         b.stmts,
                         caller_name,
@@ -4772,6 +4884,7 @@ fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
             usize,
             Vec<LocalSlot>,
             Vec<SirStmt>,
+            SirFunc,
         ),
     > = HashMap::new();
 
@@ -4795,9 +4908,11 @@ fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
             .iter()
             .map(|(_, ty, ps)| (*ps, ty.clone()))
             .collect();
+        let mut snap = f.clone();
+        snap.body = norm_body.clone();
         sret_callees.insert(
             f.name.clone(),
-            (regular_params, *sret_slot, f.locals.clone(), norm_body),
+            (regular_params, *sret_slot, f.locals.clone(), norm_body, snap),
         );
     }
 
@@ -4817,6 +4932,7 @@ fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
                 &fname,
                 &mut prog.funcs[idx].locals,
                 &sret_callees,
+                report,
                 &mut inlined_here,
             );
             prog.funcs[idx].body = new_body;
@@ -4834,6 +4950,8 @@ fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
                                 .map(|(_, ty, ps)| (*ps, ty.clone()))
                                 .collect();
                             let sret_slot = prog.funcs[idx].params.last().unwrap().2;
+                            let mut snap = prog.funcs[idx].clone();
+                            snap.body = norm.clone();
                             sret_callees.insert(
                                 fname,
                                 (
@@ -4841,6 +4959,7 @@ fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
                                     sret_slot,
                                     prog.funcs[idx].locals.clone(),
                                     norm,
+                                    snap,
                                 ),
                             );
                         }
@@ -4998,8 +5117,10 @@ fn inline_sret_in_stmts(
             usize,
             Vec<LocalSlot>,
             Vec<SirStmt>,
+            SirFunc,
         ),
     >,
+    report: &mut SuperoptReport, // slice 3: common policy gate
     count: &mut usize,
 ) -> Vec<SirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
@@ -5009,7 +5130,7 @@ fn inline_sret_in_stmts(
                 ref func_name,
                 ref args,
             }) if func_name != caller_name && sret_callees.contains_key(func_name) => {
-                let (reg_params, callee_sret_slot, callee_locals, norm_body) =
+                let (reg_params, callee_sret_slot, callee_locals, norm_body, snapshot) =
                     &sret_callees[func_name];
                 if args.len() == reg_params.len() + 1 {
                     if let Some(SirExpr::StdCall {
@@ -5018,36 +5139,74 @@ fn inline_sret_in_stmts(
                     }) = args.last()
                     {
                         if let Some(SirExpr::Var(caller_arr_slot)) = sargs.first() {
+                            // Simulate the site allocation (fresh slots
+                            // from caller_locals.len(), locals order
+                            // skipping the sret slot) and build the
+                            // expansion segment without mutating
+                            // caller_locals, so a Certified deny
+                            // leaves no residue (slice 3, audit
+                            // finding 8: common policy gate; the
+                            // checker re-derives envelope, bindings,
+                            // fresh allocation and the remap).
+                            let base = caller_locals.len();
                             let mut slot_map: HashMap<usize, usize> = HashMap::new();
-                            for (old_idx, loc) in callee_locals.iter().enumerate() {
-                                if old_idx == *callee_sret_slot {
-                                    continue;
+                            {
+                                let mut rank = 0usize;
+                                for old_idx in 0..callee_locals.len() {
+                                    if old_idx == *callee_sret_slot {
+                                        continue;
+                                    }
+                                    slot_map.insert(old_idx, base + rank);
+                                    rank += 1;
                                 }
-                                let new_slot = caller_locals.len();
-                                caller_locals.push(LocalSlot {
-                                    name: format!("__inl_{}_{}", func_name, loc.name),
-                                    ty: loc.ty.clone(),
-                                    qword_count: loc.qword_count,
-                                });
-                                slot_map.insert(old_idx, new_slot);
                             }
+                            let mut segment: Vec<SirStmt> = Vec::new();
                             for ((old_ps, _), arg_expr) in
                                 reg_params.iter().zip(args[..reg_params.len()].iter())
                             {
                                 let new_ps = slot_map[old_ps];
-                                out.push(SirStmt::Let {
+                                segment.push(SirStmt::Let {
                                     slot: new_ps,
                                     init: arg_expr.clone(),
                                 });
                             }
-                            let rewritten = remap_sret_body(
+                            segment.extend(remap_sret_body(
                                 norm_body,
                                 &slot_map,
                                 *callee_sret_slot,
                                 *caller_arr_slot,
-                            );
-                            out.extend(rewritten);
-                            *count += 1;
+                            ));
+                            let func_ctx = SirFunc {
+                                name: caller_name.to_string(),
+                                params: Vec::new(),
+                                ret_ty: crate::ast::Type::Void,
+                                is_pure: false,
+                                is_async: false,
+                                locals: caller_locals.clone(),
+                                body: Vec::new(),
+                                span: Span::default(),
+                            };
+                            let witness = crate::trust::StmtWitness {
+                                rule: "sret_inline_expansion".to_string(),
+                                before: vec![st.clone()],
+                                after: segment.clone(),
+                                callee: Some(Box::new(snapshot.clone())),
+                            };
+                            if crate::trust::admit_sret_inline_expansion(&witness, &func_ctx, report) {
+                                for (old_idx, loc) in callee_locals.iter().enumerate() {
+                                    if old_idx == *callee_sret_slot {
+                                        continue;
+                                    }
+                                    caller_locals.push(LocalSlot {
+                                        name: format!("__inl_{}_{}", func_name, loc.name),
+                                        ty: loc.ty.clone(),
+                                        qword_count: loc.qword_count,
+                                    });
+                                }
+                                out.extend(segment);
+                                *count += 1;
+                                continue;
+                            }
                             continue;
                         }
                     }
@@ -5065,6 +5224,7 @@ fn inline_sret_in_stmts(
                     caller_name,
                     caller_locals,
                     sret_callees,
+                    report,
                     count,
                 ),
                 else_body: inline_sret_in_stmts(
@@ -5072,6 +5232,7 @@ fn inline_sret_in_stmts(
                     caller_name,
                     caller_locals,
                     sret_callees,
+                    report,
                     count,
                 ),
             }),
@@ -5091,6 +5252,7 @@ fn inline_sret_in_stmts(
                                 caller_name,
                                 caller_locals,
                                 sret_callees,
+                                report,
                                 count,
                             ),
                         )
@@ -5101,12 +5263,13 @@ fn inline_sret_in_stmts(
                     caller_name,
                     caller_locals,
                     sret_callees,
+                    report,
                     count,
                 ),
             }),
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond,
-                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, count),
+                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, report, count),
             }),
             SirStmt::ForRange {
                 iter_slot,
@@ -5118,7 +5281,7 @@ fn inline_sret_in_stmts(
                 iter_slot,
                 start,
                 end,
-                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, count),
+                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, report, count),
                 is_parallel,
             }),
             other => out.push(other),
