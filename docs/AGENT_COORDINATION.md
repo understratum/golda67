@@ -3393,3 +3393,39 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   не допускать (force запрещён всегда).
   СИГНАЛ агенту 2: #249 в main — можно tiers.rs
   миграцию программы program_mut и S3-код.
+- 2026-12-29: агенты 3/4/6 свободны, выданы
+  завершающие пакеты по своим остаткам (один PR
+  на агента, коммиты по темам; приёмка прежняя:
+  diff + CI 6/6 + focused evidence).
+  А4 (аудит-остатки #250): Т1 finding2 — x86
+  eager-Select предикат superopt::is_side_
+  effect_free допускает Div/Rem/Index -> binops
+  только при droppable-провенансе операндов,
+  поведенческие пины на x86; Т2 finding7 —
+  adversarial probe Return-crossing DCE/
+  nontermination (контрпример -> фикс+пины;
+  нет -> доказательная заметка + пины форм);
+  Т3 finding5 — overflow-интринсики parity
+  probe/fix по @overflow_mul форме; Т4 trust
+  arity DivOr/ModOr -> Arity (закрыть pinned
+  divergence с Unsupported, пины с объяснением).
+  Зоны: superopt.rs узкие hunks по разрешению.
+  А3 (Option-B остатки R24.4): инвентаризация
+  capsule/workers/cache сайтов + заряды на
+  существующих осях InvocationBudget под Guard
+  там, где есть измеримые события; capsule —
+  tiers O3 путь; legacy байт-в-байт; пины S1
+  без движения; нет измеримого события -> СТОП
+  с обоснованием на сайт.
+  А6 (backend-остатки + P9 CI): Т1 ptrace-
+  харнесс: живой SIGSTOP-ребёнок посреди
+  протокола, stopped= lost -> serial на кэше,
+  результат==serial (закрыть synthetic-остаток);
+  Т2 sched.wait: аудит эмиттеров/юзеров;
+  удаление только при нуле эмиттеров и чистой
+  миграции пинов, иначе формальное permanent-
+  compat закрытие с документацией (решение по
+  факту аудита фиксируется в PR); Т3 постоянный
+  cargo-test job в main CI (P9-зона workflows,
+  чанки с литеральными таймаутами, partition из
+  A1-gate как основа) — закрыть temp-gate эру.
