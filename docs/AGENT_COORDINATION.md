@@ -3159,3 +3159,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Постоянный cargo-test job в main CI — отдельное
   отложенное решение (возможный будущий пакет
   агенту 6), не блокер.
+- 2026-12-29: агент 4 slice 2 (темы A+B, один PR
+  по cbeea0d) СМЕРЖЕН #246 `7040b76` (head
+  efc54e4, +252/-29, 5 файлов, CI 6/6; coordinator
+  diff прочитан полностью; agent локально:
+  lib 268 + 118 не-linux таргетов зелёные).
+  Тема A: droppable выровнен с семантикой
+  срезов 1/1b (SafeDiv total; SafeGetOr total,
+  fallback droppable; DivOr/ModOr total+lazy,
+  arity==3 и все арги droppable), cf_droppable
+  снял SafeDiv из const-исключения, contains_call
+  не считает DivOr/ModOr вызовом и сканирует
+  SafeGetOr fallback; C14 получил жёсткую
+  droppable(init) обязательность (audit finding
+  6 закрыт: trapping/FloatDiv init deny на любой
+  политике, total SafeDiv форвардится). LICM
+  без кода — принял новую классификацию.
+  Тема B: trust eval_expr спецкейс DivOr/ModOr
+  arity==3 ПЕРЕД eager sweep — fallback только
+  на рёбрах b==0/MIN/-1, валидный делитель без
+  оценки fallback; arity!=3 прежний delegate
+  (Unsupported, запиненное расхождение).
+  Пины сдвинуты измеренно: две
+  *_valid_fb_div0_not_executed trust
+  ZeroDivisor->V(5)/V(1); effect-order пин БЕЗ
+  изменений (-1,Type: array-by-value zone на
+  ПЕРВОМ bump, до DivOr — перемерено, честно).
+  Остаток аудита: finding 8 (whole-program
+  SRET/CfgGraph inlining common policy gate) —
+  кандидат в slice 3 агенту 4.
