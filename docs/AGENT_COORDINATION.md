@@ -470,10 +470,12 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   status, cached serial output and exactly-once terminal accounting. T2 audit
   is closed: public `StdFn::SchedWait` retains its any-child lowering, while
   parallel worker/join lowering uses recorded exact PIDs and has emission pins.
-  T3 remains open. The partition is regenerated from the actual direct
-  `tests/*.rs` inventory (153 targets after merging current main), retains the
-  historical b1/b2 grouping, and uses separate jobs/chunks, literal timeouts
-  and a fail-closed RC ledger. A repeat `linux_signal_wait_sched_tests` timeout
+  T3 is implemented by this PR. The partition is regenerated from the actual
+  post-merge direct `tests/*.rs` inventory (154 targets), retains the historical
+  b1/b2 grouping, and uses separate jobs/chunks, literal timeouts and a
+  fail-closed RC ledger. `host_scalar_schema_tests` occurs exactly once in
+  `focused`; the focused CI job on the merged tree is the duration/coverage
+  check for that inclusion. A repeat `linux_signal_wait_sched_tests` timeout
   in `full-c2-rest-b2` is a new STOP; no further splitting without a signal.
-  `host_scalar_schema_tests` remains conditional on A1 and is not present.
-  Acceptance is the actual `gh pr checks` result for PR #254, not a fixed 6/6.
+  Acceptance is the actual `gh pr checks` result for PR #254 on the merged
+  tree, not a fixed 6/6.

@@ -16,6 +16,7 @@
     "focused": [
       "buf_mapped_lifetime_tests",
       "buf_mapped_schema_tests",
+      "host_scalar_schema_tests",
       "parallel_marker_protocol_tests"
     ],
     "full-c1": [
