@@ -457,3 +457,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   A4 — process-native фикс, VM-нога region capsules, hardening P7;
   A6 — P9 QEMU: программа из кандидата 1 (cross_src -> .gld, exit 45),
   CLI --target linux-aarch64/linux-riscv64 существует.
+- 2026-12-20: R25 budgeted verifier packet (PR #249): the caller's sticky
+  InvocationBudget is shared by revision construction/commit, the tier adapter
+  and nested SIR passes. Legacy entry points and untouched-baseline behavior
+  remain unchanged. Arc allocation/publication is outside the charge formula;
+  no allocator-header or deep-payload estimate is introduced. The local Rust
+  toolchain is unavailable, so local validation remains local-unverified; final
+  CI is authoritative on the cleanup head and the temporary probe workflow is
+  removed from the final diff.
