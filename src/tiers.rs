@@ -480,6 +480,10 @@ fn optimize_program_with_tier_policy_inner(
     budget: Option<&InvocationBudget>,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
     ensure_tier_budget(budget, prog)?;
+    // The legacy verifier entry points intentionally do not install a guard.
+    // Install one only for the budgeted tiers invocation so every existing
+    // structural verification pass observes the caller's shared counters.
+    let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
     crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
     total_report.p7_policy = policy;
@@ -667,11 +671,21 @@ fn optimize_program_with_tier_policy_inner(
         total_report.multiversioned_funcs += mv.len();
         ensure_tier_budget(budget, prog)?;
         if let Some(ref pre) = pre_opt_snapshot {
-            match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
-                Ok(validated) => total_report.alive2_validated_rewrites += validated,
-                Err(message) => return Err(crate::diag::Diagnostic::error(
-                    "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
-                    .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            if let Some(budget) = budget {
+                match crate::trust::validate_translation_capsule_with_policy_with_budget(
+                    pre, prog, policy, &mut total_report, budget,
+                ) {
+                    Ok(validated) => total_report.alive2_validated_rewrites += validated,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                // Keep the legacy entry point and its E0904 mapping unchanged.
+                match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
+                    Ok(validated) => total_report.alive2_validated_rewrites += validated,
+                    Err(message) => return Err(crate::diag::Diagnostic::error(
+                        "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
+                        .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+                }
             }
         }
     }
@@ -1154,3 +1168,5 @@ pub fn optimize_revision_with_tier_with_budget(
 
 #[cfg(test)]
 mod r24_budget_tests;
+#[cfg(test)]
+mod option_b_budget_tests;
