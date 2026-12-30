@@ -28,13 +28,12 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
 - Operand 0 of the eight writers: new rule in `sir_verify.rs` (existing `writes_operand0` check). An
   immutable slice is rejected with E0901 `write through an immutable slice`. Operand 0 of the other
   members is `Int` or `Str`, so this rule does not apply to them.
-- Operands 1..n, immutable slice at a mutable-buffer position: the existing rule in `sir_types.rs`
-  (bulk-I/O arm, `!matches!(func, ...)` exemption list) decides. 29 members are exempt and accept an
-  immutable u8 slice (for example `HostRead`, `HostFstat`, `HostSocketRecv`); the other ByteSlice
-  output members reject it with E0901 `host bulk I/O requires a checked u8 slice with matching
-  mutability`. Pinned in tests/host_non_scalar_schema_tests.rs
-  (`immutable_output_buffers_at_other_positions_follow_sir_types`); the exempt list is copied from
-  src/sir_types.rs.
+- Operands 1..n, immutable slice at a mutable-buffer position: the bulk-I/O arm guard in
+  src/sir_types.rs is `!matches!(func, LIST) || mutable`. For the 28 LIST members an immutable u8
+  slice is rejected with E0901 `host bulk I/O requires a checked u8 slice with matching mutability`
+  (for example `HostRead`, `HostFstat`, `HostSocketRecv`, `HostEpollWait`). Other ByteSlice output
+  positions are not in the LIST; their verdict is recorded by the test (`POS_VERDICT`), not asserted.
+  Pinned in tests/host_non_scalar_schema_tests.rs (`immutable_output_buffers_at_other_positions_follow_sir_types`).
 - Cross targets: the member gate rejects each member by name, E0902 `... is not implemented (group
   member)`, with literal operands and no locals (`bare()`, as in tests/buf_mapped_schema_tests.rs).
   Before this slice the same programs were rejected with E0902 `unsupported SIR expression`. The code
@@ -46,10 +45,8 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
    `HostUtimensat` act on OS state. `writes_operand0` does not cover operands 1..n, so the flag is
    true by formula. The verifier does not read `pure`; only the schema test does. Pinned as recorded
    in tests/host_non_scalar_schema_tests.rs (`recorded_pure_flags_are_the_is_pure_table`).
-2. Writers that are not in the exempt list reject an immutable slice at operand 0 and at other
-   output positions with the sir_types.rs message. Non-writers with an output buffer at operand 1..n
-   (the exempt members) accept an immutable slice; that is the existing contract and is pinned, not
-   corrected.
+2. Operand 1..n outside the 28-member LIST: the verdict is recorded (`POS_VERDICT` in the gate log),
+   not asserted. Not claimed as correct.
 3. `intrinsic_contracts.rs` test `purity_is_false_exactly_for_mutating_members` lists the members that
    may write their first operand. The eight writers are added to that list (it is the design decision
    the test pins, not a new behaviour).

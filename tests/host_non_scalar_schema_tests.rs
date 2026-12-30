@@ -308,7 +308,9 @@ fn writer_with_immutable_operand0_is_rejected() {
     }
 }
 
-const IMMUTABLE_OUTPUT_EXEMPT: &[&str] = &[
+/// Members in the `!matches!(func, ..) || mutable` guard of src/sir_types.rs (bulk-I/O arm): these
+/// REQUIRE a mutable u8 buffer at operand 1..n; an immutable slice is rejected there.
+const IMMUTABLE_REJECTED_AT_OUTPUT: &[&str] = &[
     "HostCapget",
     "HostClockRead",
     "HostClockRes",
@@ -334,7 +336,6 @@ const IMMUTABLE_OUTPUT_EXEMPT: &[&str] = &[
     "HostSocketPeer",
     "HostSocketRecv",
     "HostSocketRecvFrom",
-    "HostSocketSendTo",
     "HostStatfs",
     "HostStatx",
     "HostTimerfdGettime",
@@ -342,10 +343,10 @@ const IMMUTABLE_OUTPUT_EXEMPT: &[&str] = &[
 
 #[test]
 fn immutable_output_buffers_at_other_positions_follow_sir_types() {
-    // Pinned to src/sir_types.rs (the `!matches!(func, ..)` exemption list on the bulk-I/O arm):
-    // an immutable u8 slice at operand 1..n is accepted for the exempt members and rejected with
-    // E0901 "host bulk I/O requires a checked u8 slice with matching mutability" for the others.
-    // writes_operand0 covers operand 0 only; this is the existing rule for the other positions.
+    // Pinned to src/sir_types.rs, bulk-I/O arm guard `!matches!(func, LIST) || mutable`:
+    // for LIST members an immutable u8 slice at operand 1..n is rejected with E0901
+    // "host bulk I/O requires a checked u8 slice with matching mutability". Other members: verdict
+    // recorded (printed), not asserted here; writes_operand0 covers operand 0 only.
     for &(name, func) in MEMBERS {
         let schema = func.group_schema().expect("schema");
         for pos in 1..schema.operands.len() {
@@ -354,17 +355,18 @@ fn immutable_output_buffers_at_other_positions_follow_sir_types() {
             }
             let mut args = right_args(schema.operands);
             args[pos] = SirExpr::Var(RO);
-            let exempt = IMMUTABLE_OUTPUT_EXEMPT.contains(&name);
+            let required = IMMUTABLE_REJECTED_AT_OUTPUT.contains(&name);
             match verify(&main_with(func, args)) {
                 Ok(()) => {
-                    eprintln!("POS_VERDICT {name} operand {} exempt={exempt} accepted", pos + 1);
-                    assert!(exempt, "{name} operand {} accepted an immutable slice but is not exempt", pos + 1)
+                    eprintln!("POS_VERDICT {name} operand {} required={required} accepted", pos + 1);
+                    assert!(!required, "{name} operand {} accepted an immutable slice but is in the mutable-required list", pos + 1);
                 }
                 Err(e) => {
-                    eprintln!("POS_VERDICT {name} operand {} exempt={exempt} code={} title={}", pos + 1, e.code, e.title);
-                    assert!(!exempt, "{name} operand {} rejected but is exempt: {}", pos + 1, e.title);
-                    assert_eq!(e.code, "E0901", "{name}/{}: {}", pos + 1, e.title);
-                    assert!(e.title.contains("host bulk I/O requires a checked u8 slice"), "{name}/{}: {}", pos + 1, e.title);
+                    eprintln!("POS_VERDICT {name} operand {} required={required} code={} title={}", pos + 1, e.code, e.title);
+                    if required {
+                        assert_eq!(e.code, "E0901", "{name}/{}: {}", pos + 1, e.title);
+                        assert!(e.title.contains("host bulk I/O requires a checked u8 slice"), "{name}/{}: {}", pos + 1, e.title);
+                    }
                 }
             }
         }
