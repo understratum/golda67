@@ -356,3 +356,39 @@ fn phase_c_budget_failure_reassembles_every_function() {
         "a failed worker must not drop or reorder input functions"
     );
 }
+
+#[test]
+fn phase_c_single_function_failure_restores_input() {
+    let base = program();
+    let cpu_for = |label: &str| {
+        let mut cpu = CpuFeatures::baseline();
+        cpu.profile_name = format!("{label:0<32}");
+        cpu
+    };
+    let mut measured_program = base.clone();
+    let measured = InvocationBudget::new();
+    crate::tiers::optimize_program_with_tier_with_budget(
+        &mut measured_program,
+        OptTier::O1,
+        &cpu_for("phase_c_single_healthy"),
+        None,
+        &measured,
+    )
+    .unwrap();
+    let allocation = measured.snapshot().7;
+    assert!(allocation > 0);
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = allocation - 1;
+    let budget = InvocationBudget::with_limits(limits);
+    let mut candidate = base.clone();
+    let error = crate::tiers::optimize_program_with_tier_with_budget(
+        &mut candidate,
+        OptTier::O1,
+        &cpu_for("phase_c_single_below"),
+        None,
+        &budget,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, RESOURCE_DIAGNOSTIC_CODE);
+    assert_eq!(candidate.funcs, base.funcs);
+}
