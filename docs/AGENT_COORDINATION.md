@@ -3429,3 +3429,25 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   cargo-test job в main CI (P9-зона workflows,
   чанки с литеральными таймаутами, partition из
   A1-gate как основа) — закрыть temp-gate эру.
+- 2026-12-29: агент 2 S4 step1 СМЕРЖЕН #251
+  `0364ee5` (head 879a373, +93/-21; cleanup-дифф
+  ровно минус temp-workflow; CI 6/6; merge-tree
+  с main после #249 чист, merged verified.rs
+  целостен: tiers legacy -> wrapper ->
+  whole_program_mut). Следующий пакет агенту 2
+  (один PR, коммиты по темам): Т1 tiers.rs:1126
+  program_mut -> whole_program_mut (оптимизатор
+  genuinely whole-program), удалить deprecated
+  program_mut обёртку; program_clone_tests:229
+  legacy-доступ -> whole_program_mut (budgeted
+  вызовы 216/222 не трогать); поправить stale
+  doc-комментарий у program_mut_with_budget.
+  Т2 S3 реализация по одобренному направлению:
+  crate-internal handoff от того же
+  verify_structural прогона (stats+edges),
+  lib.rs:348 повтор убрать; пины S1 измерить
+  (гипотеза O0 2->1, O1+ 6->5), каждый сдвиг
+  объяснён; seal compile_fail пины целы.
+  Gate: revision/p2_call_edges/p2_scan_count/
+  p2_seal/program_clone/verifier_budget +
+  doctests; temp-workflow cleanup до мержа.
