@@ -2,7 +2,7 @@
 //! graph as definite initialization. A borrow is a value snapshot, not a bit
 //! attached to an allocation site: a fresh borrow cannot revive an old alias.
 //! This is deliberately conservative across owner moves and unknown calls.
-use crate::{ast::*,diag::Diagnostic,sir_init::Node,sir_verify::expr_children,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,sir_init::Node,sir_verify::expr_children,stdlib::StdFn,verifier_budget as vb};
 use std::collections::{HashMap,HashSet,VecDeque};
 use crate::sir_descriptors::{Descriptor,Encoding};
 #[derive(Clone,Copy)]
@@ -233,10 +233,12 @@ impl Model<'_,'_> {
         if bytes.map_or(true,|n|n>16*1024*1024||n.checked_add(state_bytes).map_or(true,|total|total>64*1024*1024)){return Err(error(self.f,"shared-reference liveness state limit"));}
         let mut live=vec![vec![0u64;words];nodes.len()];
         let mut predecessors=vec![Vec::new();nodes.len()];
-        for (n,node) in nodes.iter().enumerate(){for &s in node.next.as_slice(){predecessors[s].push(n);}}
+        for (n,node) in nodes.iter().enumerate(){for &s in node.next.as_slice(){vb::charge_nodes(1,self.f.span)?;predecessors[s].push(n);}}
         let mut queue:VecDeque<_>=(0..nodes.len()).rev().collect();let mut queued=vec![true;nodes.len()];
-        while let Some(n)=queue.pop_front(){queued[n]=false;
-            *fuel=fuel.checked_sub(words+nodes[n].next.as_slice().len()*words+1).ok_or_else(||error(self.f,"shared-reference liveness work limit"))?;
+        while let Some(n)=queue.pop_front(){queued[n]=false;vb::charge_node(self.f.span)?;
+            let work=words+nodes[n].next.as_slice().len()*words+1;
+            vb::charge_work(work,self.f.span)?;
+            *fuel=fuel.checked_sub(work).ok_or_else(||error(self.f,"shared-reference liveness work limit"))?;
             let mut bits=vec![0u64;words];for &s in nodes[n].next.as_slice(){for (a,b) in bits.iter_mut().zip(&live[s]){*a|=*b;}}
             let mut use_ids=Vec::new();let mut def=None;
             match nodes[n].event {
@@ -646,6 +648,7 @@ impl Model<'_,'_> {
                             let Type::Slice {mutable: left_mut,..}=&callee.params[i].1 else {continue};
                             let Some(left)=state.values[self.id(&args[i])].descriptor else {continue};
                             for j in i+1..callee.params.len() {
+                                vb::charge_work(1,self.f.span)?;
                                 *work=work.checked_sub(1).ok_or_else(||error(self.f,"borrow solver work limit"))?;
                                 let Type::Slice {mutable: right_mut,..}=&callee.params[j].1 else {continue};
                                 if !left_mut && !right_mut {continue}
@@ -1373,7 +1376,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     // A physically sequential graph needs neither reachability/leader arrays
     // nor block/edge allocation. Stop at the first reachable terminal below.
     let linear=nodes.iter().enumerate().all(|(i,n)|n.next.as_slice().is_empty()||n.next.as_slice()==[i+1]);
-    let blocks=if linear{Vec::new()}else{basic_blocks(nodes)};
+    let blocks=if linear{Vec::new()}else{basic_blocks(nodes,f.span)?};
     let mut parts=vec![None;cells];let mut field_count=0usize;
     for(slot,l)in f.locals.iter().enumerate(){if places[slot]!=0&&l.qword_count!=0{let count=match &l.ty{Type::Struct(_)=>l.qword_count,Type::Sret(name)=>layouts.sret_bytes(name)?/8,_=>0};if count!=0{parts[places[slot].trailing_zeros() as usize]=Some((field_count,count));field_count=field_count.checked_add(count).ok_or_else(||error(f,"field state extent overflow"))?;}}}
     for n in nodes{if let Some(Event::Eval(e @ SirExpr::StdCall {func:StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc,args}))=n.event{if let Some(SirExpr::Int(count))=args.first(){let count=*count;if (0..=4096).contains(&count){let count=count as usize;let place=temps[&std::ptr::from_ref(e)];parts[place.trailing_zeros() as usize]=Some((field_count,count));field_count=field_count.checked_add(count).ok_or_else(||error(f,"owner word fact extent overflow"))?;}}}}
@@ -1429,6 +1432,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     // requiring the unchecked solver + checked replay used for general CFGs.
     if linear{
         for (n,node) in nodes.iter().enumerate(){
+            vb::charge_work(model.event_work(node.event).max(1),f.span)?;
             work=work.checked_sub(model.event_work(node.event).max(1)).ok_or_else(||error(f,"borrow solver work limit"))?;
             model.transfer(node.event,&mut initial,true,&mut plan_values,live.get(n).map(Vec::as_slice),&mut work)?;
             if node.next.as_slice().is_empty(){break;}
@@ -1436,6 +1440,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     }
     if blocks.len()==1&&blocks[0].next.is_empty(){
         for &n in &blocks[0].nodes{
+            vb::charge_work(model.event_work(nodes[n].event).max(1),f.span)?;
             work=work.checked_sub(model.event_work(nodes[n].event).max(1)).ok_or_else(||error(f,"borrow solver work limit"))?;
             model.transfer(nodes[n].event,&mut initial,true,&mut plan_values,live.get(n).map(Vec::as_slice),&mut work)?;
         }return Ok(());
@@ -1446,10 +1451,12 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
         queued[i]=false;
         let mut out=incoming[i].as_ref().unwrap().clone();
         for &n in &blocks[i].nodes {
+            vb::charge_work(model.event_work(nodes[n].event).max(1),f.span)?;
             work=work.checked_sub(model.event_work(nodes[n].event).max(1)).ok_or_else(||error(f,"borrow solver work limit"))?;
             model.transfer(nodes[n].event,&mut out,false,&mut plan_values,None,&mut work)?;
         }
         for &next in &blocks[i].next {
+            vb::charge_work((model.size+model.cells+model.field_count).max(1),f.span)?;
             work=work.checked_sub((model.size+model.cells+model.field_count).max(1)).ok_or_else(||error(f,"borrow edge-work limit"))?;
             let changed=match &mut incoming[next] {
                 None=>{incoming[next]=Some(out.clone());true}
@@ -1511,13 +1518,13 @@ pub(crate) fn needed(f:&SirFunc)->bool {
 }
 
 struct Block {nodes:Vec<usize>,next:Vec<usize>}
-fn basic_blocks(nodes:&[Node<'_>])->Vec<Block>{
+fn basic_blocks(nodes:&[Node<'_>],span:crate::span::Span)->Result<Vec<Block>,Diagnostic>{
     let mut reachable=vec![false;nodes.len()];let mut pending=vec![0];reachable[0]=true;
-    while let Some(n)=pending.pop(){for &next in nodes[n].next.as_slice(){if !reachable[next]{reachable[next]=true;pending.push(next);}}}
+    while let Some(n)=pending.pop(){vb::charge_node(span)?;for &next in nodes[n].next.as_slice(){if !reachable[next]{reachable[next]=true;pending.push(next);}}}
     let mut indegree=vec![0usize;nodes.len()];
-    for (n,node) in nodes.iter().enumerate(){if reachable[n]{for &next in node.next.as_slice(){indegree[next]+=1;}}}
+    for (n,node) in nodes.iter().enumerate(){vb::charge_node(span)?;if reachable[n]{for &next in node.next.as_slice(){indegree[next]+=1;}}}
     let mut leaders=vec![false;nodes.len()];leaders[0]=true;
-    for (n,node) in nodes.iter().enumerate(){if reachable[n]{
+    for (n,node) in nodes.iter().enumerate(){vb::charge_node(span)?;if reachable[n]{
         if indegree[n]!=1{leaders[n]=true;}
         if node.next.as_slice().len()!=1{for &next in node.next.as_slice(){leaders[next]=true;}}
     }}
@@ -1525,6 +1532,7 @@ fn basic_blocks(nodes:&[Node<'_>])->Vec<Block>{
     for start in 0..nodes.len(){if reachable[start]&&leaders[start]{
         let id=blocks.len();let mut sequence=Vec::new();let mut n=start;
         loop {
+            vb::charge_node(span)?;
             owner[n]=id;sequence.push(n);
             if nodes[n].next.as_slice().len()!=1||leaders[nodes[n].next.as_slice()[0]]{break;}
             n=nodes[n].next.as_slice()[0];
@@ -1533,5 +1541,5 @@ fn basic_blocks(nodes:&[Node<'_>])->Vec<Block>{
     }}
     // start zero is always the first leader, so the entry block is zero.
     for block in &mut blocks{block.next=nodes[*block.nodes.last().unwrap()].next.as_slice().iter().map(|&n|owner[n]).collect();}
-    blocks
+    Ok(blocks)
 }

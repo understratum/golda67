@@ -1,6 +1,6 @@
 //! Logical aggregate/signature compatibility, separate from register classes.
 //! Refinement proofs are intentionally not inferred from interval annotations.
-use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn,verifier_budget as vb};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
 enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Mapped,ScopedWord,ScopedParticipant,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
@@ -95,8 +95,9 @@ impl<'a> Checker<'a> {
         enum Task<'a>{Enter(&'a SirExpr),Exit(&'a SirExpr,usize)}
         let mut tasks=vec![Task::Enter(e)];let mut values=Vec::new();
         while let Some(task)=tasks.pop(){match task {
-            Task::Enter(e)=>{let c=expr_children(e);tasks.push(Task::Exit(e,c.len()));for child in c.rev(){tasks.push(Task::Enter(child));}},
+            Task::Enter(e)=>{vb::charge_node(self.f.span)?;let c=expr_children(e);tasks.push(Task::Exit(e,c.len()));for child in c.rev(){tasks.push(Task::Enter(child));}},
             Task::Exit(e,n)=>{
+                vb::charge_work(1,self.f.span)?;
                 let start=values.len()-n;let c=&values[start..];
                 use SirExpr::*;
                 let ty=match e {
@@ -304,8 +305,9 @@ impl<'a> Checker<'a> {
     fn expect(&self,e:&'a SirExpr,t:&'a Type)->Result<(),Diagnostic>{compatible(self.expression(e)?,Ty::Decl(t),self.f)}
 }
 pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,layouts:&'a Layouts<'a>)->Result<(),Diagnostic>{
+    vb::charge_node(f.span)?;
     let c=Checker {f,funcs,layouts};let mut stmts:Vec<_>=f.body.iter().collect();
-    while let Some(s)=stmts.pop(){match s {
+    while let Some(s)=stmts.pop(){vb::charge_node(f.span)?;match s {
         SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
             if matches!(f.locals[*slot].ty,Type::Sret(_))&&f.params.iter().any(|(_,_,s)|s==slot){return Err(err(f,"cannot rebind an output parameter and discharge the wrong storage postcondition"));}
             c.expect(init,&f.locals[*slot].ty)?;

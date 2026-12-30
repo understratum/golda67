@@ -2,7 +2,7 @@
 //! Facts are monotone (flow-insensitive): aliasing writes never kill an origin.
 //! A local-frame origin must not reach a return or an indirect-memory sink.
 //! This is an escape check, not a complete ownership/loan or free/use proof.
-use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn,verifier_budget as vb};
 use std::collections::{HashMap, HashSet};
 const FRAME:u128=1;
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
@@ -18,14 +18,15 @@ struct Function {locals:Vec<usize>,words:Vec<Vec<usize>>,params:Vec<usize>,ret:u
 struct Analysis {facts:Vec<Fact>,rules:Vec<Rule>,functions:Vec<Function>,parts:HashMap<usize,Vec<usize>>,sret_linear_fields:HashSet<(usize,usize,usize)>,simd_work:usize}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("regions in `{}`: {msg}",f.name),f.span,"unproved lowered-pointer lifetime/escape invariant")}
 impl Analysis {
-    fn node(&mut self)->usize{let n=self.facts.len();self.facts.push(Fact::default());n}
-    fn expression(&mut self,e:&SirExpr,fi:usize,directory:&HashMap<&str,usize>)->usize {
+    fn node(&mut self)->Result<usize,Diagnostic>{vb::charge_node(crate::span::Span::new(0,0))?;let n=self.facts.len();self.facts.push(Fact::default());Ok(n)}
+    fn expression(&mut self,e:&SirExpr,fi:usize,directory:&HashMap<&str,usize>)->Result<usize,Diagnostic> {
         enum Task<'a>{Enter(&'a SirExpr),Exit(&'a SirExpr,usize)}
         let mut tasks=vec![Task::Enter(e)];let mut values=Vec::new();
         while let Some(t)=tasks.pop(){match t {
-            Task::Enter(e)=>{let children=expr_children(e);tasks.push(Task::Exit(e,children.len()));for c in children.rev(){tasks.push(Task::Enter(c));}},
+            Task::Enter(e)=>{vb::charge_node(crate::span::Span::new(0,0))?;let children=expr_children(e);tasks.push(Task::Exit(e,children.len()));for c in children.rev(){tasks.push(Task::Enter(c));}},
             Task::Exit(e,n)=>{
-                let start=values.len()-n;let inputs=values.split_off(start);let out=self.node();
+                vb::charge_work(1,crate::span::Span::new(0,0))?;
+                let start=values.len()-n;let inputs=values.split_off(start);let out=self.node()?;
                 use SirExpr::*;
                 match e {
                     Int(_)|FloatBits(_)|Bool(_)|StrId(_)=>{},
@@ -98,42 +99,42 @@ impl Analysis {
                 }
                 values.push(out);
             }
-        }}values[0]
+        }}Ok(values[0])
     }
     fn body(&mut self,f:&SirFunc,fi:usize,directory:&HashMap<&str,usize>)->Result<(),Diagnostic>{
         let mut statements:Vec<_>=f.body.iter().collect();
-        while let Some(s)=statements.pop(){match s {
+        while let Some(s)=statements.pop(){vb::charge_node(f.span)?;match s {
             SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
-                let n=self.expression(init,fi,directory);
+                let n=self.expression(init,fi,directory)?;
                 if matches!(f.locals[*slot].ty,Type::Struct(_)|Type::Array(..)) {
                     let parts=self.parts.get(&n);
                     for (i,&word) in self.functions[fi].words[*slot].iter().enumerate(){self.rules.push(Rule::Copy(word,parts.and_then(|p|p.get(i)).copied().unwrap_or(n)));}
                 }else{self.rules.push(Rule::Copy(self.functions[fi].locals[*slot],n));}
             }
             SirStmt::IndexAssign {base_slot,idx,val}=>{
-                self.expression(idx,fi,directory);let n=self.expression(val,fi,directory);
+                self.expression(idx,fi,directory)?;let n=self.expression(val,fi,directory)?;
                 let words=&self.functions[fi].words[*base_slot];
                 if let SirExpr::Int(k)=idx {if let Some(&word)=usize::try_from(*k).ok().and_then(|i|words.get(i)){self.rules.push(Rule::Copy(word,n));}}
                 else{for &word in words{self.rules.push(Rule::Copy(word,n));}}
             }
-            SirStmt::FieldAssign {base_slot,offset_slots,val}=>{let n=self.expression(val,fi,directory);self.rules.push(Rule::Copy(self.functions[fi].words[*base_slot][*offset_slots],n));}
-            SirStmt::Expr(e)=>{self.expression(e,fi,directory);}
-            SirStmt::Return(e)=>if let Some(e)=e{let n=self.expression(e,fi,directory);self.rules.push(Rule::Return {out:self.functions[fi].ret,input:n,owned:f.ret_ty.is_linear()});},
-            SirStmt::If {cond,then_body,else_body}=>{self.expression(cond,fi,directory);statements.extend(then_body);statements.extend(else_body);}
-            SirStmt::While {cond,body}=>{self.expression(cond,fi,directory);statements.extend(body);}
-            SirStmt::ForRange {start,end,body,..}=>{self.expression(start,fi,directory);self.expression(end,fi,directory);statements.extend(body);}
-            SirStmt::Switch {scrut,cases,default_body}=>{self.expression(scrut,fi,directory);for (_,b) in cases{statements.extend(b);}statements.extend(default_body);}
+            SirStmt::FieldAssign {base_slot,offset_slots,val}=>{let n=self.expression(val,fi,directory)?;self.rules.push(Rule::Copy(self.functions[fi].words[*base_slot][*offset_slots],n));}
+            SirStmt::Expr(e)=>{self.expression(e,fi,directory)?;}
+            SirStmt::Return(e)=>if let Some(e)=e{let n=self.expression(e,fi,directory)?;self.rules.push(Rule::Return {out:self.functions[fi].ret,input:n,owned:f.ret_ty.is_linear()});},
+            SirStmt::If {cond,then_body,else_body}=>{self.expression(cond,fi,directory)?;statements.extend(then_body);statements.extend(else_body);}
+            SirStmt::While {cond,body}=>{self.expression(cond,fi,directory)?;statements.extend(body);}
+            SirStmt::ForRange {start,end,body,..}=>{self.expression(start,fi,directory)?;self.expression(end,fi,directory)?;statements.extend(body);}
+            SirStmt::Switch {scrut,cases,default_body}=>{self.expression(scrut,fi,directory)?;for (_,b) in cases{statements.extend(b);}statements.extend(default_body);}
             SirStmt::TailCallSelf {args}=>{
                 // A tail edge retires the current frame. An address of any
                 // current-frame object cannot be handed to the next iteration.
-                for (i,e) in args.iter().enumerate(){let n=self.expression(e,fi,directory);self.rules.push(Rule::Sink(self.functions[fi].sink,n));self.rules.push(Rule::Copy(self.functions[fi].params[i],n));}
+                for (i,e) in args.iter().enumerate(){let n=self.expression(e,fi,directory)?;self.rules.push(Rule::Sink(self.functions[fi].sink,n));self.rules.push(Rule::Copy(self.functions[fi].params[i],n));}
             }
             SirStmt::CfgGraph {blocks,..}=>for b in blocks{statements.extend(&b.stmts);match &b.term {
-                SirCfgTerm::Branch {cond,..}=>{self.expression(cond,fi,directory);}
-                SirCfgTerm::Return(Some(e))=>{let n=self.expression(e,fi,directory);self.rules.push(Rule::Return {out:self.functions[fi].ret,input:n,owned:f.ret_ty.is_linear()});}
+                SirCfgTerm::Branch {cond,..}=>{self.expression(cond,fi,directory)?;}
+                SirCfgTerm::Return(Some(e))=>{let n=self.expression(e,fi,directory)?;self.rules.push(Rule::Return {out:self.functions[fi].ret,input:n,owned:f.ret_ty.is_linear()});}
                 _=>{}
             }},
-            SirStmt::Prefetch {idx,..}=>{self.expression(idx,fi,directory);}
+            SirStmt::Prefetch {idx,..}=>{self.expression(idx,fi,directory)?;}
             SirStmt::SimdVecLoop {kind,dst_slot,src_a,src_b,len,..}=>{
                 // Copy to the actual destination word facts, not just its
                 // aggregate summary: later Index/FieldLoad reads those words.
@@ -143,6 +144,7 @@ impl Analysis {
                 self.simd_work=work.unwrap();
                 let reduction=matches!(kind,VecLoopKind::DotI64|VecLoopKind::DotF64);
                 for i in 0..*len {
+                    vb::charge_work(1,f.span)?;
                     let dst=if reduction{self.functions[fi].locals[*dst_slot]}else{self.functions[fi].words[*dst_slot][i]};
                     self.rules.push(Rule::Copy(dst,self.functions[fi].words[*src_a][i]));
                     if let Some(b)=src_b{self.rules.push(Rule::Copy(dst,self.functions[fi].words[*b][i]));}
@@ -154,7 +156,7 @@ impl Analysis {
     fn solve(&mut self,p:&CompiledProgram)->Result<(),Diagnostic>{
         // Worklist dependents are indexed once, including summary dependencies.
         let mut users=vec![Vec::new();self.facts.len()];
-        for (i,r) in self.rules.iter().enumerate(){match r {
+        for (i,r) in self.rules.iter().enumerate(){vb::charge_work(1,crate::span::Span::new(0,0))?;match r {
             Rule::Copy(o,s)|Rule::Slice(o,s,_)=>{users[*s].push(i);users[*o].push(i);}
             Rule::Load(_,s)|Rule::Return {input:s,..}|Rule::Sink(_,s)=>users[*s].push(i),
             Rule::Store(a,b,_,_)=>{users[*a].push(i);users[*b].push(i);}
@@ -163,6 +165,7 @@ impl Analysis {
         }}
         let mut queue:std::collections::VecDeque<_>=(0..self.rules.len()).collect();let mut queued=vec![true;self.rules.len()];let mut fuel=20_000_000usize;
         while let Some(i)=queue.pop_front(){
+            vb::charge_work(1,crate::span::Span::new(0,0))?;
             fuel=fuel.checked_sub(1).ok_or_else(||error(&p.funcs[0],"origin solver work limit exceeded"))?;queued[i]=false;
             let mut updates=Vec::with_capacity(2);
             match &self.rules[i] {
@@ -231,7 +234,7 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
         // pointers can occur as expression-only temporaries.
         let mut statements:Vec<_>=p.funcs.iter().flat_map(|f|&f.body).collect();
         let mut expressions=Vec::new();let mut memory=false;
-        while let Some(s)=statements.pop(){match s {
+        while let Some(s)=statements.pop(){vb::charge_node(crate::span::Span::new(0,0))?;match s {
             SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)=>expressions.push(init),
             SirStmt::Return(Some(e))=>expressions.push(e),
             SirStmt::If {cond,then_body,else_body}=>{expressions.push(cond);statements.extend(then_body);statements.extend(else_body);}
@@ -243,7 +246,7 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
             SirStmt::Return(None)|SirStmt::Break|SirStmt::Continue=>{},
             _=>memory=true,
         }}
-        while let Some(e)=expressions.pop(){
+        while let Some(e)=expressions.pop(){vb::charge_node(crate::span::Span::new(0,0))?;
             if matches!(e,SirExpr::StdCall {..}|SirExpr::ArrayLit {..}|SirExpr::ArrayRepeat {..}|SirExpr::StructLit {..}|SirExpr::StrId(_)|SirExpr::FieldLoad {..}|SirExpr::Index {..}|SirExpr::SafeGetOr {..}) {memory=true;break;}
             expressions.extend(expr_children(e));
         }
@@ -252,10 +255,10 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
     let mut a=Analysis {facts:Vec::new(),rules:Vec::new(),functions:Vec::new(),parts:HashMap::new(),sret_linear_fields,simd_work:0};
     for f in &p.funcs {
         if f.params.len()>63{return Err(error(f,"origin parameter budget exceeded (63)"));}
-        let locals:Vec<_>=f.locals.iter().map(|_|a.node()).collect();let mut words=Vec::new();let mut params=Vec::new();
+        let locals:Vec<_>=f.locals.iter().map(|_|a.node()).collect::<Result<Vec<_>,_>>()?;let mut words=Vec::new();let mut params=Vec::new();
         for (i,l) in f.locals.iter().enumerate(){
             let w=if matches!(l.ty,Type::Struct(_)|Type::Array(..)) {
-                let parts:Vec<_>=(0..l.qword_count).map(|_|a.node()).collect();
+                let parts:Vec<_>=(0..l.qword_count).map(|_|a.node()).collect::<Result<Vec<_>,_>>()?;
                 a.rules.push(Rule::Join(locals[i],parts.clone()));
                 for &word in &parts {a.rules.push(Rule::Load(word,locals[i]));}
                 parts
@@ -263,7 +266,7 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
             words.push(w);
         }
         for (i,(_,_,s)) in f.params.iter().enumerate(){let n=locals[*s];a.facts[n]=Fact {value:1u128<<(2*i+1),memory:1u128<<(2*i+2)};for &word in &words[*s]{if word!=n {a.rules.push(Rule::Copy(word,n));}}params.push(n);}
-        let ret=a.node();let sink=a.node();a.functions.push(Function {locals,words,params,ret,sink});
+        let ret=a.node()?;let sink=a.node()?;a.functions.push(Function {locals,words,params,ret,sink});
     }
     for (i,f) in p.funcs.iter().enumerate(){a.body(f,i,&directory)?;}
     a.solve(p)

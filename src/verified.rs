@@ -80,6 +80,16 @@ impl VerifiedRevision {
         let stats=sir_verify::verify_program_with_stats(&program)?;
         Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats})})
     }
+    /// Budgeted construction counterpart.  Verification uses the caller's
+    /// sticky invocation budget.  The Arc allocation/publication itself is an
+    /// explicit residual: no allocator-header or deep-payload size is guessed.
+    pub fn new_with_budget(
+        program:CompiledProgram,
+        budget:&crate::input_budgets::InvocationBudget,
+    )->Result<Self,Diagnostic> {
+        let stats=sir_verify::verify_program_with_stats_with_budget(&program,budget)?;
+        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats})})
+    }
     pub fn program(&self)->&CompiledProgram { &self.inner.program }
     pub fn same_revision(&self,other:&Self)->bool { std::sync::Arc::ptr_eq(&self.inner,&other.inner) }
     /// Reuses only structural facts from this exact immutable object. Target
@@ -145,6 +155,25 @@ impl EditTransaction {
     pub fn commit(self)->Result<VerifiedRevision,Diagnostic> {
         match self.candidate {
             Some(candidate)=>VerifiedRevision::new(candidate),
+            None=>Ok(self.baseline),
+        }
+    }
+    /// Budgeted counterpart of `commit`.  The candidate is verified with the
+    /// caller's shared sticky budget before publication.  An untouched
+    /// transaction still returns the identical baseline revision.  Arc
+    /// publication remains an explicit, uncharged residual; no header size or
+    /// deep-payload formula is invented here.
+    pub fn commit_with_budget(
+        self,
+        budget:&crate::input_budgets::InvocationBudget,
+    )->Result<VerifiedRevision,Diagnostic> {
+        let span=self.baseline.program().funcs.first().map(|f|f.span)
+            .unwrap_or_default();
+        if let Err(error)=budget.ensure_ok() {
+            return Err(budget.resource_diagnostic(span,&error));
+        }
+        match self.candidate {
+            Some(candidate)=>VerifiedRevision::new_with_budget(candidate,budget),
             None=>Ok(self.baseline),
         }
     }

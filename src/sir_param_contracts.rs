@@ -2,7 +2,7 @@
 //! branches. Value IDs are snapshots,
 //! not symbolic reads deferred until the end of a call. Unsupported forms have
 //! no plan; the caller retains the conservative effects/loan fallback.
-use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn,verifier_budget as vb};
 use std::collections::{HashMap,VecDeque};
 const MAX_OPS:usize=512;
 #[derive(Clone,Debug)]
@@ -10,12 +10,12 @@ pub(crate) enum Op {Input(usize),Clean,Join(usize,usize),Load(usize),Store(usize
 #[derive(Clone,Debug)]
 pub(crate) struct Contract {pub ops:Vec<Op>,pub result:usize,pub writes:bool}
 fn error()->Diagnostic{Diagnostic::error("E0901","parameter-contract work budget exceeded",crate::span::Span::new(0,0),"unproved interprocedural parameter contract")}
-fn charge(fuel:&mut usize,n:usize)->Result<(),Diagnostic>{*fuel=fuel.checked_sub(n).ok_or_else(error)?;Ok(())}
-fn spend(fuel:&mut usize)->Result<(),Diagnostic>{charge(fuel,1)}
+fn charge(fuel:&mut usize,n:usize)->Result<(),Diagnostic>{vb::charge_work(n,crate::span::Span::new(0,0))?;*fuel=fuel.checked_sub(n).ok_or_else(error)?;Ok(())}
+fn spend(fuel:&mut usize)->Result<(),Diagnostic>{vb::charge_nodes(1,crate::span::Span::new(0,0))?;charge(fuel,1)}
 enum ExprTask<'a>{Enter(&'a SirExpr,bool),Exit(&'a SirExpr,usize,bool)}
 struct Builder<'a,'b>{env:Vec<Option<usize>>,aggregates:HashMap<usize,Vec<usize>>,ops:Vec<Op>,writes:bool,known:&'b HashMap<&'a str,Contract>,fuel:&'b mut usize,expr_tasks:Vec<ExprTask<'a>>,expr_values:Vec<usize>,remap:Vec<usize>}
 impl<'a,'b> Builder<'a,'b>{
-    fn emit(&mut self,op:Op)->Option<usize>{if self.ops.len()==MAX_OPS{return None;}let id=self.ops.len();self.ops.push(op);Some(id)}
+    fn emit(&mut self,op:Op)->Option<usize>{if vb::charge_work(1,crate::span::Span::new(0,0)).is_err(){return None;}if self.ops.len()==MAX_OPS{return None;}let id=self.ops.len();self.ops.push(op);Some(id)}
     fn pack(&mut self,fields:Vec<usize>)->Option<usize>{
         let mut value=self.emit(Op::Clean)?;for &field in &fields{value=self.emit(Op::Join(value,field))?;}
         // A fresh ID even for zero/one-field values: never attach a mutable

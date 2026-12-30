@@ -1,6 +1,6 @@
 //! Contracts for local-storage SIMD loops. All lanes are machine qwords;
 //! packed/F32/aggregate lanes are not interchangeable with qword arrays.
-use crate::{ast::*,diag::Diagnostic};
+use crate::{ast::*,diag::Diagnostic,verifier_budget as vb};
 fn error(f:&SirFunc,msg:&str)->Diagnostic {
     Diagnostic::error("E0901",format!("SIMD contract in `{}`: {msg}",f.name),f.span,"invalid SIMD operand shape or storage extent")
 }
@@ -8,12 +8,14 @@ fn lane(t:&Type)->Option<bool> {
     match t {Type::Int(_)|Type::BitInt {bits:64,..}=>Some(false),Type::Float(_)=>Some(true),_=>None}
 }
 fn array(f:&SirFunc,slot:usize,len:usize)->Result<bool,Diagnostic> {
+    vb::charge_work(1,f.span)?;
     let local=&f.locals[slot];
     let Type::Array(elem,n)=&local.ty else{return Err(error(f,"array operand must be a local qword array"));};
     if len>*n||len>local.qword_count {return Err(error(f,"trip-count cap exceeds array extent"));}
     lane(elem).ok_or_else(||error(f,"lane must be an integer qword or f64, not packed/aggregate storage"))
 }
 pub(crate) fn verify(f:&SirFunc,kind:VecLoopKind,dst:usize,a:usize,b:Option<usize>,len:usize)->Result<(),Diagnostic> {
+    vb::charge_work(1,f.span)?;
     use VecLoopKind::*;
     // The backend uses signed counters and an 8-byte element stride. Check
     // arithmetic explicitly, independently of any plausible frame-size limit.

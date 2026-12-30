@@ -5,7 +5,7 @@
 //! Production coverage is deliberately reported, not disguised as a complete
 //! P4 certificate: this pass checks the closed scalar call-graph fragment.
 //! Aggregate/indirect-memory summaries remain a separate unfinished obligation.
-use crate::{ast::*,diag::Diagnostic,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,stdlib::StdFn,verifier_budget as vb};
 use std::collections::{HashMap,HashSet,VecDeque};
 type I=Interval;
 fn top()->I{I::full_i64()}
@@ -38,7 +38,7 @@ fn binary(op:BinOp,a:I,b:I)->I{
 // bounds and can invent wraparound on the outer loop's increment.
 fn written_slots(body:&[SirStmt],fuel:&mut usize)->Result<Vec<usize>,&'static str> {
     let mut todo:Vec<_>=body.iter().collect();let mut out=Vec::new();
-    while let Some(s)=todo.pop(){*fuel=fuel.checked_sub(1).ok_or("range graph work budget exceeded")?;match s {
+    while let Some(s)=todo.pop(){vb::charge_node(crate::span::Span::new(0,0)).map_err(|_| "range graph work budget exceeded")?;*fuel=fuel.checked_sub(1).ok_or("range graph work budget exceeded")?;match s {
         SirStmt::Let {slot,..}|SirStmt::Assign {slot,..}=>out.push(*slot),
         SirStmt::ForRange {iter_slot,body,..}=>{out.push(*iter_slot);todo.extend(body);},
         SirStmt::While {body,..}=>todo.extend(body),
@@ -55,7 +55,7 @@ enum Op<'a>{Nop,Expr(&'a SirExpr),Bind(usize,&'a SirExpr),Store(usize,Option<&'a
 struct Node<'a>{op:Op<'a>,next:Vec<usize>,widen:Vec<usize>}
 struct Builder<'a>{nodes:Vec<Node<'a>>,slots:usize,mask_words:usize,fuel:usize}
 impl<'a> Builder<'a>{
-    fn node(&mut self,op:Op<'a>,next:Vec<usize>)->Result<usize,&'static str>{if self.nodes.len()>=200_000{return Err("range graph node budget");}let n=self.nodes.len();self.nodes.push(Node {op,next,widen:Vec::new()});Ok(n)}
+    fn node(&mut self,op:Op<'a>,next:Vec<usize>)->Result<usize,&'static str>{vb::charge_node(crate::span::Span::new(0,0)).map_err(|_| "range graph node budget")?;if self.nodes.len()>=200_000{return Err("range graph node budget");}let n=self.nodes.len();self.nodes.push(Node {op,next,widen:Vec::new()});Ok(n)}
     fn set_widen(&mut self,node:usize,writes:Vec<usize>)->Result<(),&'static str> {
         self.mask_words=self.mask_words.checked_add(writes.len()).ok_or("range widening mask overflow")?;
         if self.mask_words>1_000_000{return Err("range widening mask budget exceeded");}
@@ -127,7 +127,7 @@ impl EnumTags {
 struct Checker<'a>{f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,structs:&'a [StructDef],strings:&'a [String],enums:&'a HashMap<&'a str,EnumTags>,fuel:usize,scratch_words:usize}
 impl Checker<'_>{
     fn error(&self,msg:impl Into<String>)->Diagnostic{Diagnostic::error("E0901",format!("independent ranges in `{}`: {}",self.f.name,msg.into()),self.f.span,"unproved integer/refinement obligation")}
-    fn spend(&mut self,n:usize)->Result<(),Diagnostic>{self.fuel=self.fuel.checked_sub(n).ok_or_else(||self.error("range work budget exceeded"))?;Ok(())}
+    fn spend(&mut self,n:usize)->Result<(),Diagnostic>{vb::charge_work(n,self.f.span)?;self.fuel=self.fuel.checked_sub(n).ok_or_else(||self.error("range work budget exceeded"))?;Ok(())}
     fn with_env<R>(&mut self,env:&Env,f:impl FnOnce(&mut Self,&mut Env)->Result<R,Diagnostic>)->Result<R,Diagnostic> {
         self.spend(env.values.len())?;
         let words=self.scratch_words.checked_add(env.values.len()).ok_or_else(||self.error("range scratch overflow"))?;
@@ -164,6 +164,7 @@ impl Checker<'_>{
     }
     fn index(&self,slot:usize,iv:I)->Result<(),Diagnostic>{let Type::Array(_,n)=self.f.locals[slot].ty else{return Err(self.error("unresolved indexed object"));};if iv.lo<0||iv.hi>=n as i128{return Err(self.error(format!("array index {} is not proved within 0..{n}",iv.display())));}Ok(())}
     fn expr(&mut self,e:&SirExpr,env:&Env,check:bool,depth:usize)->Result<I,Diagnostic>{
+        vb::charge_nodes(1,self.f.span)?;
         self.spend(1)?;if depth>256{return Err(self.error("range expression depth budget"));}
         use SirExpr::*;
         Ok(match e{
@@ -242,6 +243,7 @@ impl Checker<'_>{
         Ok(true)
     }
     fn assume(&mut self,e:&SirExpr,truth:bool,env:&mut Env)->Result<bool,Diagnostic>{
+        vb::charge_nodes(1,self.f.span)?;
         self.spend(1)?;
         match e{
             SirExpr::Bool(b)=>Ok(*b==truth),SirExpr::Unary {op:UnaryOp::Not,expr}=>self.assume(expr,!truth,env),
@@ -255,6 +257,7 @@ impl Checker<'_>{
         }
     }
     fn transfer(&mut self,op:Op<'_>,env:&mut Env,check:bool)->Result<bool,Diagnostic>{
+        vb::charge_work(1,self.f.span)?;
         match op{
             Op::Nop=>{},Op::Expr(e)=>{self.expr(e,env,check,0)?;if let SirExpr::StdCall {func:StdFn::Assert,args}=e{return self.assume(&args[0],true,env);}},
             Op::Bind(s,e)=>{let value=self.expr(e,env,check,0)?;if check{self.expected_expr(e,value,&self.f.locals[s].ty)?;}env.values[s]=value;},
@@ -283,12 +286,14 @@ pub(crate) struct Coverage {pub checked:usize,pub uncovered:usize}
 fn scalar(ty:&Type)->bool {matches!(ty,Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::Void)}
 // Unsupported memory shapes do NOT get a range proof receipt. Existing type,
 // lifetime, initialization and region gates still apply to every function.
-fn scalar_fragment<'a>(p:&'a CompiledProgram)->HashSet<&'a str>{
+fn scalar_fragment<'a>(p:&'a CompiledProgram)->Result<HashSet<&'a str>,Diagnostic>{
+    vb::charge_work(p.funcs.len(),crate::span::Span::new(0,0))?;
     let mut covered:HashSet<_>=p.funcs.iter().filter(|f|scalar(&f.ret_ty)&&f.locals.iter().all(|l|scalar(&l.ty))&&f.params.iter().all(|(_,ty,_)|scalar(ty))).map(|f|f.name.as_str()).collect();
     let mut callers:HashMap<&str,Vec<&str>>=HashMap::new();
     for f in &p.funcs {
+        vb::charge_work(1,f.span)?;
         let mut statements:Vec<_>=f.body.iter().collect();let mut expressions=Vec::new();
-        while let Some(s)=statements.pop(){
+        while let Some(s)=statements.pop(){vb::charge_node(f.span)?;
             match s {
                 SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>expressions.push(init),
                 SirStmt::If {cond,then_body,else_body}=>{expressions.push(cond);statements.extend(then_body);statements.extend(else_body);},
@@ -304,7 +309,7 @@ fn scalar_fragment<'a>(p:&'a CompiledProgram)->HashSet<&'a str>{
                 _=>{covered.remove(f.name.as_str());},
             }
         }
-        while let Some(e)=expressions.pop(){
+        while let Some(e)=expressions.pop(){vb::charge_node(f.span)?;
             match e {
                 SirExpr::Call {func_name,..}=>callers.entry(func_name).or_default().push(&f.name),
                 // Embedded array/descriptor forms can occur without a local
@@ -317,13 +322,15 @@ fn scalar_fragment<'a>(p:&'a CompiledProgram)->HashSet<&'a str>{
         }
     }
     let mut queue:VecDeque<_>=p.funcs.iter().filter(|f|!covered.contains(f.name.as_str())).map(|f|f.name.as_str()).collect();
-    while let Some(callee)=queue.pop_front(){if let Some(parents)=callers.get(callee){for &parent in parents{if covered.remove(parent){queue.push_back(parent);}}}}
-    covered
+    while let Some(callee)=queue.pop_front(){vb::charge_work(1,crate::span::Span::new(0,0))?;if let Some(parents)=callers.get(callee){for &parent in parents{if covered.remove(parent){queue.push_back(parent);}}}}
+    Ok(covered)
 }
 pub(crate) fn verify(p:&CompiledProgram,funcs:&HashMap<&str,&SirFunc>)->Result<Coverage,Diagnostic>{
-    let covered=scalar_fragment(p);let mut fuel=20_000_000;
+    let covered=scalar_fragment(p)?;let mut fuel=20_000_000;
+    vb::charge_work(p.enums.len(),crate::span::Span::new(0,0))?;
     let enums:HashMap<_,_>=p.enums.iter().map(|d|(d.name.as_str(),EnumTags::new(d))).collect();
     for f in &p.funcs{
+        vb::charge_work(1,f.span)?;
         if !covered.contains(f.name.as_str()){continue;}
         let mut c=Checker {f,funcs,structs:&p.structs,strings:&p.strings,enums:&enums,fuel,scratch_words:0};
         let mut b=Builder {nodes:Vec::new(),slots:f.locals.len(),mask_words:0,fuel:2_000_000};

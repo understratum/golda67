@@ -1128,9 +1128,9 @@ pub fn optimize_revision_with_tier(
     Ok((candidate,report))
 }
 
-/// Budgeted revision adapter for the Phase-B slice and its lazy candidate clone.
-/// The legacy wrapper is unchanged.  Commit verification and Arc publication
-/// remain explicit residuals; baseline is never a fallback on an error.
+/// Budgeted revision adapter for the Phase-B slice, lazy candidate clone and
+/// commit verifier.  The legacy wrapper is unchanged.  Arc publication remains
+/// an explicit residual; baseline is never a fallback on an error.
 pub fn optimize_revision_with_tier_with_budget(
     baseline:&crate::verified::VerifiedRevision,
     tier:OptTier,
@@ -1148,7 +1148,7 @@ pub fn optimize_revision_with_tier_with_budget(
         budget,
     )?;
     ensure_tier_budget(Some(budget),baseline.program())?;
-    let candidate=transaction.commit()?;
+    let candidate=transaction.commit_with_budget(budget)?;
     Ok((candidate,report))
 }
 

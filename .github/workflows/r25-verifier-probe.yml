@@ -1,0 +1,18 @@
+name: R25 verifier probe (temporary)
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verifier-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustc --version && cargo --version
+      - name: Focused verifier budget tests
+        run: cargo test --test verifier_budget_tests -- --nocapture
+      - name: Existing revision budget tests
+        run: cargo test --test revision_tests -- --nocapture
