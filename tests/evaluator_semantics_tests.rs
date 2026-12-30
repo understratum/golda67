@@ -18,10 +18,13 @@
 //! - StrByteAt with a non-StrId-literal base: reference/VM scalar
 //!   zones hold no string values -> Unsupported (distinguishable
 //!   from the total -1).
-//! - DivOr/ModOr (slice 2): total+lazy in reference/memory/VM;
-//!   trust delegates to CTFE with eager arguments (separate
-//!   decision, untouched) -- pinned divergence: a trapping
-//!   fallback on a valid divisor errors in trust only.
+//! - DivOr/ModOr (slice 2 + theme B): total+lazy in all four
+//!   engines -- the fallback evaluates only on the trapping
+//!   edges (b == 0, MIN/-1). Trust was eager-CTFE (pinned
+//!   divergence: trapping fallback on a valid divisor errored
+//!   in trust only); theme B made the trust delegate lazy.
+//!   Remaining pinned divergence: wrong arity (trust
+//!   Unsupported vs Arity in reference/memory/VM).
 //! - VM ForRange head re-evaluates `end` per iteration (its
 //!   pre-existing fuel-parity layout; slice 1 scoped the caching
 //!   fix to reference/trust -- see the mutation pin below and the
@@ -262,10 +265,14 @@ fn parity_matrix() {
     check_row("rem_normal", &expr_prog(bin(BinOp::Rem, int(-7), int(2))), V(-1), V(-1), V(-1), V(-1));
 
     // Slice 2 (audit finding 5): DivOr/ModOr total with LAZY
-    // fallback. Trust column: eager args + CTFE delegation
-    // (untouched, separate decision) -- same values on pure
-    // fallbacks, ZeroDivisor on a trapping fallback even
-    // when the divisor is valid (divergence pinned).
+    // fallback. Theme B: trust is lazy too (its CTFE delegate
+    // path no longer evaluates the fallback on a valid
+    // divisor). Pin shift measured before updating: with the
+    // lazy special-case in trust::eval_expr, the two
+    // *_valid_fb_div0_not_executed rows flipped trust
+    // ZeroDivisor -> V(5)/V(1) (probe assertion left=None,
+    // right=Some(ZeroDivisor)); the edge rows stay
+    // ZeroDivisor everywhere (fallback taken and trapping).
     let div_or = |a: SirExpr, b: SirExpr, fb: SirExpr| SirExpr::StdCall {
         func: StdFn::DivOr,
         args: vec![a, b, fb],
@@ -278,13 +285,13 @@ fn parity_matrix() {
     check_row("divor_zero_fb42", &expr_prog(div_or(int(10), int(0), int(42))), V(42), V(42), V(42), V(42));
     check_row("divor_min_neg1_fb42", &expr_prog(div_or(int(i64::MIN), int(-1), int(42))), V(42), V(42), V(42), V(42));
     check_row("divor_valid_fb42", &expr_prog(div_or(int(10), int(2), int(42))), V(5), V(5), V(5), V(5));
-    check_row("divor_valid_fb_div0_not_executed", &expr_prog(div_or(int(10), int(2), div0())), E(ZeroDivisor), V(5), V(5), V(5));
+    check_row("divor_valid_fb_div0_not_executed", &expr_prog(div_or(int(10), int(2), div0())), V(5), V(5), V(5), V(5));
     check_row("divor_zero_fb_div0_taken", &expr_prog(div_or(int(10), int(0), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
     check_row("divor_min_fb_div0_taken", &expr_prog(div_or(int(i64::MIN), int(-1), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
     check_row("modor_zero_fb42", &expr_prog(mod_or(int(10), int(0), int(42))), V(42), V(42), V(42), V(42));
     check_row("modor_min_neg1_fb42", &expr_prog(mod_or(int(i64::MIN), int(-1), int(42))), V(42), V(42), V(42), V(42));
     check_row("modor_valid_fb42", &expr_prog(mod_or(int(10), int(3), int(42))), V(1), V(1), V(1), V(1));
-    check_row("modor_valid_fb_div0_not_executed", &expr_prog(mod_or(int(10), int(3), div0())), E(ZeroDivisor), V(1), V(1), V(1));
+    check_row("modor_valid_fb_div0_not_executed", &expr_prog(mod_or(int(10), int(3), div0())), V(1), V(1), V(1), V(1));
     check_row("modor_zero_fb_div0_taken", &expr_prog(mod_or(int(10), int(0), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
     check_row(
         "divor_arity2",
@@ -515,8 +522,10 @@ fn array_writes(obs: &[Observation]) -> Vec<i64> {
 /// left-to-right; the fallback (a call writing a marker through an
 /// array observation) executes iff the divisor is an edge (0 here),
 /// and never on a valid divisor. Pinned via ArrayWrite observation
-/// sequences in reference/memory/VM; trust's outcome values agree
-/// (its eager CTFE path is pinned in the matrix rows above).
+/// sequences in reference/memory/VM; trust cannot enter this shape
+/// (array-by-value zone limit, Type before DivOr -- re-measured
+/// unchanged under theme B), so trust laziness is pinned by the
+/// scalar-fallback matrix rows instead.
 #[test]
 fn divor_lazy_fallback_effect_order() {
     let bump = SirFunc {
@@ -573,12 +582,13 @@ fn divor_lazy_fallback_effect_order() {
     assert_eq!(vv, Ok(RefValue::Int(42)), "vm edge outcome");
     assert_eq!(array_writes(&vobs), vec![10, 0, 42], "vm edge order");
     let out = golda::trust::eval_sir_program(&p, 1_000_000);
-    // Trust zone limit (not DivOr): Call arguments scalarize array
-    // Vars (first element), so bump's IndexAssign hits a Scalar slot
-    // -> Type error. DivOr lazy semantics are pinned above via
-    // reference/memory/VM observations; trust's DivOr values are
-    // pinned in the matrix rows (eager CTFE delegation).
-    assert_eq!((out.return_code, out.error), (-1, Some(EvalError::Type)), "trust zone: no array-by-value calls");
+    // Trust zone limit (not DivOr), re-measured after theme B:
+    // Call arguments scalarize array Vars (first element), so the
+    // FIRST bump call already hits a Scalar slot -> Type error,
+    // before the DivOr is ever evaluated. The pin is unchanged
+    // (-1, Type); trust's DivOr laziness is pinned by the matrix
+    // rows above (scalar trapping fallback on a valid divisor).
+    assert_eq!((out.return_code, out.error), (-1, Some(EvalError::Type)), "trust zone: no array-by-value calls (precedes DivOr)");
     // Valid divisor (b == 2): fallback NOT executed -> writes [10, 2], value 5.
     let p2 = mk(2);
     let rec2 = reference_eval::evaluate_observed(&p2, "main", &[], &mut 1_000_000);
@@ -594,5 +604,5 @@ fn divor_lazy_fallback_effect_order() {
     assert_eq!(vv2, Ok(RefValue::Int(5)), "vm valid outcome");
     assert_eq!(array_writes(&vobs2), vec![10, 2], "vm: fallback skipped");
     let out2 = golda::trust::eval_sir_program(&p2, 1_000_000);
-    assert_eq!((out2.return_code, out2.error), (-1, Some(EvalError::Type)), "trust zone: same Type limit");
+    assert_eq!((out2.return_code, out2.error), (-1, Some(EvalError::Type)), "trust zone: same Type limit (precedes DivOr)");
 }
