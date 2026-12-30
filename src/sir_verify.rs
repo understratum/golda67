@@ -210,6 +210,8 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
             }
         }
         frames.truncate(3);
+        static RAW_SAMPLE:std::sync::Once=std::sync::Once::new();
+        RAW_SAMPLE.call_once(||{ eprintln!("P2RAW {}", bt.chars().take(1500).collect::<String>().replace('\n',"\\n")); });
         eprintln!("P2TRACE pass={} via {}",structural_pass_count(),frames.join(" <- "));
     }
     // Reject wide externally supplied directories before allocating metadata.
