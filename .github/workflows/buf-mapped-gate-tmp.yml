@@ -1,9 +1,6 @@
 name: TEMP host non-scalar gate (full)
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - arena/6609a177-golda67
 permissions:
   contents: write
 jobs:

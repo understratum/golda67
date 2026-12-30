@@ -1,0 +1,69 @@
+name: TEMP diagnostic (bins, doc, c5, iso)
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: diag bins/examples
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          start=$(date -u +%T)
+          cargo test --no-fail-fast --bins --examples > diag-bins.log 2>&1
+          rc=$?
+          echo "::notice title=bins::start=$start end=$(date -u +%T) RC=$rc"
+          grep -E "^error|^warning: unused|panicked|test result" diag-bins.log | head -8 | while IFS= read -r l; do echo "::notice title=bins::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          tail -n 6 diag-bins.log | while IFS= read -r l; do echo "::notice title=bins-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: diag doc
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          start=$(date -u +%T)
+          cargo test --no-fail-fast --doc > diag-doc.log 2>&1
+          rc=$?
+          echo "::notice title=doc::start=$start end=$(date -u +%T) RC=$rc"
+          grep -E "^error|panicked|test result|FAILED" diag-doc.log | head -8 | while IFS= read -r l; do echo "::notice title=doc::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          tail -n 4 diag-doc.log | while IFS= read -r l; do echo "::notice title=doc-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: diag c5 chunk
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          out=""; fails=""
+          for t in allocator_runtime_tests cfg_branch_temp_tests density_capsule_tests egraph_tests float_schema_tests futex_v1_verify gvn_scalar_tests indirect_byte_mask_tests int_cast_bitint_tests lazy_scalar_tests licm_facility_tests linux_epoll_timerfd_tests linux_inotify_stage8_tests linux_network_stage7_tests linux_socket_address_tests linux_udp_addressed_tests magic_division_property_tests optimizer_differential_tests p2_seal_tests p6_observation_expansion_tests p7_witness_tests phase3_budget_tests project_driver_runtime_tests r19_r20_frontend_tests revision_tests simd_contract_tests std_os_linux_tests verifier_budget_tests windows_memory_tests; do
+            start=$(date -u +%T)
+            cargo test --no-fail-fast --test "$t" > diag-c5.$t.log 2>&1
+            r=$?
+            out="$out $t=$r"
+            if [ $r -ne 0 ]; then fails="$fails $t"; grep -E "panicked|FAILED|test result: FAILED" diag-c5.$t.log | head -3 | while IFS= read -r l; do echo "::notice title=c5-fail-$t::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+            echo "::notice title=c5-run::$t start=$start rc=$r"
+          done
+          echo "::notice title=c5-summary::$out"
+          echo "::notice title=c5-fails::$fails"
+          exit 0
+      - name: diag iso
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_process_time_stage14_tests > diag-iso.log 2>&1
+          r=$?
+          echo "::notice title=iso::RC=$r"
+          grep -E "panicked|FAILED|test result" diag-iso.log | head -4 | while IFS= read -r l; do echo "::notice title=iso::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
