@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - "arena/**"
   pull_request:
   workflow_dispatch:
 
@@ -65,7 +64,10 @@ jobs:
         run: |
           mkdir -p gate-logs
           rc=0
-          cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} || rc=$?
+          cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} > gate-logs/focused.log 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            printf '::error title=focused-test-output::%s\n' "$(tail -n 200 gate-logs/focused.log | base64 -w0)"
+          fi
           printf 'chunk=focused\nrc=%s\n' "$rc" > gate-logs/RCchunk
           exit "$rc"
       - name: Upload focused RC chunk
