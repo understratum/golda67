@@ -51,6 +51,23 @@ fn function(
 fn program(funcs: Vec<SirFunc>) -> CompiledProgram {
     CompiledProgram { funcs, strings: vec![], structs: vec![], enums: vec![], report: Default::default() }
 }
+
+// The public compatibility helper is wait4(-1, NULL, 0, NULL).  The parallel
+// worker/join lowering must not contain even this prefix; explicit public
+// SchedWait calls are pinned separately and retain their normal behavior.
+const ANY_CHILD_WAIT_PREFIX: &[u8] = &[
+    0xB8, 0x3D, 0, 0, 0, 0x0F, 0x05,
+    0x48, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x31, 0xF6, 0x31, 0xD2,
+];
+const ANY_CHILD_WAIT: &[u8] = &[
+    0xB8, 0x3D, 0, 0, 0, 0x0F, 0x05,
+    0x48, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x31, 0xF6, 0x31, 0xD2,
+    0x49, 0xC7, 0xC2, 0, 0, 0, 0,
+    0x0F, 0x05, 0xC3,
+];
+
 fn trace_function() -> SirFunc {
     function(
         "trace", vec![Type::int()], vec![], Type::int(),
@@ -473,13 +490,6 @@ fn invalid_valid_marker_uses_cached_serial_recovery() {
 #[test]
 fn parallel_marker_protocol_excludes_any_child_wait() {
     let marker_store = [0x48, 0xC7, 0x07, 0x01, 0, 0, 0];
-    let wait_any_child = [
-        0xB8, 0x3D, 0, 0, 0, 0x0F, 0x05,
-        0x48, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF,
-        0x31, 0xF6, 0x31, 0xD2,
-        0x49, 0xC7, 0xC2, 0, 0, 0, 0,
-        0x0F, 0x05, 0xC3,
-    ];
     for (label, program) in [
         ("par_for", par_for_order_program(0, 4)),
         ("par_reduce", par_reduce_order_program(0, 4, 1)),
@@ -488,10 +498,31 @@ fn parallel_marker_protocol_excludes_any_child_wait() {
         let markers = bytes.windows(marker_store.len())
             .filter(|window| *window == marker_store).count();
         assert_eq!(markers, 1, "{label}: expected one child valid-marker store");
-        assert!(!bytes.windows(wait_any_child.len())
-            .any(|window| window == wait_any_child),
+        assert!(!bytes.windows(ANY_CHILD_WAIT_PREFIX.len())
+            .any(|window| window == ANY_CHILD_WAIT_PREFIX),
+            "{label}: legacy wait4(-1) syscall prefix was emitted");
+        assert!(!bytes.windows(ANY_CHILD_WAIT.len())
+            .any(|window| window == ANY_CHILD_WAIT),
             "{label}: legacy wait4(-1) helper was emitted");
     }
+}
+
+/// Permanent compatibility is intentional: the public source intrinsic still
+/// lowers to the any-child helper even though parallel worker/join lowering
+/// never does.
+#[test]
+fn public_sched_wait_keeps_permanent_compatibility_lowering() {
+    let main = function(
+        "main", vec![], vec![], Type::int(),
+        vec![ret(SirExpr::StdCall { func: StdFn::SchedWait, args: vec![] })],
+    );
+    let bytes = emit_target(&program(vec![main]), TargetOs::LinuxX86_64);
+    assert!(bytes.windows(ANY_CHILD_WAIT_PREFIX.len())
+        .any(|window| window == ANY_CHILD_WAIT_PREFIX),
+        "public SchedWait lost its wait4(-1) compatibility lowering");
+    assert!(bytes.windows(ANY_CHILD_WAIT.len())
+        .any(|window| window == ANY_CHILD_WAIT),
+        "public SchedWait lost its compatibility helper");
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -199,6 +199,11 @@ golda std std.array_list     # тоже, что и `golda std array_list`
 ### 3.18 `std.sched` — детерминированный multi-core (phase-6)
 `SchedMmap` (shared anonymous mmap), `SchedFork` (fork), `SchedWait` (waitpid),
 `SchedLoad`, `SchedStore` (raw qword shared-memory), `SchedWorkers` (online CPU count).
+`SchedWait` остаётся permanent public compatibility: его lowering к any-child
+`wait4(-1)` не удаляется. Worker/join lowering compiler-emitted `par_reduce` и
+`par_for` этот helper не использует — они join'ят записанные PID через
+`__rt_scope_wait_exact`. Явные source-вызовы `std.sched.wait`, включая cached
+bounds, сохраняют публичное поведение.
 → Index-partitioned chunks + fixed-order combine = детерминированный результат
 независимо от числа workers (см. `src/par_threads_x86.rs`).
 

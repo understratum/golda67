@@ -67,6 +67,10 @@ Implemented API (OS-facing operations: Linux x86-64 only; data helpers below do 
 
 This deliberately does **not** expose separate `fork`, `execve`, `waitpid`, raw wait-status integers, signal-handler installation, masks, alternate stacks, or process-group signaling. The synchronous runner keeps fork/exec/wait as one ownership boundary; unmanaged child PIDs, handler function pointers and caller-built kernel sigaction layouts do not have a safe lifecycle/type contract here. Existing `std.sched` multiprocess primitives remain a separate, Linux-x86-64-only scheduler implementation and are not a general process API.
 
+### Permanent `std.sched.wait` compatibility
+
+The legacy `std.sched.wait()` / `StdFn::SchedWait` lowering remains available as **permanent public compatibility**: it calls the any-child `__rt_sched_wait` helper (`wait4(-1, ...)`) and is intentionally not removed. The compiler’s `par_reduce` and `par_for` worker/join lowering does **not** use that helper for its recorded-PID joins. Both parallel forms record each successful child PID and use `__rt_scope_wait_exact`; a stopped or otherwise nonterminal wait result is a lost chunk, never a successful join. Explicit source calls to `std.sched.wait`, including calls in cached parallel bounds, retain their normal public behavior. The emission pin in `tests/parallel_marker_protocol_tests.rs` checks both parallel join forms, while a separate pin checks that the public compatibility lowering remains present.
+
 Native O0–O3 tests cover checked PID ranges, packed argv boundaries and aliasing, harmless self-SIGCONT, normal exit, nonzero exit, signal termination, exec ENOENT versus child outcome, invalid stdio FD and child cleanup. Test-only ptrace skips selected syscalls to check kill/pidfd signal non-retry, fork failure cleanup and exact-child wait EINTR retry; this is not real signal delivery or kernel failure evidence. Target checks require E0902 on Windows, bare-metal, Linux AArch64 and Linux RISC-V64. This is native Linux x86-64 evidence only; no other ABI's process runtime is claimed.
 
 ## Stage 6: time, waiting and I/O readiness
