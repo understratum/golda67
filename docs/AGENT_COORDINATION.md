@@ -3681,3 +3681,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Открытых PR нет. В полёте только newly
   выданный пакет A1 (Host ByteSlice +
   finding3-пин).
+- 2026-12-29: пакет A1 (Host ByteSlice 68 +
+  finding3-пин, выдан после #256) АКТУАЛИЗИРОВАН
+  под permanent CI: main 8a48bc0 (#254 в main),
+  temp-gate запрещён; gate = штатная
+  перегенерация partition (--write из
+  фактического дерева, новые тест-файлы ровно
+  в один чанк, --check зелёный) + все permanent
+  checks PR поименно; ветку синкануть
+  merge-коммитом на актуальный main. Остаток
+  после пакета: 117 non-Host отдельными
+  семействами.
