@@ -29,7 +29,7 @@ fn encoded_profile(prefix: &str) -> String {
         write!(&mut encoded, "{byte:02x}").unwrap();
     }
     assert!(encoded.len() <= 256, "test cache identity is too long");
-    encoded.resize(256, '0');
+    encoded.extend(std::iter::repeat('0').take(256 - encoded.len()));
     encoded
 }
 
