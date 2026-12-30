@@ -45,10 +45,26 @@ fn budgeted_verifier_is_differential_and_charges_both_axes() {
 
 #[test]
 fn budgeted_revision_preserves_structural_call_edges() {
-    // Keep user calls as runtime operations so the edge record is non-empty.
-    let program = source();
+    // Runtime arguments keep these user calls as SIR Call nodes.
+    let program = golda::compile_to_sir_with_tier(
+        "fn f2(n:int)->int{return n+2}\n\
+         fn f1(n:int)->int{return f2(n)+1}\n\
+         fn main()->int{let mut s=0\n\
+         let mut i=0\n\
+         while i<2 {s=s+f1(i)\n\
+         i=i+1\n}\n\
+         return s}\n",
+        OptTier::O0,
+    )
+    .unwrap();
     let legacy = VerifiedRevision::new(program.clone()).unwrap();
-    assert!(!legacy.call_edges().is_empty());
+    assert_eq!(
+        legacy.call_edges(),
+        &[
+            ("f1".to_string(), "f2".to_string()),
+            ("main".to_string(), "f1".to_string()),
+        ]
+    );
 
     let budget = InvocationBudget::new();
     let budgeted = VerifiedRevision::new_with_budget(program, &budget).unwrap();
