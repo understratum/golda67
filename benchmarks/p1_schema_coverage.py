@@ -23,6 +23,7 @@ fat_body = block("pub(crate) const FAT_PTR_FAMILIES: &[&str] = &[", "];")
 float_body = block("pub(crate) const FLOAT_FAMILIES: &[&str] = &[", "];")
 buf_mapped_body = block("pub(crate) const BUF_MAPPED_FAMILIES: &[&str] = &[", "];")
 host_scalar_body = block("pub(crate) const HOST_SCALAR_FAMILIES: &[&str] = &[", "];")
+host_non_scalar_body = block("pub(crate) const HOST_NON_SCALAR_FAMILIES: &[&str] = &[", "];")
 
 all_variants = [m.group(0) for m in re.finditer(r"StdFn::\w+(?:\s*\{[^}]*\})?", all_body)]
 all_variants = [v.replace("StdFn::", "") for v in all_variants]
@@ -32,7 +33,8 @@ fat_families = re.findall(r'"(\w+)"', fat_body)
 float_families = re.findall(r'"(\w+)"', float_body)
 buf_mapped_families = re.findall(r'"(\w+)"', buf_mapped_body)
 host_scalar_families = re.findall(r'"(\w+)"', host_scalar_body)
-families_all = families + sret_families + fat_families + float_families + buf_mapped_families + host_scalar_families
+host_non_scalar_families = re.findall(r'"(\w+)"', host_non_scalar_body)
+families_all = families + sret_families + fat_families + float_families + buf_mapped_families + host_scalar_families + host_non_scalar_families
 
 def family_of(v: str) -> str:
     m = re.match(r"\w+", v)
