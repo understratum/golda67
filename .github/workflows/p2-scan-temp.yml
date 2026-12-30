@@ -47,6 +47,9 @@ jobs:
               if m and cur is not None:
                   per[cur][m.group(1).strip()] += 1
           out = []
+          for line in open("p2_trace.log", errors="replace"):
+              if line.startswith("P2RAW"):
+                  out.append(line.rstrip()[:1600])
           for (p, t), c in per.items():
               out.append(f"{p} {t} passes={sum(c.values())}")
               for k, v in c.most_common():
