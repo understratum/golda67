@@ -301,16 +301,17 @@ fn run_x86_bytes(label: &str, bytes: &[u8]) -> std::process::Output {
     output
 }
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn run_x86_bytes_with_parallel_fault(
+fn run_x86_bytes_with_fault_script(
     label: &str,
     bytes: &[u8],
+    script: &str,
     mode: &str,
 ) -> (std::process::Output, String) {
     let path = write_executable(label, bytes);
     let report = path.with_extension("json");
     let mut command = std::process::Command::new("python3");
     command.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/support/linux_parallel_fault.py"))
+        .join("tests/support").join(script))
         .arg(mode).arg(&path).arg(&report);
     let output = crate::spawn::output_command(command, &path);
     let report_text = std::fs::read_to_string(&report).unwrap_or_else(|error| {
@@ -320,6 +321,25 @@ fn run_x86_bytes_with_parallel_fault(
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&report).unwrap();
     (output, report_text)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_x86_bytes_with_parallel_fault(
+    label: &str,
+    bytes: &[u8],
+    mode: &str,
+) -> (std::process::Output, String) {
+    run_x86_bytes_with_fault_script(label, bytes, "linux_parallel_fault.py", mode)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_x86_bytes_with_live_stop(
+    label: &str,
+    bytes: &[u8],
+) -> (std::process::Output, String) {
+    run_x86_bytes_with_fault_script(
+        label, bytes, "linux_parallel_live_stop.py", "live_stopped",
+    )
 }
 
 #[test]
@@ -442,7 +462,7 @@ fn native_par_for_process_faults_recover_with_cached_bounds() {
     let bytes = emit_target(&par_for_order_print_program(0, 16), TargetOs::LinuxX86_64);
     for mode in [
         "mmap", "fork", "fork2", "fork10", "wait_eintr", "wait_echild",
-        "wait_mismatch", "stopped", "wide", "bad_exit", "nonzero_exit", "signaled",
+        "wait_mismatch", "wide", "bad_exit", "nonzero_exit", "signaled",
     ] {
         let (output, report) = run_x86_bytes_with_parallel_fault(mode, &bytes, mode);
         assert_eq!(output.status.code(), Some(0), "{mode}: status={:?} stderr={} report={report}",
@@ -457,7 +477,7 @@ fn native_par_for_process_faults_recover_with_cached_bounds() {
 #[test]
 fn native_par_reduce_wait_failures_recover_with_cached_operands() {
     let bytes = emit_target(&par_reduce_order_print_program(0, 16, 1), TargetOs::LinuxX86_64);
-    for mode in ["wait_echild", "wait_mismatch", "stopped", "wide", "bad_exit"] {
+    for mode in ["wait_echild", "wait_mismatch", "wide", "bad_exit"] {
         let (output, report) = run_x86_bytes_with_parallel_fault(mode, &bytes, mode);
         // Wait errors and malformed/abnormal statuses are lost chunks, so the
         // parent must recover serially instead of failing stop.
@@ -466,6 +486,67 @@ fn native_par_reduce_wait_failures_recover_with_cached_operands() {
         assert_eq!(output.stdout, b"0\n16\n1\n17\n", "{mode}: lost chunk was not recovered from cached operands");
         assert!(report.contains("\"injected\": true") && report.contains("\"exit\": 0"),
             "{mode}: {report}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_par_reduce_live_sigstop_recovers_from_cached_operands_and_joins_once() {
+    let bytes = emit_target(&par_reduce_order_print_program(0, 16, 1), TargetOs::LinuxX86_64);
+    let serial = run_x86_bytes("par_reduce_live_serial", &bytes);
+    assert_eq!(serial.status.code(), Some(0), "serial baseline: {:?}", serial.status);
+    assert_eq!(serial.stdout, b"0\n16\n1\n17\n");
+
+    // The harness stops a real worker at payload publication, before either
+    // shared qword is written.  Its actual parent must observe a kernel
+    // SIGSTOP status, classify that chunk as lost, and finish with the same
+    // cached-operand serial result.  The harness also checks every recorded
+    // PID's terminal reap exactly once and cleans up the stopped child.
+    let (output, report) = run_x86_bytes_with_live_stop("par_reduce_live_sigstop", &bytes);
+    assert_eq!(output.status.code(), Some(0), "live SIGSTOP: status={:?} stderr={} report={report}",
+        output.status, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, serial.stdout, "live result differs from serial baseline: {report}");
+    for evidence in [
+        "\"accounting_ok\": true",
+        "\"stopped_status\"",
+        "\"signal\": 19",
+        "\"payload_at_stop\": 0",
+        "\"marker_at_stop\": 0",
+        "\"payload_after_stopped_wait\": 0",
+        "\"marker_after_stopped_wait\": 0",
+        "\"error\": null",
+    ] {
+        assert!(report.contains(evidence), "missing live-SIGSTOP evidence {evidence}: {report}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_par_for_live_sigstop_preserves_cached_bounds_and_joins_once() {
+    let bytes = emit_target(&par_for_order_print_program(0, 16), TargetOs::LinuxX86_64);
+    let serial = run_x86_bytes("par_for_live_serial", &bytes);
+    assert_eq!(serial.status.code(), Some(0), "serial baseline: {:?}", serial.status);
+    assert_eq!(serial.stdout, b"0\n16\n7\n");
+
+    // par_for's restricted-pure body has no observable index trace.  This
+    // live case therefore proves the same cached-bounds and stopped-as-lost
+    // behavior as the old synthetic case, not body recomputation; par_reduce
+    // above proves the latter with an observable result.
+    let (output, report) = run_x86_bytes_with_live_stop("par_for_live_sigstop", &bytes);
+    assert_eq!(output.status.code(), Some(0), "live SIGSTOP: status={:?} stderr={} report={report}",
+        output.status, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, serial.stdout, "live result differs from serial baseline: {report}");
+    for evidence in [
+        "\"accounting_ok\": true",
+        "\"stopped_status\"",
+        "\"signal\": 19",
+        "\"payload_at_stop\": 0",
+        "\"marker_at_stop\": 0",
+        "\"payload_after_stopped_wait\": 0",
+        "\"marker_after_stopped_wait\": 0",
+        "\"error\": null",
+    ] {
+        assert!(report.contains(evidence), "missing live-SIGSTOP evidence {evidence}: {report}");
     }
 }
 
