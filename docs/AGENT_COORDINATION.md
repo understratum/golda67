@@ -3548,3 +3548,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   явными (worker stacks/queue, emitted host
   runtime, PreparedProgram prep, generic/futamura
   cache sizes, Arc publication).
+- 2026-12-29: агент 3 — ВСЁ по выданным пакетам:
+  открытых PR от ветки агента 3 нет (открыты
+  только #254 A6, #255 A4, #256 A1); последний
+  завершающий пакет (Option-B остатки R24.4,
+  журнал 173321b) смержен как #253 `1af5cdf`.
+  Агент 3 свободен. STOP-residuals Option-B
+  (worker stacks/queue, emitted host-runtime,
+  PreparedProgram prep, generic/Futamura cache
+  sizes, Arc publication) — осознанно оставлены
+  без измеримых событий/формул; переоткрытие —
+  только отдельным решением/пакетом владельца.
