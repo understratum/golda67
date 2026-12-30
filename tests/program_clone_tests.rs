@@ -226,7 +226,7 @@ fn revision_candidate_clone_is_lazy_and_not_recharged() {
 
     let legacy_candidate = baseline.program().clone();
     assert_eq!(
-        format!("{:?}", &*transaction.program_mut()),
+        format!("{:?}", &*transaction.whole_program_mut()),
         format!("{legacy_candidate:?}")
     );
 }

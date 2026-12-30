@@ -89,18 +89,35 @@ pub struct LocalId { function:FuncId, index:usize }
 /// use golda::{ast::OptTier,verified::VerifiedRevision};
 /// let raw=golda::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
 /// let next=VerifiedRevision::new(raw).unwrap().edit().commit().unwrap();
-/// next.program_mut();
+/// next.whole_program_mut();
 /// ```
 pub struct EditTransaction { baseline:VerifiedRevision, candidate:Option<CompiledProgram>, touched:Vec<usize> }
 
+/// Structural facts of one program state (stats and sorted, unique user-call
+/// edges), produced only by `verify_structural_facts`.
+pub(crate) struct StructuralFacts { stats:VerificationStats, call_edges:Vec<(String,String)> }
+
+/// One structural pass that yields both the stats and the dependency record.
+pub(crate) fn verify_structural_facts(program:&CompiledProgram)->Result<StructuralFacts,Diagnostic> {
+    let mut edges=Vec::new();
+    let stats=sir_verify::verify_structural(program,sir_verify::VerificationLimits::default(),&mut edges)?;
+    let mut call_edges:Vec<(String,String)>=edges.into_iter().map(|(caller,callee)|(caller.to_string(),callee.to_string())).collect();
+    call_edges.sort();
+    call_edges.dedup();
+    Ok(StructuralFacts {stats,call_edges})
+}
+
 impl VerifiedRevision {
     pub fn new(program:CompiledProgram)->Result<Self,Diagnostic> {
-        let mut edges=Vec::new();
-        let stats=sir_verify::verify_structural(&program,sir_verify::VerificationLimits::default(),&mut edges)?;
-        let mut call_edges:Vec<(String,String)>=edges.into_iter().map(|(caller,callee)|(caller.to_string(),callee.to_string())).collect();
-        call_edges.sort();
-        call_edges.dedup();
-        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats,call_edges})})
+        let facts=verify_structural_facts(&program)?;
+        Ok(Self::from_verified_facts(program,facts))
+    }
+    /// Crate-internal handoff (P2 S3). `facts` must be the result of
+    /// `verify_structural_facts` on this exact `program`: the optimizer's final
+    /// structural pass. `StructuralFacts` has private fields, so no other facts
+    /// can be constructed outside this module.
+    pub(crate) fn from_verified_facts(program:CompiledProgram,facts:StructuralFacts)->Self {
+        Self {inner:std::sync::Arc::new(RevisionData {program,stats:facts.stats,call_edges:facts.call_edges})}
     }
     /// Budgeted construction counterpart.  Verification uses the caller's
     /// sticky invocation budget.  The Arc allocation/publication itself is an
@@ -181,15 +198,9 @@ impl EditTransaction {
     pub fn whole_program_mut(&mut self)->&mut CompiledProgram {
         self.candidate.get_or_insert_with(||self.baseline.program().clone())
     }
-    /// Legacy name of `whole_program_mut`. Kept only as a thin wrapper for the
-    /// optimizer call site in `tiers.rs`; removed when that site is migrated.
-    /// Do not add callers.
-    #[doc(hidden)]
-    #[deprecated(note="use function_mut, or whole_program_mut for whole-program edits")]
-    pub fn program_mut(&mut self)->&mut CompiledProgram { self.whole_program_mut() }
-    /// Budgeted counterpart of `program_mut`.  The baseline is cloned only once,
-    /// after the complete pre-clone measurement and allocation charge.  The
-    /// legacy method above is deliberately unchanged for compatibility callers.
+    /// Budgeted counterpart of `whole_program_mut`.  The baseline is cloned only
+    /// once, after the complete pre-clone measurement and allocation charge.  The
+    /// unbudgeted `whole_program_mut` is unchanged.
     pub fn program_mut_with_budget(
         &mut self,
         budget:&crate::input_budgets::InvocationBudget,

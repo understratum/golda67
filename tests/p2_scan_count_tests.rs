@@ -25,21 +25,25 @@ fn corpus() -> Vec<(String, String)> {
     out
 }
 
-/// Pinned structural passes per `golda build` (measured in CI, N=5 identical runs,
-/// per-site attribution in the probe run). Sites in tiers.rs / lib.rs / trust.rs:
-///   O0 = 2: tiers.rs:483 (mandatory entry verify) + lib.rs:348 (VerifiedRevision::new).
-///   O1 = 6: O0 + four unconditional verifies after phase B (596), phase C (644),
-///           phase D (652) and the final verify after phase E (670).
-///   O2 = 6: O1 unchanged; tiers.rs:578 (after supercompile) runs only when
-///           supercompile changed the SIR, which happens for `arx` only (+1 -> 7).
-///   O3 = 8: O2 + 2 from trust::check_function_capsule (translation validation,
-///           tiers.rs:660) on every build; `arx` also has the 578 pass (-> 9).
+/// Pinned structural passes per `golda build`. P2 S3 (handoff): the optimizer's
+/// final structural pass now supplies the revision, so `VerifiedRevision::new`
+/// (lib.rs, formerly a second pass) is gone on the budget-free path.
+/// Per-site sites after S3, in tiers.rs / trust.rs:
+///   O0 = 1: tiers.rs:483 (mandatory entry verify; also the handoff facts).
+///   O1 = 5: entry (483) + phase-B 596, phase-C 644, phase-D 652 and the final
+///           pass after phase E (670, the handoff source). Pre-S3 added lib.rs:348.
+///   O2 = 5: O1 unchanged; tiers.rs:578 (after supercompile) runs only when
+///           supercompile changed the SIR, which happens for `arx` only (+1 -> 6).
+///   O3 = 7: O2 + 2 from trust::check_function_capsule (translation validation,
+///           tiers.rs:660) on every build; `arx` also has the 578 pass (-> 8).
+/// Pre-S3 values (measured, CI N=5): O0 2, O1 6, O2 6 (arx 7), O3 8 (arx 9).
+/// The delta of each tier is exactly the removed lib.rs:348 pass.
 fn expected_passes(name: &str, tier: OptTier) -> usize {
     let base = match tier {
-        OptTier::O0 => 2,
-        OptTier::O1 => 6,
-        OptTier::O2 => 6,
-        OptTier::O3 => 8,
+        OptTier::O0 => 1,
+        OptTier::O1 => 5,
+        OptTier::O2 => 5,
+        OptTier::O3 => 7,
         other => panic!("no pin for tier {other:?}"),
     };
     let supercompile_changed = name == "arx" && matches!(tier, OptTier::O2 | OptTier::O3);
@@ -51,6 +55,7 @@ fn p2_structural_passes_per_build() {
     let dir: PathBuf = std::env::temp_dir().join(format!("p2_s1_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut rows = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
     for (name, src) in corpus() {
         let input = dir.join(format!("{name}.gld"));
         std::fs::write(&input, &src).unwrap();
@@ -65,14 +70,14 @@ fn p2_structural_passes_per_build() {
             };
             println!("P2SCAN program={name} tier={tier:?} passes={passes} {status}");
             assert!(result.is_ok(), "P2 S1 corpus build must succeed: {name} {tier:?}: {status}");
-            assert_eq!(
-                passes,
-                expected_passes(&name, tier),
-                "P2 S1 structural-pass pin moved: {name} {tier:?}"
-            );
+            if passes != expected_passes(&name, tier) {
+                mismatches.push(format!("{name} {tier:?}: measured {passes}, pinned {}", expected_passes(&name, tier)));
+            }
             rows += 1;
         }
     }
     println!("P2SCAN_ROWS={rows}");
     let _ = std::fs::remove_dir_all(&dir);
+    // All rows are measured and printed first; the pin check runs over the full table.
+    assert!(mismatches.is_empty(), "P2 S1 structural-pass pins moved:\n{}", mismatches.join("\n"));
 }
