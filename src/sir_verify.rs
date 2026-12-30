@@ -201,12 +201,16 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
         let lines:Vec<&str>=bt.lines().collect();
         for (i,l) in lines.iter().enumerate() {
             let l=l.trim();
-            if let Some(rest)=l.split_once(": ").map(|x|x.1) {
-                if rest.starts_with("golda::") && !rest.starts_with("golda::sir_verify::") && !rest.starts_with("golda::verified::") && !rest.starts_with("golda::P2") {
-                    let at=lines.get(i+1).map(|x|x.trim().trim_start_matches("at ").to_string()).unwrap_or_default();
-                    let file=at.rsplit('/').next().unwrap_or("").to_string();
-                    frames.push(format!("{rest}@{file}"));
+            let name=match l.split_once(": ") { Some((idx,rest)) if idx.trim().parse::<usize>().is_ok() => rest.trim(), _ => continue };
+            if name.starts_with("P2") || name.starts_with("p2_") || name.contains("sir_verify::") || name.contains("verified::") { continue; }
+            let at=lines.get(i+1).map(|x|x.trim()).unwrap_or("");
+            if let Some(loc)=at.strip_prefix("at ") {
+                let path=loc.split(':').next().unwrap_or("");
+                if path.contains("/src/") && !path.ends_with("sir_verify.rs") && !path.ends_with("verified.rs") {
+                    frames.push(format!("{name}@{loc}"));
                 }
+            } else if name.chars().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c=='_') && name!="main" && name!="call_once" {
+                frames.push(format!("{name}@?"));
             }
         }
         frames.truncate(3);
