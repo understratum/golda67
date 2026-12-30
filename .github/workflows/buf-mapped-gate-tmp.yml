@@ -369,10 +369,10 @@ jobs:
           echo "::notice title=Verdict-parts::${out}"
           tg=""
           for f in gate-logs/full-c1.targets gate-logs/full-c2.targets gate-logs/full-c3.targets gate-logs/full-c4.targets gate-logs/full-c5.targets gate-logs/full-iso.targets; do
-            [ -f "$f" ] && tg="${tg}$(basename $f .targets): $(tr '\n' ' ' < $f)%0A"
+            if [ -f "$f" ]; then tg="${tg}$(basename $f .targets): $(tr '\n' ' ' < $f)%0A"; fi
           done
           echo "::notice title=Verdict-targets::${tg}"
-          bad=$(grep -h -v "=0$" gate-logs/*.targets 2>/dev/null | tr '\n' ' ')
+          bad=$(grep -h -v "=0$" gate-logs/*.targets 2>/dev/null | tr '\n' ' ' || true)
           echo "::notice title=Verdict-nonzero-targets::${bad:-none}"
           echo "::notice title=Verdict-status::fail=${fail}"
           exit $fail
