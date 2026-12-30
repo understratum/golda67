@@ -3639,3 +3639,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   evaluator_semantics, p7_integration),
   push, body-evidence на новом head.
   Self-merge запрещён.
+- 2026-12-29: агент 6 СМЕРЖЕН #254 `74cfb7a`
+  (head 5d29edb; merge-коммит ветки 3686bbd
+  d660341+2a3de2b без rebase/force; recheck
+  координатора: MERGEABLE CLEAN, все 20 checks
+  pass на exact head лично, partition --check
+  локально: 154 таргета, host_scalar ровно
+  один раз в focused; merge-дельта ровно
+  файлы #256 + partition/journal). Пакет A6
+  закрыт полностью: T1 живой SIGSTOP,
+  T2 sched.wait permanent-compat, T3
+  ПОСТОЯННЫЙ cargo-test CI в main —
+  temp-gate эра завершена; приёмка теперь по
+  фактическому списку gh pr checks (20),
+  формулировка "6/6" отменена. b2 без
+  повторного таймаута (11m14s). Ограничение
+  зафиксировано в body: affinity-маски в
+  харнессе — синтетическая instrumentation,
+  не доказательство реальной CPU affinity.
+  Агент 6 свободен. Следствие для A4/#255:
+  при синке partition перегенерировать —
+  новые eager_select/return_crossing тесты
+  должны попасть в манифест (скрипт: новые
+  таргеты в full-c2-rest-a), иначе красный
+  partition-check на мёржнутом дереве.
