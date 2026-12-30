@@ -19,11 +19,25 @@ fn source_program(prefix: &str) -> CompiledProgram {
     crate::compile_to_sir_with_tier(&source_text(prefix), OptTier::O0).unwrap()
 }
 
+fn encoded_profile(prefix: &str) -> String {
+    use std::fmt::Write as _;
+    // Cache retention includes CPU strings.  Hex encoding gives every test a
+    // unique identity while padding every identity to the same length keeps
+    // cold-run retained-byte measurements comparable across boundary fixtures.
+    let mut encoded = String::with_capacity(256);
+    for byte in prefix.bytes() {
+        write!(&mut encoded, "{byte:02x}").unwrap();
+    }
+    assert!(encoded.len() <= 256, "test cache identity is too long");
+    encoded.resize(256, '0');
+    encoded
+}
+
 fn cpu_for(prefix: &str) -> CpuFeatures {
     let mut cpu = CpuFeatures::baseline();
     // A unique cache identity keeps the cold/warm assertions independent of
     // other tests which use the process-global incremental cache.
-    cpu.profile_name = prefix.to_string();
+    cpu.profile_name = encoded_profile(prefix);
     cpu
 }
 
@@ -432,12 +446,13 @@ fn frontend_and_phase_b_share_one_invocation_budget() {
 }
 
 fn cache_has_profile(prefix: &str) -> bool {
+    let expected = encoded_profile(prefix);
     let guard = INCREMENTAL_FUNC_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     guard.as_ref().is_some_and(|cache| {
         cache.buckets.values().flatten().any(|slot| {
-            slot.entry.cpu.profile_name == prefix
+            slot.entry.cpu.profile_name == expected
         })
     })
 }
