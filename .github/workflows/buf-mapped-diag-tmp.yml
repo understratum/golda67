@@ -1,4 +1,4 @@
-name: TEMP diagnostic (bins, doc, c5, iso)
+name: TEMP diagnostic (c5 per-target)
 on:
   workflow_dispatch:
   push:
@@ -12,58 +12,322 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: diag bins/examples
+      - name: c5 allocator_runtime_tests
         continue-on-error: true
         timeout-minutes: 45
         shell: bash
         run: |
           set +e
-          start=$(date -u +%T)
-          cargo test --no-fail-fast --bins --examples > diag-bins.log 2>&1
-          rc=$?
-          echo "::notice title=bins::start=$start end=$(date -u +%T) RC=$rc"
-          grep -E "^error|^warning: unused|panicked|test result" diag-bins.log | head -8 | while IFS= read -r l; do echo "::notice title=bins::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          tail -n 6 diag-bins.log | while IFS= read -r l; do echo "::notice title=bins-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          exit 0
-      - name: diag doc
-        continue-on-error: true
-        timeout-minutes: 45
-        shell: bash
-        run: |
-          set +e
-          start=$(date -u +%T)
-          cargo test --no-fail-fast --doc > diag-doc.log 2>&1
-          rc=$?
-          echo "::notice title=doc::start=$start end=$(date -u +%T) RC=$rc"
-          grep -E "^error|panicked|test result|FAILED" diag-doc.log | head -8 | while IFS= read -r l; do echo "::notice title=doc::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          tail -n 4 diag-doc.log | while IFS= read -r l; do echo "::notice title=doc-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          exit 0
-      - name: diag c5 chunk
-        continue-on-error: true
-        timeout-minutes: 45
-        shell: bash
-        run: |
-          set +e
-          out=""; fails=""
-          for t in allocator_runtime_tests cfg_branch_temp_tests density_capsule_tests egraph_tests float_schema_tests futex_v1_verify gvn_scalar_tests indirect_byte_mask_tests int_cast_bitint_tests lazy_scalar_tests licm_facility_tests linux_epoll_timerfd_tests linux_inotify_stage8_tests linux_network_stage7_tests linux_socket_address_tests linux_udp_addressed_tests magic_division_property_tests optimizer_differential_tests p2_seal_tests p6_observation_expansion_tests p7_witness_tests phase3_budget_tests project_driver_runtime_tests r19_r20_frontend_tests revision_tests simd_contract_tests std_os_linux_tests verifier_budget_tests windows_memory_tests; do
-            start=$(date -u +%T)
-            cargo test --no-fail-fast --test "$t" > diag-c5.$t.log 2>&1
-            r=$?
-            out="$out $t=$r"
-            if [ $r -ne 0 ]; then fails="$fails $t"; grep -E "panicked|FAILED|test result: FAILED" diag-c5.$t.log | head -3 | while IFS= read -r l; do echo "::notice title=c5-fail-$t::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
-            echo "::notice title=c5-run::$t start=$start rc=$r"
-          done
-          echo "::notice title=c5-summary::$out"
-          echo "::notice title=c5-fails::$fails"
-          exit 0
-      - name: diag iso
-        continue-on-error: true
-        timeout-minutes: 45
-        shell: bash
-        run: |
-          set +e
-          cargo test --no-fail-fast --test linux_process_time_stage14_tests > diag-iso.log 2>&1
+          cargo test --no-fail-fast --test allocator_runtime_tests > diag-c5-allocator_runtime_tests.log 2>&1
           r=$?
-          echo "::notice title=iso::RC=$r"
-          grep -E "panicked|FAILED|test result" diag-iso.log | head -4 | while IFS= read -r l; do echo "::notice title=iso::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          echo "::notice title=c5::allocator_runtime_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-allocator_runtime_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::allocator_runtime_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 cfg_branch_temp_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test cfg_branch_temp_tests > diag-c5-cfg_branch_temp_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::cfg_branch_temp_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-cfg_branch_temp_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::cfg_branch_temp_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 density_capsule_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test density_capsule_tests > diag-c5-density_capsule_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::density_capsule_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-density_capsule_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::density_capsule_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 egraph_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test egraph_tests > diag-c5-egraph_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::egraph_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-egraph_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::egraph_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 float_schema_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test float_schema_tests > diag-c5-float_schema_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::float_schema_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-float_schema_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::float_schema_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 futex_v1_verify
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test futex_v1_verify > diag-c5-futex_v1_verify.log 2>&1
+          r=$?
+          echo "::notice title=c5::futex_v1_verify RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-futex_v1_verify.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::futex_v1_verify: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 gvn_scalar_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test gvn_scalar_tests > diag-c5-gvn_scalar_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::gvn_scalar_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-gvn_scalar_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::gvn_scalar_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 indirect_byte_mask_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test indirect_byte_mask_tests > diag-c5-indirect_byte_mask_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::indirect_byte_mask_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-indirect_byte_mask_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::indirect_byte_mask_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 int_cast_bitint_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test int_cast_bitint_tests > diag-c5-int_cast_bitint_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::int_cast_bitint_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-int_cast_bitint_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::int_cast_bitint_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 lazy_scalar_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test lazy_scalar_tests > diag-c5-lazy_scalar_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::lazy_scalar_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-lazy_scalar_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::lazy_scalar_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 licm_facility_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test licm_facility_tests > diag-c5-licm_facility_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::licm_facility_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-licm_facility_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::licm_facility_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 linux_epoll_timerfd_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_epoll_timerfd_tests > diag-c5-linux_epoll_timerfd_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::linux_epoll_timerfd_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-linux_epoll_timerfd_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::linux_epoll_timerfd_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 linux_inotify_stage8_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_inotify_stage8_tests > diag-c5-linux_inotify_stage8_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::linux_inotify_stage8_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-linux_inotify_stage8_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::linux_inotify_stage8_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 linux_network_stage7_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_network_stage7_tests > diag-c5-linux_network_stage7_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::linux_network_stage7_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-linux_network_stage7_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::linux_network_stage7_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 linux_socket_address_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_socket_address_tests > diag-c5-linux_socket_address_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::linux_socket_address_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-linux_socket_address_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::linux_socket_address_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 linux_udp_addressed_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test linux_udp_addressed_tests > diag-c5-linux_udp_addressed_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::linux_udp_addressed_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-linux_udp_addressed_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::linux_udp_addressed_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 magic_division_property_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test magic_division_property_tests > diag-c5-magic_division_property_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::magic_division_property_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-magic_division_property_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::magic_division_property_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 optimizer_differential_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test optimizer_differential_tests > diag-c5-optimizer_differential_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::optimizer_differential_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-optimizer_differential_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::optimizer_differential_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 p2_seal_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test p2_seal_tests > diag-c5-p2_seal_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::p2_seal_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-p2_seal_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::p2_seal_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 p6_observation_expansion_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test p6_observation_expansion_tests > diag-c5-p6_observation_expansion_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::p6_observation_expansion_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-p6_observation_expansion_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::p6_observation_expansion_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 p7_witness_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test p7_witness_tests > diag-c5-p7_witness_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::p7_witness_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-p7_witness_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::p7_witness_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 phase3_budget_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test phase3_budget_tests > diag-c5-phase3_budget_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::phase3_budget_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-phase3_budget_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::phase3_budget_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 project_driver_runtime_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test project_driver_runtime_tests > diag-c5-project_driver_runtime_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::project_driver_runtime_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-project_driver_runtime_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::project_driver_runtime_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 r19_r20_frontend_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test r19_r20_frontend_tests > diag-c5-r19_r20_frontend_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::r19_r20_frontend_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-r19_r20_frontend_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::r19_r20_frontend_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 revision_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test revision_tests > diag-c5-revision_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::revision_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-revision_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::revision_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 simd_contract_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test simd_contract_tests > diag-c5-simd_contract_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::simd_contract_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-simd_contract_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::simd_contract_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 std_os_linux_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test std_os_linux_tests > diag-c5-std_os_linux_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::std_os_linux_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-std_os_linux_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::std_os_linux_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 verifier_budget_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test verifier_budget_tests > diag-c5-verifier_budget_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::verifier_budget_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-verifier_budget_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::verifier_budget_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
+          exit 0
+      - name: c5 windows_memory_tests
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          cargo test --no-fail-fast --test windows_memory_tests > diag-c5-windows_memory_tests.log 2>&1
+          r=$?
+          echo "::notice title=c5::windows_memory_tests RC=$r"
+          if [ $r -ne 0 ]; then grep -E "panicked|FAILED|test result: FAILED" diag-c5-windows_memory_tests.log | head -3 | while IFS= read -r l; do echo "::error title=c5-fail::windows_memory_tests: $(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; fi
           exit 0
