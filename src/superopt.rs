@@ -2998,6 +2998,16 @@ fn superopt_binary(
     }
 }
 
+/// Side-effect-free AND trap-free under lazy evaluation: an
+/// expression qualifies only if evaluating it eagerly (both
+/// Select arms, a DCE/DSE-dropped value) cannot trap. Trapping
+/// forms (Div/Rem, Index loads, FieldLoad) are excluded outright
+/// -- aligned with the slice-2 `droppable` classification in
+/// trust.rs (residuals package T1, audit finding 2 residual):
+/// previously Binary recursed on operands for every op, so
+/// `10 / x` with pure operands counted as side-effect-free and
+/// fed the ssa_opt DSE/DCE site guards. SafeDiv stays eligible:
+/// it is total (fallback on both edges), matching droppable.
 pub fn is_side_effect_free(e: &SirExpr) -> bool {
     match e {
         SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
@@ -3011,8 +3021,12 @@ pub fn is_side_effect_free(e: &SirExpr) -> bool {
         | SirExpr::Abs(expr)
         | SirExpr::ClosedFormSquareSum { end: expr }
         | SirExpr::ClosedFormXorZeroToN { end: expr } => is_side_effect_free(expr),
-        SirExpr::Binary { lhs, rhs, .. }
-        | SirExpr::Rotl(lhs, rhs)
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem)
+                && is_side_effect_free(lhs)
+                && is_side_effect_free(rhs)
+        }
+        SirExpr::Rotl(lhs, rhs)
         | SirExpr::Rotr(lhs, rhs)
         | SirExpr::AndNot(lhs, rhs)
         | SirExpr::Min(lhs, rhs)
@@ -3037,8 +3051,11 @@ pub fn is_side_effect_free(e: &SirExpr) -> bool {
                 && is_side_effect_free(then_val)
                 && is_side_effect_free(else_val)
         }
-        SirExpr::Index { idx, .. } => is_side_effect_free(idx),
-        SirExpr::FieldLoad { .. } => true,
+        // Index/FieldLoad are loads: evaluating them eagerly or
+        // dropping them can fault/trap -- excluded like droppable
+        // (was: Index recursed on idx, FieldLoad unconditionally
+        // true).
+        SirExpr::Index { .. } | SirExpr::FieldLoad { .. } => false,
         _ => false,
     }
 }
