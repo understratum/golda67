@@ -26,6 +26,7 @@ const CACHE_SCHEMA: u32 = 2;
 const FUNCTION_CACHE_ENTRY_CAP: usize = 2048;
 const FUNCTION_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
 struct CacheEntry {
     input: SirFunc,
     structs: Vec<StructDef>,
