@@ -770,6 +770,22 @@ pub(crate) fn eval_expr(
                     return Ok(*arr_slot as i64);
                 }
             }
+            // DivOr/ModOr lazy authority (slice 1b semantics, theme B):
+            // the fallback evaluates ONLY on the trapping edges
+            // (b == 0, or a == i64::MIN && b == -1); on a valid
+            // divisor it is never evaluated -- the generic eager
+            // arg sweep below would trap/error on a fallback the
+            // lazy semantics skip. Arity != 3 falls through to the
+            // generic path (CTFE delegate Unsupported), preserving
+            // the pinned arity divergence vs reference/memory/VM.
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 {
+                let a = eval_expr(&args[0], slots, func_map, strings, stdout, steps)?;
+                let b = eval_expr(&args[1], slots, func_map, strings, stdout, steps)?;
+                if b == 0 || (a == i64::MIN && b == -1) {
+                    return Ok(eval_expr(&args[2], slots, func_map, strings, stdout, steps)?);
+                }
+                return Ok(if *func == StdFn::DivOr { a / b } else { a % b });
+            }
             // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
             if let Some(SirExpr::Var(arr_slot)) = args.first() {
                 if let InterpVal::Array(arr) = &slots[*arr_slot] {
