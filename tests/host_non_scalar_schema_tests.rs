@@ -356,8 +356,12 @@ fn immutable_output_buffers_at_other_positions_follow_sir_types() {
             args[pos] = SirExpr::Var(RO);
             let exempt = IMMUTABLE_OUTPUT_EXEMPT.contains(&name);
             match verify(&main_with(func, args)) {
-                Ok(()) => assert!(exempt, "{name} operand {} accepted an immutable slice but is not exempt", pos + 1),
+                Ok(()) => {
+                    eprintln!("POS_VERDICT {name} operand {} exempt={exempt} accepted", pos + 1);
+                    assert!(exempt, "{name} operand {} accepted an immutable slice but is not exempt", pos + 1)
+                }
                 Err(e) => {
+                    eprintln!("POS_VERDICT {name} operand {} exempt={exempt} code={} title={}", pos + 1, e.code, e.title);
                     assert!(!exempt, "{name} operand {} rejected but is exempt: {}", pos + 1, e.title);
                     assert_eq!(e.code, "E0901", "{name}/{}: {}", pos + 1, e.title);
                     assert!(e.title.contains("host bulk I/O requires a checked u8 slice"), "{name}/{}: {}", pos + 1, e.title);
