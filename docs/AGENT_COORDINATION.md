@@ -3451,3 +3451,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Gate: revision/p2_call_edges/p2_scan_count/
   p2_seal/program_clone/verifier_budget +
   doctests; temp-workflow cleanup до мержа.
+- 2026-12-29: агент 6 по STOP вернул план T3
+  (постоянный cargo-test CI) + аудит T1/T2.
+  РЕШЕНИЕ: план одобрен с правками. (1) Чанки —
+  ОТДЕЛЬНЫЕ job'ы (matrix), не шаги одной job:
+  параллельность и изоляция падений; таймауты
+  литеральные как в плане (lib/focused/compiler
+  20m, полные чанки 45m). (2) Partition
+  пересобирается из фактического tests/*.rs в
+  момент реализации (152 на текущем main;
+  если A1 Host-scalar смержен раньше — включить
+  host_scalar_schema_tests); добавить лёгкий
+  partition-check: каждый tests/*.rs ровно в
+  одном чанке, иначе job красный. (3) b2:
+  повторный таймаут linux_signal_wait_sched —
+  новый STOP, дальше не дробить без сигнала.
+  (4) «6/6» формулировка уходит: приёмка —
+  «все permanent checks зелёны» с фактическим
+  счётом из gh pr checks. (5) T2: permanent-
+  compat закрытие sched.wait одобрено по аудиту
+  (lowering для публичного API остаётся;
+  эмиттеры параллельных путей его не используют
+  — пин; если пина нет — добавить). (6) T1 живой
+  SIGSTOP как в пакете. Всё одним PR, коммиты
+  по темам; ветку сперва FF на актуальный main.
