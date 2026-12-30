@@ -465,3 +465,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   toolchain is unavailable, so local validation remains local-unverified; final
   CI is authoritative on the cleanup head and the temporary probe workflow is
   removed from the final diff.
+- 2026-12-25: A6 follow-up PR #254 (branch `arena/cfe3839c-golda67`): T1
+  emitted-Golda live-SIGSTOP cases passed in focused CI with real kernel stop
+  status, cached serial output and exactly-once terminal accounting. T2 audit
+  is closed: public `StdFn::SchedWait` retains its any-child lowering, while
+  parallel worker/join lowering uses recorded exact PIDs and has emission pins.
+  T3 remains open. The partition is regenerated from the actual direct
+  `tests/*.rs` inventory (153 targets after merging current main), retains the
+  historical b1/b2 grouping, and uses separate jobs/chunks, literal timeouts
+  and a fail-closed RC ledger. A repeat `linux_signal_wait_sched_tests` timeout
+  in `full-c2-rest-b2` is a new STOP; no further splitting without a signal.
+  `host_scalar_schema_tests` remains conditional on A1 and is not present.
+  Acceptance is the actual `gh pr checks` result for PR #254, not a fixed 6/6.
