@@ -1,0 +1,68 @@
+name: Option B temporary focused probe
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  option-b-focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Option B boundary and capsule tests
+        shell: bash
+        run: |
+          set +e
+          cargo test --lib option_b_budget_tests -- --nocapture > option-b-tests.log 2>&1
+          status=$?
+          cat option-b-tests.log
+          exit $status
+      - name: Verifier budget unit tests
+        run: cargo test --lib verifier_budget -- --nocapture
+      - name: Full library tests
+        shell: bash
+        run: |
+          set +e
+          cargo test --lib -- --nocapture > option-b-lib.log 2>&1
+          status=$?
+          cat option-b-lib.log
+          exit $status
+      - name: Preserve focused library log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: option-b-focused-logs
+          path: |
+            option-b-lib.log
+            option-b-tests.log
+          if-no-files-found: warn
+      - name: Report focused library failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          log=option-b-tests.log
+          if [ ! -f "$log" ]; then log=option-b-lib.log; fi
+          {
+            echo 'Option B focused failure excerpt'
+            echo '```text'
+            tail -400 "$log"
+            echo '```'
+          } > option-b-failure.md
+          gh pr comment "$PR_NUMBER" --body-file option-b-failure.md
+      - name: Revision verifier and clone tests
+        run: cargo test --test revision_tests --test verifier_budget_tests --test program_clone_tests -- --nocapture
+      - name: Capsule integration tests
+        run: cargo test --test p7_integration_tests -- --nocapture
+      - name: P2 scan call-edge and seal tests
+        run: cargo test --test p2_scan_count_tests --test p2_call_edges_tests --test p2_seal_tests -- --nocapture
