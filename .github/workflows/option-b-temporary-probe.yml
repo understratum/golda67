@@ -56,7 +56,7 @@ jobs:
           {
             echo 'Option B focused failure excerpt'
             echo '```text'
-            grep -E -A 16 -B 4 'FAILED|panicked|failures:' "$log" | head -350 || true
+            tail -400 "$log"
             echo '```'
           } > option-b-failure.md
           gh pr comment "$PR_NUMBER" --body-file option-b-failure.md
