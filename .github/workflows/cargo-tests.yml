@@ -66,7 +66,7 @@ jobs:
           rc=0
           cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} > gate-logs/focused.log 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
-            printf '::error title=focused-test-output::%s\n' "$(tail -n 200 gate-logs/focused.log | base64 -w0)"
+            printf '::error title=focused-test-output::%s\n' "$(python3 -c 'import base64,pathlib,re; s=pathlib.Path("gate-logs/focused.log").read_text(errors="replace"); s=re.sub(r"\x1b\[[0-9;]*m", "", s); print(base64.b64encode(s[-2500:].encode()).decode())')"
           fi
           printf 'chunk=focused\nrc=%s\n' "$rc" > gate-logs/RCchunk
           exit "$rc"
