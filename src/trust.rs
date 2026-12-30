@@ -770,6 +770,22 @@ pub(crate) fn eval_expr(
                     return Ok(*arr_slot as i64);
                 }
             }
+            // DivOr/ModOr lazy authority (slice 1b semantics, theme B):
+            // the fallback evaluates ONLY on the trapping edges
+            // (b == 0, or a == i64::MIN && b == -1); on a valid
+            // divisor it is never evaluated -- the generic eager
+            // arg sweep below would trap/error on a fallback the
+            // lazy semantics skip. Arity != 3 falls through to the
+            // generic path (CTFE delegate Unsupported), preserving
+            // the pinned arity divergence vs reference/memory/VM.
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 {
+                let a = eval_expr(&args[0], slots, func_map, strings, stdout, steps)?;
+                let b = eval_expr(&args[1], slots, func_map, strings, stdout, steps)?;
+                if b == 0 || (a == i64::MIN && b == -1) {
+                    return Ok(eval_expr(&args[2], slots, func_map, strings, stdout, steps)?);
+                }
+                return Ok(if *func == StdFn::DivOr { a / b } else { a % b });
+            }
             // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
             if let Some(SirExpr::Var(arr_slot)) = args.first() {
                 if let InterpVal::Array(arr) = &slots[*arr_slot] {
@@ -1695,13 +1711,22 @@ fn bool_typed(e: &SirExpr, func: &SirFunc) -> bool {
 /// Dropping the evaluation of `e` entirely (MulZero / BitXorSelf) is sound
 /// only when e is a leaf or a composition of non-trapping, effect-free ops.
 /// Calls and StdCalls are effects; Div/Rem/Index are traps; anything else
-/// (float ops, aggregates, SafeGetOr fallback) is conservatively denied.
+/// (float ops, aggregates) is conservatively denied. The classification
+/// mirrors the dictionary-free evaluator semantics (slices 1/1b):
+/// Div/Rem trap (ZeroDivisor/Overflow), Index traps (Bounds), while
+/// SafeDiv is total (0 on both edges), SafeGetOr is total with a lazy
+/// fallback, and DivOr/ModOr are total with a lazy fallback -- so those
+/// three are droppable exactly when every subexpression that can
+/// evaluate is droppable (for DivOr/ModOr: all three args, arity
+/// checked; a wrong-arity form errors instead of evaluating a value).
+/// Select is lazy, but either branch may be the evaluated one, so all
+/// three parts must be droppable.
 fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     match e {
         SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => Ok(()),
         SirExpr::Unary { expr, .. } => droppable(expr),
         SirExpr::Binary { op, lhs, rhs, .. } => {
-            if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) { return Err(WD::DroppedTrap); }
+            if matches!(op, BinOp::Div | BinOp::Rem) { return Err(WD::DroppedTrap); }
             droppable(lhs)?; droppable(rhs)
         }
         SirExpr::Select { cond, then_val, else_val } => { droppable(cond)?; droppable(then_val)?; droppable(else_val) }
@@ -1712,14 +1737,32 @@ fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
             if let Some(b) = base { droppable(b)?; }
             droppable(index)
         }
+        // SafeGetOr: total load (fallback on any miss), fallback lazy.
+        // The base is a slot read, which cannot trap or effect.
+        SirExpr::SafeGetOr { idx, fallback, .. } => { droppable(idx)?; droppable(fallback) }
+        // DivOr/ModOr: total with a lazy fallback (slice 1b). Droppable
+        // iff the arity is exact and every argument is droppable; the
+        // fallback may evaluate on the trapping edges, so it counts.
+        SirExpr::StdCall { func, args }
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 =>
+        {
+            for a in args { droppable(a)?; }
+            Ok(())
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => Err(WD::DroppedEffect),
-        SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } => Err(WD::DroppedTrap),
+        SirExpr::Index { .. } => Err(WD::DroppedTrap),
         _ => Err(WD::DroppedEffect),
     }
 }
 
 fn contains_call(e: &SirExpr) -> bool {
     match e {
+        // DivOr/ModOr are total, lazy-fallback forms (slice 1b), not
+        // calls for effect purposes: only a call inside their
+        // arguments counts.
+        SirExpr::StdCall { func, args } if matches!(func, StdFn::DivOr | StdFn::ModOr) => {
+            args.iter().any(contains_call)
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => true,
         SirExpr::Unary { expr, .. } => contains_call(expr),
         SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => contains_call(lhs) || contains_call(rhs),
@@ -1727,7 +1770,9 @@ fn contains_call(e: &SirExpr) -> bool {
         SirExpr::Fma { a, b, c } => contains_call(a) || contains_call(b) || contains_call(c),
         SirExpr::ArrayLit { elems, .. } => elems.iter().any(contains_call),
         SirExpr::ArrayRepeat { val, .. } => contains_call(val),
-        SirExpr::Index { idx, .. } | SirExpr::SafeGetOr { idx, .. } => contains_call(idx),
+        SirExpr::Index { idx, .. } => contains_call(idx),
+        // SafeGetOr's fallback evaluates on a miss, so calls there count.
+        SirExpr::SafeGetOr { idx, fallback, .. } => contains_call(idx) || contains_call(fallback),
         _ => false,
     }
 }
@@ -3251,7 +3296,9 @@ fn licm_expr_reads_mem(e: &SirExpr) -> bool {
 ///   * init reads only slots never written in the body
 ///     (recomputed writes incl. nested stmts and call kills);
 ///   * init is `droppable` -- a zero-trip loop must not gain a
-///     trap (denies Div/Rem/Index/SafeGetOr and effectful forms;
+///     trap (denies Div/Rem/Index and effectful forms; total
+///     SafeDiv/SafeGetOr pass when their evaluating parts are
+///     droppable);
 ///     the site's `is_side_effect_free` alone admits trapping
 ///     inits, which is exactly the design's adversarial case);
 ///   * the let's slot is written exactly once in the body (the
@@ -5075,13 +5122,14 @@ fn cf_seg_init(seg: &[SirStmt], i: usize) -> Option<&SirExpr> {
 /// Position obligation shared by all interpretations: at a
 /// non-strict occurrence every prelude let's initializer evaluates
 /// ahead of the enclosing statement, so each must be `droppable`.
-/// C7-local droppable: the shared `droppable` denies every
-/// Div/Rem/SafeDiv; a division by a nonzero constant (≠ -1, whose
-/// idiv overflows on INT_MIN) cannot trap, so it stays droppable
+/// C7-local droppable: the shared `droppable` denies Div/Rem
+/// (SafeDiv is total there and passes through the recursion
+/// below); a Div/Rem by a nonzero constant (≠ -1, whose idiv
+/// overflows on INT_MIN) cannot trap, so it stays droppable
 /// here. Divisions by variables keep the shared DroppedTrap deny.
 fn cf_droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     if let SirExpr::Binary { op, lhs, rhs, .. } = e {
-        if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) {
+        if matches!(op, BinOp::Div | BinOp::Rem) {
             if let SirExpr::Int(k) = rhs.as_ref() {
                 if *k != 0 && *k != -1 {
                     cf_droppable(lhs)?;
@@ -5989,7 +6037,11 @@ fn cf14_subst_stmt(
 /// `single_use_forward` (C14): window `[Let{s,init}, between...,
 /// use]`; after drops the Let and substitutes init at the single
 /// read. The checker recounts everything: init is pure-scalar
-/// forwardable and does not read s; s is read exactly once in the
+/// forwardable, does not read s, and is `droppable` under the
+/// slice-1/1b classification (forwarding must not skip a trap on
+/// paths that bypass the use nor move one across intervening
+/// effects; droppable inits are finite and trap-free, hence
+/// terminating); s is read exactly once in the
 /// window (in the use stmt) and written nowhere after the Let;
 /// deps(init) are untouched by interference in `between` and by
 /// pre-read interference inside the use stmt (slot writes,
@@ -6062,6 +6114,16 @@ fn check_single_use_forward(w: &StmtWitness) -> WitnessVerdict {
     if !cf14_pure_scalar_forwardable(init) || deps.contains(&s) {
         return deny(WD::PatternMismatch);
     }
+    // Trap/effect preservation (audit finding 6): forwarding drops
+    // the Let's evaluation on every path that bypasses the use
+    // (an early return in `between`, an untaken branch around the
+    // use, a zero-trip loop) and moves it after intervening
+    // effects otherwise. Sound only when init cannot trap, error,
+    // or effect at all -- exactly `droppable` (div/rem and
+    // NaN-erroring float ops deny; total SafeDiv passes when its
+    // operands droppable). Hard deny at any policy, like every
+    // other C14 obligation.
+    if let Err(d) = droppable(init) { return deny(d); }
     // The checker performs the substitution itself and compares.
     let Some(substituted) = cf14_subst_stmt(use_stmt, s, init) else {
         return deny(WD::PatternMismatch);
