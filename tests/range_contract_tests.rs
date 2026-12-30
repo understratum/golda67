@@ -153,7 +153,7 @@ fn editing_a_callee_contract_cannot_reuse_an_old_range_receipt(){
     let mut test=p(fun("f",vec![],0,ty(1,3),vec![ret(i(2))]));
     test.funcs.push(fun("main",vec![],0,ty(1,3),vec![ret(call("f",vec![]))]));
     let revision=golda::verified::VerifiedRevision::new(test).unwrap();let mut edit=revision.edit();
-    edit.program_mut().funcs[0].body=vec![ret(i(7))];assert!(edit.commit().is_err());
+    let f0=revision.function_id(&revision.program().funcs[0].name).unwrap();edit.function_mut(&f0).unwrap().body=vec![ret(i(7))];assert!(edit.commit().is_err());
     assert_eq!(revision.borrowed().stats().scalar_range_functions,2);good(revision.program());
 }
 #[test]

@@ -25,11 +25,13 @@ fn failed_or_abandoned_transactions_never_publish_candidate() {
     let f=base.function_id("f").unwrap();
     let before=base.function(&f).unwrap().clone();
     {
-        let mut abandoned=base.edit();abandoned.program_mut().funcs.clear();
+        // whole-program: removes every function. Invariant: an abandoned transaction never publishes.
+        let mut abandoned=base.edit();abandoned.whole_program_mut().funcs.clear();
     }
     assert_eq!(*base.function(&f).unwrap(),before);
     let mut invalid=base.edit();
-    invalid.program_mut().funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];
+    let f0=base.function_id(&base.program().funcs[0].name).unwrap();
+    invalid.function_mut(&f0).unwrap().body=vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];
     assert!(invalid.commit().is_err());
     assert_eq!(*base.function(&f).unwrap(),before);
     let unedited=base.edit().commit().unwrap();assert!(base.same_revision(&unedited));
@@ -38,7 +40,8 @@ fn failed_or_abandoned_transactions_never_publish_candidate() {
 fn arbitrary_mutation_is_whole_revision_invalidation_even_when_content_unchanged() {
     let base=VerifiedRevision::new(source()).unwrap();
     let old_f=base.function_id("f").unwrap();let old_x=base.local_id(&old_f,0).unwrap();
-    let mut tx=base.edit();let _=tx.program_mut();
+    // pin: whole-program access invalidates the whole revision even with no content change (contrast: function_mut touched set)
+    let mut tx=base.edit();let _=tx.whole_program_mut();
     let next=tx.commit().unwrap();
     assert!(!base.same_revision(&next));assert!(next.function(&old_f).is_err());
     let new_f=next.function_id("f").unwrap();assert!(next.local(&new_f,&old_x).is_err());
@@ -48,8 +51,9 @@ fn arbitrary_mutation_is_whole_revision_invalidation_even_when_content_unchanged
 fn reordering_functions_and_callee_edits_do_not_reuse_old_environment_facts() {
     let base=VerifiedRevision::new(source()).unwrap();let id=base.function_id("f").unwrap();
     let mut tx=base.edit();
-    tx.program_mut().funcs.reverse();
-    let f=tx.program_mut().funcs.iter_mut().find(|f|f.name=="f").unwrap();
+    // whole-program: reordering changes function indices, so FuncId handles from the baseline would be stale
+    tx.whole_program_mut().funcs.reverse();
+    let f=tx.whole_program_mut().funcs.iter_mut().find(|f|f.name=="f").unwrap();
     f.body=vec![SirStmt::Return(Some(SirExpr::Int(99)))];
     let next=tx.commit().unwrap();assert!(next.function(&id).is_err());
     let new_id=next.function_id("f").unwrap();

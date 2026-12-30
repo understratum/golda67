@@ -148,7 +148,7 @@ fn tail_self_backedge_cannot_mint_definite_writes(){
 fn helper_edit_invalidates_byte_receipt(){
     let mut test=p(vec![array(2)],vec![e(call("h",vec![view(0,2)])),ret(direct(0,0))],vec![writer()]);
     let revision=golda::verified::VerifiedRevision::new(test.clone()).unwrap();let mut edit=revision.edit();
-    edit.program_mut().funcs[1].body[0]=put(v(0),i(1));assert!(edit.commit().is_err());good(revision.program());
+    let f1=revision.function_id(&revision.program().funcs[1].name).unwrap();edit.function_mut(&f1).unwrap().body[0]=put(v(0),i(1));assert!(edit.commit().is_err());good(revision.program());
     test.funcs[1].body[0]=put(v(0),i(1));bad(&test);
 }
 #[test]

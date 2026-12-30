@@ -174,13 +174,19 @@ impl EditTransaction {
     }
     /// Indices of the functions this transaction edited through `function_mut`.
     pub fn touched_functions(&self)->&[usize] { &self.touched }
-    /// Legacy whole-program escape hatch, kept for the optimizer (`tiers.rs`) and
-    /// existing whole-program tests. It conservatively invalidates the WHOLE
-    /// environment and records no touched function; prefer `function_mut`.
-    /// There is deliberately no caller-controlled changed flag.
-    pub fn program_mut(&mut self)->&mut CompiledProgram {
+    /// Whole-program edit path. Any access invalidates the WHOLE environment and
+    /// records no touched function. Prefer `function_mut`; use this only for edits
+    /// one function cannot express (reordering/removing functions, struct-table
+    /// edits, the optimizer). There is deliberately no caller-controlled changed flag.
+    pub fn whole_program_mut(&mut self)->&mut CompiledProgram {
         self.candidate.get_or_insert_with(||self.baseline.program().clone())
     }
+    /// Legacy name of `whole_program_mut`. Kept only as a thin wrapper for the
+    /// optimizer call site in `tiers.rs`; removed when that site is migrated.
+    /// Do not add callers.
+    #[doc(hidden)]
+    #[deprecated(note="use function_mut, or whole_program_mut for whole-program edits")]
+    pub fn program_mut(&mut self)->&mut CompiledProgram { self.whole_program_mut() }
     /// Budgeted counterpart of `program_mut`.  The baseline is cloned only once,
     /// after the complete pre-clone measurement and allocation charge.  The
     /// legacy method above is deliberately unchanged for compatibility callers.
