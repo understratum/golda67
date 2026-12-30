@@ -22,3 +22,5 @@ jobs:
         run: cargo test --lib -- --nocapture
       - name: Related budget integration tests
         run: cargo test --test phase3_budget_tests --test program_clone_tests -- --nocapture
+      - name: Full integration test suite
+        run: cargo test --tests -- --nocapture
