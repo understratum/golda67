@@ -125,3 +125,36 @@ fn bufcopy_with_one_owner_verdict_is_recorded() {
         }
     }
 }
+
+/// Finding 3 of PR #240: arithmetic in `return` over the result of a `mapped_*` call is
+/// rejected on x86-64 with E0901 (the lifetime pass). The documented workaround is to return a
+/// local without arithmetic. The violating program is pinned by its verdict; the two controls
+/// must compile. The verdict is not changed here.
+#[test]
+fn return_arithmetic_over_mapped_result_is_e0901() {
+    let violating = format!(
+        "{CLEANUP}\nfn main() -> int {{\n    let mut status: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut status)\n    return std.mem.mapped_len(m) + cleanup_pages(m, &mut status)\n}}\n"
+    );
+    let e = match compile(&violating) {
+        Ok(_) => panic!("finding 3: return arithmetic over mapped_len must be rejected (E0901)"),
+        Err(e) => e,
+    };
+    assert_eq!(e.code, "E0901", "finding 3 verdict: {} ({})", e.code, e.title);
+    assert!(e.title.contains("lifetime"), "finding 3 verdict title: {}", e.title);
+
+    // Control A (the documented workaround): the mapped result is bound to a local and returned
+    // without arithmetic.
+    expect_ok(
+        "finding 3 workaround: local returned without arithmetic",
+        &format!(
+            "{CLEANUP}\nfn main() -> int {{\n    let mut status: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut status)\n    let n = std.mem.mapped_len(m)\n    let r = cleanup_pages(m, &mut status)\n    assert(n == 1)\n    return r\n}}\n"
+        ),
+    );
+    // Control B: arithmetic in `return` over a call result (the shape already used by CLEANUP).
+    expect_ok(
+        "finding 3 control: arithmetic over a cleanup call result",
+        &format!(
+            "{CLEANUP}\nfn main() -> int {{\n    let mut status: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut status)\n    return cleanup_pages(m, &mut status) + 1\n}}\n"
+        ),
+    );
+}
