@@ -25,6 +25,33 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release --test p2_scan_count_tests -- --nocapture 2>&1 | tee p2_scan.log
+      - name: Attribution probe (temp) - where each structural pass starts
+        shell: bash
+        env:
+          P2_TRACE_RUN: "1"
+        run: |
+          set -o pipefail
+          cargo test --release --test p2_scan_count_tests p2_trace_attribution -- --nocapture 2>&1 | tee p2_trace.log
+          python3 - << 'PY'
+          import re, collections
+          cur = None
+          per = collections.OrderedDict()
+          for line in open("p2_trace.log", errors="replace"):
+              m = re.search(r"P2TRACE_BUILD program=(\S+) tier=(\S+)", line)
+              if m:
+                  cur = (m.group(1), m.group(2))
+                  per[cur] = collections.Counter()
+                  continue
+              m = re.search(r"P2TRACE pass=\d+ via (.*)$", line)
+              if m and cur is not None:
+                  per[cur][m.group(1).strip()] += 1
+          out = []
+          for (p, t), c in per.items():
+              out.append(f"{p} {t} passes={sum(c.values())}")
+              for k, v in c.most_common():
+                  out.append(f"    {v}x {k}")
+          open("p2_trace_summary.txt", "w").write("\n".join(out) + "\n")
+          PY
       - name: Publish P2SCAN table
         if: always()
         shell: bash
@@ -35,6 +62,7 @@ jobs:
             grep -E "P2SCAN|test result|panicked" p2_scan.log || echo "(no P2SCAN lines)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f p2_trace_summary.txt ]; then { echo "### attribution"; echo '```'; head -c 60000 p2_trace_summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Comment on PR with the measured table (always; artifacts are not readable from the author sandbox)
         if: always()
         shell: bash
@@ -43,7 +71,7 @@ jobs:
         run: |
           pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
-            { echo "P2 S1 temp gate on $GITHUB_SHA (job: ${{ job.status }})"; echo '```'; grep -E "P2SCAN|test result|panicked" p2_scan.log || tail -n 80 p2_scan.log; echo '```'; } > comment.md
+            { echo "P2 S1 temp gate on $GITHUB_SHA (job: ${{ job.status }})"; echo '```'; grep -E "P2SCAN|test result|panicked" p2_scan.log || tail -n 80 p2_scan.log; echo '```'; if [ -f p2_trace_summary.txt ]; then echo "attribution (where each structural pass starts):"; echo '```'; head -c 50000 p2_trace_summary.txt; echo '```'; fi; } > comment.md
             gh pr comment "$pr" --body-file comment.md
           fi
       - uses: actions/upload-artifact@v4

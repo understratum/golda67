@@ -194,6 +194,21 @@ thread_local! {
 pub fn structural_pass_count()->usize { STRUCTURAL_PASSES.with(|c|c.get()) }
 pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)->Result<VerificationStats,Diagnostic> {
     STRUCTURAL_PASSES.with(|c|c.set(c.get()+1));
+    // TEMP P2 attribution probe (removed by cleanup commit).
+    if std::env::var_os("P2_TRACE").is_some() {
+        let bt=std::backtrace::Backtrace::force_capture().to_string();
+        let mut frames:Vec<String>=Vec::new();
+        for l in bt.lines() {
+            let l=l.trim();
+            if let Some(rest)=l.split_once(": ").map(|x|x.1) {
+                if rest.starts_with("golda::") && !rest.starts_with("golda::sir_verify::") && !rest.starts_with("golda::verified::") && !rest.starts_with("golda::P2") {
+                    frames.push(rest.to_string());
+                }
+            }
+        }
+        frames.truncate(3);
+        eprintln!("P2TRACE pass={} via {}",structural_pass_count(),frames.join(" <- "));
+    }
     // Reject wide externally supplied directories before allocating metadata.
     if p.funcs.len()>limits.max_nodes {
         return Err(error(&p.funcs[0],"verification function-count limit exceeded"));
