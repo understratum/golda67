@@ -4,6 +4,7 @@ on:
     branches: [main]
 permissions:
   contents: read
+  pull-requests: write
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -13,4 +14,16 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Clone probes and revision pins
-        run: cargo test --test program_clone_tests --test revision_tests -- --nocapture
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cargo test --test program_clone_tests --test revision_tests -- --nocapture > /tmp/program-clone.log 2>&1
+          rc=$?
+          tail -200 /tmp/program-clone.log
+          if [ "$rc" -ne 0 ]; then
+            gh pr comment "$PR_NUMBER" --body-file /tmp/program-clone.log
+          fi
+          exit "$rc"
