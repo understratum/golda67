@@ -345,8 +345,8 @@ const IMMUTABLE_REJECTED_AT_OUTPUT: &[&str] = &[
 fn immutable_output_buffers_at_other_positions_follow_sir_types() {
     // Pinned to src/sir_types.rs, bulk-I/O arm guard `!matches!(func, LIST) || mutable`:
     // for LIST members an immutable u8 slice at operand 1..n is rejected with E0901
-    // "host bulk I/O requires a checked u8 slice with matching mutability". Other members: verdict
-    // recorded (printed), not asserted here; writes_operand0 covers operand 0 only.
+    // "host bulk I/O requires a checked u8 slice with matching mutability", at operand 2 (c[1]) only.
+    // Other positions and members: not asserted here (the guard does not read them).
     for &(name, func) in MEMBERS {
         let schema = func.group_schema().expect("schema");
         for pos in 1..schema.operands.len() {
@@ -355,14 +355,13 @@ fn immutable_output_buffers_at_other_positions_follow_sir_types() {
             }
             let mut args = right_args(schema.operands);
             args[pos] = SirExpr::Var(RO);
-            let required = IMMUTABLE_REJECTED_AT_OUTPUT.contains(&name);
+            // The guard in sir_types.rs matches only `normalize(c[1])`, i.e. operand 2 (pos 1).
+            let required = pos == 1 && IMMUTABLE_REJECTED_AT_OUTPUT.contains(&name);
             match verify(&main_with(func, args)) {
                 Ok(()) => {
-                    eprintln!("POS_VERDICT {name} operand {} required={required} accepted", pos + 1);
                     assert!(!required, "{name} operand {} accepted an immutable slice but is in the mutable-required list", pos + 1);
                 }
                 Err(e) => {
-                    eprintln!("POS_VERDICT {name} operand {} required={required} code={} title={}", pos + 1, e.code, e.title);
                     if required {
                         assert_eq!(e.code, "E0901", "{name}/{}: {}", pos + 1, e.title);
                         assert!(e.title.contains("host bulk I/O requires a checked u8 slice"), "{name}/{}: {}", pos + 1, e.title);

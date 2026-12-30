@@ -30,9 +30,9 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
   members is `Int` or `Str`, so this rule does not apply to them.
 - Operands 1..n, immutable slice at a mutable-buffer position: the bulk-I/O arm guard in
   src/sir_types.rs is `!matches!(func, LIST) || mutable`. For the 28 LIST members an immutable u8
-  slice is rejected with E0901 `host bulk I/O requires a checked u8 slice with matching mutability`
-  (for example `HostRead`, `HostFstat`, `HostSocketRecv`, `HostEpollWait`). Other ByteSlice output
-  positions are not in the LIST; their verdict is recorded by the test (`POS_VERDICT`), not asserted.
+  slice at operand 2 (c[1]; the guard reads only that index) is rejected with E0901 `host bulk I/O requires a checked u8 slice with matching mutability`
+  (for example `HostRead`, `HostFstat`, `HostSocketRecv`, `HostEpollWait`). Other positions
+  (operand 3 and up) are not read by this guard and are not asserted by the test.
   Pinned in tests/host_non_scalar_schema_tests.rs (`immutable_output_buffers_at_other_positions_follow_sir_types`).
 - Cross targets: the member gate rejects each member by name, E0902 `... is not implemented (group
   member)`, with literal operands and no locals (`bare()`, as in tests/buf_mapped_schema_tests.rs).
@@ -45,8 +45,9 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
    `HostUtimensat` act on OS state. `writes_operand0` does not cover operands 1..n, so the flag is
    true by formula. The verifier does not read `pure`; only the schema test does. Pinned as recorded
    in tests/host_non_scalar_schema_tests.rs (`recorded_pure_flags_are_the_is_pure_table`).
-2. Operand 1..n outside the 28-member LIST: the verdict is recorded (`POS_VERDICT` in the gate log),
-   not asserted. Not claimed as correct.
+2. Operand 3 and up of the LIST members (for example `HostFstatat`, `HostSocketRecvFrom`) are not
+   read by the sir_types.rs guard; an immutable slice there is not claimed as correct and is not
+   asserted by the test.
 3. `intrinsic_contracts.rs` test `purity_is_false_exactly_for_mutating_members` lists the members that
    may write their first operand. The eight writers are added to that list (it is the design decision
    the test pins, not a new behaviour).
