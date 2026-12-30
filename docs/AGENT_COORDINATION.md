@@ -3583,3 +3583,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   mapped_* — открытый follow-up следующего
   пакета A1; E0201/E0202 в bufcopy-пине
   по-прежнему взаимозаменяемы (записано).
+- 2026-12-29: агент 6 PR #254 (head d660341,
+  +1396/-51, 14 файлов; coordinator diff
+  прочитан полностью; gh pr checks: все 20
+  pass на exact head, включая rc-chunks и
+  partition-check; b2 с signal_wait_sched
+  пройден за 8m19s без повторного таймаута)
+  НЕ смержен: ветка построена от 1af5cdf и
+  отстаёт от main 2a3de2b (#256) — partition
+  собран на 153 таргетах без
+  host_scalar_schema_tests, после мержа
+  partition-check в main был бы красным.
+  Содержание принято по существу: permanent
+  matrix CI (отдельные job'ы, литеральные
+  20m/45m, fail-closed RC ledger без
+  continue-on-error маскировки), генератор
+  partition из фактического tests/*.rs,
+  T1 живой SIGSTOP ptrace-харнесс (реальный
+  SIGSTOP через TRACEME+kill, pidfd cleanup,
+  exactly-once accounting; синтетический
+  stopped-режим удалён), T2 sched.wait как
+  permanent-compat с emission-пинами.
+  РЕШЕНИЕ: агент 6 мержит main 2a3de2b
+  merge-коммитом, перегенерирует partition
+  из фактического дерева, поправляет свою
+  журнальную запись (конец файла, актуальные
+  числа/статус T3), push; coordinator
+  перепроверяет sync-дифф (partition script
+  --check локально) и мержит после зелёных
+  checks на новом head. Self-merge запрещён.
