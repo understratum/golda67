@@ -8,7 +8,8 @@ fn revision(src: &str) -> VerifiedRevision {
     VerifiedRevision::new(golda::compile_to_sir_with_tier(src, OptTier::O0).expect("compiles")).expect("verifies")
 }
 
-const SRC: &str = "fn f(x:int)->int{return x+1}\nfn g(x:int)->int{return x*2}\nfn main()->int{let mut s=0\nlet mut i=0\nwhile i<3 {s=s+f(i)\ni=i+1\n}\nreturn s}\n";
+// `g` is called with a runtime argument so it survives dead-function pruning.
+const SRC: &str = "fn f(x:int)->int{return x+1}\nfn g(x:int)->int{return x*2}\nfn main()->int{let mut s=0\nlet mut i=0\nwhile i<3 {s=s+f(i)+g(i)\ni=i+1\n}\nreturn s}\n";
 
 #[test]
 fn function_mut_records_only_the_touched_function_and_commits_a_new_revision() {
