@@ -4,7 +4,7 @@
 //! other carrier/owner locals retain word facts. Array payload reads are
 //! delegated to the shared object byte masks in mandatory lifetime replay, so
 //! direct and indirect accesses cannot disagree on initializedness.
-use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children};
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,verifier_budget as vb};
 use std::collections::{VecDeque,HashMap};
 use crate::{stdlib::StdFn,sir_lifetime::Event};
 fn error(f:&SirFunc,msg:impl Into<String>)->Diagnostic {
@@ -50,19 +50,23 @@ impl<'a> Graph<'a> {
         Ok(if write {Access::Write(b+q,1)} else {Access::Read(b+q,1)})
     }
     fn label(&mut self)->Result<usize,Diagnostic> {
+        vb::charge_work(1,self.f.span)?;
         if self.labels.len()>=1_000_000{return Err(error(self.f,"initialization label limit"));}
         let n=self.labels.len();self.labels.push(None);Ok(n)
     }
     fn push(&mut self,t:Task<'a>)->Result<(),Diagnostic> {
         if !self.lifetime&&matches!(t,Task::Life(_)){return Ok(());}
+        vb::charge_work(1,self.f.span)?;
         if self.tasks.len()>=1_000_000{return Err(error(self.f,"initialization pending-work limit"));}
         self.tasks.push(t);Ok(())
     }
     fn body(&mut self,body:&'a [SirStmt],loops:Option<(usize,usize)>)->Result<(),Diagnostic> {
+        vb::charge_work(body.len(),self.f.span)?;
         if body.len()>1_000_000usize.saturating_sub(self.tasks.len()){return Err(error(self.f,"initialization body width limit"));}
         self.tasks.extend(body.iter().rev().map(|s|Task::Stmt(s,loops)));Ok(())
     }
     fn node(&mut self,access:Option<Access>,next:Successors)->Result<(),Diagnostic> {
+        vb::charge_node(self.f.span)?;
         if self.nodes.len()>=1_000_000{return Err(error(self.f,"initialization graph limit"));}
         let event=if self.lifetime{match access{Some(Access::Exit)=>Some(Event::Exit),Some(Access::Reset)=>Some(Event::Reenter),_=>None}}else{None};
         self.nodes.push(Node {access,event,next});Ok(())
@@ -92,6 +96,7 @@ impl<'a> Graph<'a> {
         // CFG term tasks borrow original blocks, but their labels need stable
         // ownership. Use block-set indices instead of references into this Vec.
         while let Some(t)=self.tasks.pop() {
+            vb::charge_work(1,self.f.span)?;
             match t {
                 Task::Label(l)=>self.labels[l]=Some(self.nodes.len()),
                 Task::Access(a)=>self.node(Some(a),Successors::One([self.nodes.len()+1]))?,
@@ -103,6 +108,7 @@ impl<'a> Graph<'a> {
                     self.nodes.last_mut().unwrap().event=Some(event);
                 },
                 Task::Move(e)=>{
+                    vb::charge_nodes(1,self.f.span)?;
                     match e {
                         SirExpr::Var(s)=>{
                             let (b,n)=self.range(*s)?;
@@ -131,6 +137,7 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Task::Expr(e)=>{
+                    vb::charge_nodes(1,self.f.span)?;
                     if !matches!(e,SirExpr::Select {..}){
                         if let SirExpr::Call {func_name,args}=e {
                             let callee=self.funcs.get(func_name.as_str()).ok_or_else(||error(self.f,"call target missing from initialization metadata"))?;
@@ -224,7 +231,7 @@ impl<'a> Graph<'a> {
                     if children.len()>1_000_000usize.saturating_sub(self.tasks.len()){return Err(error(self.f,"initialization expression width limit"));}
                     for c in children.rev(){self.push(Task::Expr(c))?;}
                 }
-                Task::Stmt(s,loops)=>match s {
+                Task::Stmt(s,loops)=>{vb::charge_nodes(1,self.f.span)?;match s {
                     SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
                         let linear=self.layouts.is_linear(&self.f.locals[*slot].ty);
                         self.push(Task::Life(Event::Bind(*slot,init)))?;
@@ -345,7 +352,7 @@ impl<'a> Graph<'a> {
                         }
                         self.push(Task::Jump(first))?;
                     }
-                },
+                }},
                 Task::EntryJump=>self.node(None,Successors::One([0]))?,
                 Task::TermDispatch(set)=>self.node(None,Successors::from_slice(&cfg_label_storage[set]))?,
                 Task::CfgTerm(term,set,done)=>match term {
@@ -364,6 +371,7 @@ impl<'a> Graph<'a> {
             }
         }
         self.node(Some(Access::Exit),Successors::None)?;
+        vb::charge_work(self.nodes.len(),self.f.span)?;
         for node in &mut self.nodes {for next in node.next.as_mut_slice() {
             if *next&LABEL!=0 {*next=self.labels.get(*next&!LABEL).and_then(|n|*n).ok_or_else(||error(self.f,"unresolved initialization label"))?;}
         }}
@@ -397,11 +405,13 @@ impl<'a> Graph<'a> {
     }
     fn solve(&self)->Result<(),Diagnostic> {
         if self.words>1_000_000{return Err(error(self.f,"initialization fact limit"));}
+        vb::charge_work(self.words.max(1),self.f.span)?;
         let initial=self.initial()?;
         // Common branch-free path: no per-node fact snapshots or dataflow queue.
         if self.nodes.iter().enumerate().all(|(i,n)|n.next.as_slice().is_empty()||n.next.as_slice()==[i+1]) {
             let mut facts=initial.clone();
             for n in &self.nodes {
+                vb::charge_work(self.words.max(1),self.f.span)?;
                 self.transfer(n,&mut facts,&initial,true)?;
                 if n.next.as_slice().is_empty(){break;}
             }
@@ -410,6 +420,7 @@ impl<'a> Graph<'a> {
         let state_words=initial.initialized.len().checked_add(initial.owners.len()).ok_or_else(||error(self.f,"initialization state size overflow"))?;
         let bytes=state_words.checked_mul(8).and_then(|n|n.checked_mul(self.nodes.len())).ok_or_else(||error(self.f,"initialization state size overflow"))?;
         if bytes>64*1024*1024{return Err(error(self.f,"initialization state memory limit"));}
+        vb::charge_work(state_words,self.f.span)?;
         let mut incoming:Vec<Option<Facts>>=vec![None;self.nodes.len()];
         incoming[0]=Some(initial.clone());
         let mut queue=VecDeque::from([0]);let mut queued=vec![false;self.nodes.len()];queued[0]=true;
@@ -417,9 +428,11 @@ impl<'a> Graph<'a> {
         while let Some(i)=queue.pop_front() {
             queued[i]=false;
             out.clone_from(incoming[i].as_ref().unwrap());
+            vb::charge_work(state_words.max(1),self.f.span)?;
             work=work.checked_sub(state_words.max(1)).ok_or_else(||error(self.f,"initialization solver work limit"))?;
             self.transfer(&self.nodes[i],&mut out,&initial,false)?;
             for &next in self.nodes[i].next.as_slice() {
+                vb::charge_work(state_words.max(1),self.f.span)?;
                 work=work.checked_sub(state_words.max(1)).ok_or_else(||error(self.f,"initialization edge-work limit"))?;
                 let changed=match &mut incoming[next] {
                     None=>{incoming[next]=Some(out.clone());true}
@@ -436,7 +449,7 @@ impl<'a> Graph<'a> {
             }
         }
         for (node,state) in self.nodes.iter().zip(&incoming) {
-            if let Some(state)=state {out.clone_from(state);self.transfer(node,&mut out,&initial,true)?;}
+            if let Some(state)=state {vb::charge_work(state_words.max(1),self.f.span)?;out.clone_from(state);self.transfer(node,&mut out,&initial,true)?;}
         }
         Ok(())
     }
@@ -548,7 +561,11 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,ef
     }
     let mut g=Graph {f,tasks:Vec::new(),nodes:Vec::new(),labels:Vec::new(),offsets,words,funcs,layouts,owner_words,lifetime};
     g.build()?;g.solve()?;
-    if lifetime {crate::sir_lifetime::verify(f,&g.nodes,effects,layouts,strings,funcs)?;}
+    if lifetime {
+        vb::set_pass("lifetime");
+        crate::sir_lifetime::verify(f,&g.nodes,effects,layouts,strings,funcs)?;
+        vb::set_pass("initialization");
+    }
     Ok(())
 }
 

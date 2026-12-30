@@ -1,6 +1,6 @@
 //! Checked metadata/layout preflight. Never call the legacy recursive byte_size
 //! on untrusted SIR: named cycles, malformed widths and overflow must fail first.
-use crate::{ast::*,diag::Diagnostic,sir_verify::VerificationLimits};
+use crate::{ast::*,diag::Diagnostic,sir_verify::VerificationLimits,verifier_budget as vb};
 use std::collections::{HashMap,HashSet};
 fn err(message:impl Into<String>)->Diagnostic {
     Diagnostic::error("E0901",message,crate::span::Span::new(0,0),"invalid SIR type/layout metadata")
@@ -35,6 +35,7 @@ impl<'a> Layouts<'a> {
     pub(crate) fn linear_offsets(&self,ty:&Type)->Result<Vec<usize>,Diagnostic>{
         let mut out=Vec::new();let mut pending=vec![(ty,0usize)];let mut visited=HashSet::new();
         while let Some((ty,base))=pending.pop(){
+            vb::charge_node(crate::span::Span::new(0,0))?;
             match ty {
                 Type::Struct(name)=>{
                     if !visited.insert((name.as_str(),base)){continue;}
@@ -70,6 +71,7 @@ impl<'a> Layouts<'a> {
         out.sort_unstable();out.dedup();Ok(out)
     }
     pub(crate) fn storage_slots(&self,ty:&Type)->Result<usize,Diagnostic>{
+        vb::charge_node(crate::span::Span::new(0,0))?;
         match ty {
             Type::Struct(name)=>Ok(self.structs.get(name.as_str()).ok_or_else(||err("unknown struct storage layout"))?.fields.len().max(1)),
             Type::Array(elem,count)=>self.storage_slots(elem)?.checked_mul(*count).ok_or_else(||err("array storage slot overflow")),
@@ -78,9 +80,10 @@ impl<'a> Layouts<'a> {
         }
     }
     pub(crate) fn bytes(&self,ty:&Type)->Result<usize,Diagnostic> {
+        vb::charge_node(crate::span::Span::new(0,0))?;
         // Array nesting was bounded in preflight. Use an iterative multiplier.
         let mut ty=ty;let mut mult=1usize;
-        while let Type::Array(elem,n)=ty {mult=mult.checked_mul(*n).ok_or_else(||err("array layout size overflow"))?;ty=elem;}
+        while let Type::Array(elem,n)=ty {vb::charge_node(crate::span::Span::new(0,0))?;mult=mult.checked_mul(*n).ok_or_else(||err("array layout size overflow"))?;ty=elem;}
         let base=match ty {
             // One machine word for the opaque handle. Mandatory validate()
             // runs the whole-program confinement receipt before any reserved
@@ -99,7 +102,11 @@ impl<'a> Layouts<'a> {
 }
 pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Layouts<'_>,Diagnostic> {
     let mut budget=limits.max_nodes;
-    let mut spend=|n:usize|->Result<(),Diagnostic>{budget=budget.checked_sub(n).ok_or_else(||err("type metadata work limit exceeded"))?;Ok(())};
+    let span=p.funcs.first().map(|f|f.span).unwrap_or_default();
+    let mut spend=|n:usize|->Result<(),Diagnostic>{
+        vb::charge_nodes(n,span)?;vb::charge_work(n,span)?;
+        budget=budget.checked_sub(n).ok_or_else(||err("type metadata work limit exceeded"))?;Ok(())
+    };
     spend(p.structs.len())?;spend(p.enums.len())?;spend(p.strings.len())?;
     let mut structs=HashMap::new();let mut enums=HashSet::new();
     for s in &p.structs {
@@ -138,8 +145,10 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
                         // owner form stay closed; the strict pass repeats
                         // site, worker and operation-policy checks. Sizing
                         // happens later through bytes() only if both pass.
+                        vb::set_pass("scope_confinement");
                         crate::sir_scope_confinement::candidate_preflight(p,limits)?;
                         crate::sir_scope_confinement::verify(p,limits)?;
+                        vb::set_pass("layout");
                     },
                     Type::BitInt {bits,..} if !(1..=64).contains(bits)=>return Err(err("integer type width outside 1..64")),
                     Type::Int(iv) if iv.lo>iv.hi=>return Err(err("empty/inverted integer refinement")),

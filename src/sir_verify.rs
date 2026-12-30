@@ -5,6 +5,7 @@ use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::stdlib::StdFn;
 use std::collections::{HashMap, HashSet};
+use crate::verifier_budget as vb;
 
 fn error(f: &SirFunc, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("E0901",format!("invalid SIR in `{}`: {}",f.name,message.into()),f.span,
@@ -204,10 +205,13 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
     if p.funcs.len()>limits.max_nodes {
         return Err(error(&p.funcs[0],"verification function-count limit exceeded"));
     }
+    vb::set_pass("layout");
     let layouts=crate::sir_layout::validate(p,limits)?;
     // One program directory, not a linear name search per call/type query.
+    vb::set_pass("directory");
     let mut funcs=HashMap::with_capacity(p.funcs.len());
     for f in &p.funcs {
+        vb::charge_node(f.span)?;
         if funcs.insert(f.name.as_str(),f).is_some() { return Err(error(f,"duplicate function symbol")); }
     }
     let mut stats=VerificationStats::default();
@@ -215,20 +219,25 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
     let mut types:Vec<Option<Scalar>>=Vec::new();
     let mut params=Vec::new();
     let mut remaining=limits.max_nodes;
+    vb::set_pass("structural");
     // Run the whole-program confinement receipt once when a scoped operation
     // appears. Reserved metadata already triggered it in layout preflight,
     // but operation-only SIR (no reserved type anywhere) must not bypass it.
     let mut scoped_confinement_checked=false;
     let mut has_parallel=false;
     for f in &p.funcs {
+        vb::set_pass("structural");
+        vb::charge_node(f.span)?;
         stats.functions+=1;
         if f.locals.len()>limits.max_nodes { return Err(error(f,"verification local-count limit exceeded")); }
+        vb::charge_work(f.locals.len(),f.span)?;
         let words=f.locals.iter().try_fold(0usize,|n,l|n.checked_add(l.qword_count.max(1)));
         if words.and_then(|n|n.checked_mul(8)).map_or(true,|n|n>(i32::MAX as usize)-4096) {
             return Err(error(f,"frame storage exceeds signed 32-bit displacement limit"));
         }
         let slot=|s:usize| if s<f.locals.len() { Ok(()) } else { Err(error(f,format!("slot {s} out of range"))) };
         params.clear(); params.resize(f.locals.len(),false);
+        vb::charge_work(f.params.len(),f.span)?;
         for (_,ty,s) in &f.params {
             slot(*s)?;
             if params[*s] { return Err(error(f,"duplicate parameter slot")); }
@@ -244,11 +253,13 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
             if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(error(f,"verification pending-work limit exceeded")); }
             match task {
                 Task::Expect(expected)=> {
+                    vb::charge_work(1,f.span)?;
                     let actual=types.pop().ok_or_else(||error(f,"verifier type stack underflow"))?;
                     compatible(actual,expected,f)?;
                 }
                 Task::Expr(e,depth)=> {
                     if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    vb::charge_node(f.span)?;
                     remaining-=1; stats.expressions+=1;
                     // Leaf nodes need no postorder continuation or child iterator.
                     // This is the hot path for variable-heavy straight-line code.
@@ -259,6 +270,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     if let SirExpr::Binary { op,lhs,rhs,.. }=e {
                         if let (Some(a),Some(b))=(leaf_type(lhs,f,p,&layouts)?,leaf_type(rhs,f,p,&layouts)?) {
                             if remaining<2 || depth>=limits.max_depth { return Err(error(f,"verification depth/work limit exceeded")); }
+                            vb::charge_nodes(2,f.span)?;vb::charge_work(2,f.span)?;
                             remaining-=2;stats.expressions+=2;
                             types.push(binary_type(*op,a,b,f)?);
                             continue;
@@ -326,7 +338,9 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                                 StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake) {
                                 if !scoped_confinement_checked {
                                     scoped_confinement_checked=true;
+                                    vb::set_pass("scope_confinement");
                                     crate::sir_scope_confinement::verify(p,limits)?;
+                                    vb::set_pass("structural");
                                 }
                             }
                             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {
@@ -361,6 +375,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     for c in children.rev() { tasks.push(Task::Expr(c,depth+1)); }
                 }
                 Task::Finish(e,n)=> {
+                    vb::charge_work(1,f.span)?;
                     let start=types.len().checked_sub(n).ok_or_else(||error(f,"verifier child type stack underflow"))?;
                     let c=&types[start..];
                     use SirExpr::*;
@@ -425,6 +440,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                 }
                 Task::Stmt(s,loops,depth)=> {
                     if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    vb::charge_node(f.span)?;
                     remaining-=1;stats.statements+=1;
                     match s {
                         SirStmt::Let { slot:s,init }|SirStmt::Assign { slot:s,val:init }=> { slot(*s)?;push_expr(&mut tasks,init,scalar_type(&f.locals[*s].ty),depth+1); }
@@ -499,6 +515,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                 }
                 Task::Term(term,count,depth)=> {
                     if remaining==0 || depth>limits.max_depth { return Err(error(f,"verification CFG work/depth limit exceeded")); }
+                    vb::charge_node(f.span)?;
                     remaining-=1;stats.cfg_terms+=1;
                     let target=|b:usize| if b<count { Ok(()) } else { Err(error(f,"dangling CFG edge")) };
                     match term {
@@ -514,25 +531,86 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
             }
         }
         if !types.is_empty() { return Err(error(f,"verifier type stack not empty at function boundary")); }
+        vb::set_pass("types");
         crate::sir_types::verify(f,&funcs,&layouts)?;
+        vb::set_pass("async_safety");
         crate::async_safety::verify_async_safety_fn(f)?;
     }
     // Effects inspect bodies from this exact program only, after all callees
     // have passed structural/logical validation. Never trust is_pure metadata.
+    vb::set_pass("effects");
     let effects=if stats.signature_lookups==0 {
         // The exhaustive structural traversal proved there is no user-call
         // expression to consume a summary. Tail-self edges use ownership rules.
         crate::sir_effects::Summaries::default()
     }else{crate::sir_effects::analyze(p,limits.max_nodes)?};
     if has_parallel {
+        vb::set_pass("parallel_purity");
         crate::sir_effects::verify_parallel_purity(p,limits.max_nodes)?;
     }
+    vb::set_pass("initialization");
     for f in &p.funcs {crate::sir_init::verify(f,&funcs,&effects,&layouts,&p.strings)?;}
+    vb::set_pass("regions");
     crate::sir_regions::verify(p,&layouts)?;
+    vb::set_pass("ranges");
     let ranges=crate::sir_ranges::verify(p,&funcs)?;
     stats.scalar_range_functions=ranges.checked;
     stats.uncovered_range_functions=ranges.uncovered;
     Ok(stats)
+}
+
+/// Budgeted compatibility entry point for callers which only need validation.
+pub fn verify_program_with_budget(
+    p:&CompiledProgram,
+    budget:&crate::input_budgets::InvocationBudget,
+)->Result<(),Diagnostic> {
+    verify_program_with_stats_with_budget(p,budget).map(|_|())
+}
+
+/// Budgeted counterpart of `verify_program_with_stats`.
+///
+/// The complete verifier invocation shares one sticky `InvocationBudget`.
+/// Legacy entry points do not install the accounting guard and retain their
+/// original behavior.  Arc publication is deliberately outside this function;
+/// its payload accounting is a separate revision-layer residual.
+pub fn verify_program_with_stats_with_budget(
+    p:&CompiledProgram,
+    budget:&crate::input_budgets::InvocationBudget,
+)->Result<VerificationStats,Diagnostic> {
+    verify_program_with_limits_and_budget(p,VerificationLimits::default(),budget)
+}
+
+/// Run the single structural pass under the caller's budget and collect its
+/// resolved call edges. Resource failures are checked before returning any
+/// verifier result so a poisoned budget cannot be hidden by a semantic error.
+pub(crate) fn verify_structural_with_budget<'a>(
+    p:&'a CompiledProgram,
+    limits:VerificationLimits,
+    budget:&crate::input_budgets::InvocationBudget,
+    edges:&mut Vec<(&'a str,&'a str)>,
+)->Result<VerificationStats,Diagnostic> {
+    let span=p.funcs.first().map(|f|f.span).unwrap_or_default();
+    if let Err(error)=budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span,&error));
+    }
+    let _guard=vb::Guard::new(budget);
+    vb::set_pass("verifier");
+    let result=verify_structural(p,limits,edges);
+    if let Err(error)=budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span,&error));
+    }
+    result
+}
+
+/// Budgeted counterpart of `verify_program_with_limits` with explicit legacy
+/// verification limits. Resource failures are checked before returning any
+/// verifier result so a poisoned budget cannot be hidden by a semantic error.
+pub fn verify_program_with_limits_and_budget(
+    p:&CompiledProgram,
+    limits:VerificationLimits,
+    budget:&crate::input_budgets::InvocationBudget,
+)->Result<VerificationStats,Diagnostic> {
+    verify_structural_with_budget(p,limits,budget,&mut Vec::new())
 }
 
 /// Conservative cross-target contract; unsupported expressions and statements

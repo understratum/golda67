@@ -7,7 +7,7 @@
 //! while input aliases, heap state and guards remain part of the relation key.
 //! Distinct contexts unfold under shared depth/work/state budgets; exhaustion
 //! requires a conservative fallback or diagnostic, never an empty proof.
-use crate::{ast::*,diag::Diagnostic,stdlib::StdFn,sir_descriptors::Descriptor,sir_byte_masks::{Layout,Facts}};
+use crate::{ast::*,diag::Diagnostic,stdlib::StdFn,sir_descriptors::Descriptor,sir_byte_masks::{Layout,Facts},verifier_budget as vb};
 use std::collections::{HashMap,HashSet,VecDeque};
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
@@ -54,7 +54,7 @@ fn is_pool_runtime_backend_write(g:&Graph<'_>,func_name:&str,args:&[SirExpr])->b
 fn err(f:&SirFunc,msg:&str)->Diagnostic{Diagnostic::error("E0901",format!("memory contract in `{}`: lifetime/byte invariant: {msg}",f.name),f.span,"unproved guarded byte/descriptor contract")}
 struct Builder<'a,'b>{f:&'a SirFunc,nodes:Vec<Node<'a>>,slots:usize,fuel:&'b mut usize}
 impl<'a> Builder<'a,'_>{
-    fn node(&mut self,op:Op<'a>,next:Vec<usize>)->Option<usize>{*self.fuel=self.fuel.checked_sub(1)?;if self.nodes.len()>=4096{return None;}let n=self.nodes.len();self.nodes.push(Node {op,next});Some(n)}
+    fn node(&mut self,op:Op<'a>,next:Vec<usize>)->Option<usize>{if vb::charge_node(crate::span::Span::new(0,0)).is_err(){return None;}*self.fuel=self.fuel.checked_sub(1)?;if self.nodes.len()>=4096{return None;}let n=self.nodes.len();self.nodes.push(Node {op,next});Some(n)}
     fn body(&mut self,body:&'a [SirStmt],mut next:usize,loops:Option<(usize,usize)>,depth:usize)->Option<usize>{
         if depth>128{return None;}
         for s in body.iter().rev(){next=match s{
@@ -88,6 +88,7 @@ impl<'a> Contracts<'a>{
     pub(crate) fn analyze_with_readonly(p:&'a CompiledProgram,mut fuel:usize,readonly:HashSet<&'a str>)->Result<Self,Diagnostic>{
         let mut graphs=HashMap::new();
         for f in &p.funcs{
+            vb::charge_work(1,f.span)?;
             if !supported_type(&f.ret_ty)||f.locals.iter().any(|l|!supported_type(&l.ty))||f.params.iter().any(|(_,t,_)|!supported_type(t)){continue;}
             let mut b=Builder {f,nodes:Vec::new(),slots:f.locals.len(),fuel:&mut fuel};
             let end=b.node(Op::Return(None),vec![]);let entry=end.and_then(|end|b.body(&f.body,end,None,0));
@@ -98,6 +99,7 @@ impl<'a> Contracts<'a>{
     fn has_linear_type(&self,ty:&Type)->bool{
         let mut pending=vec![ty];let mut seen=HashSet::new();
         while let Some(ty)=pending.pop(){
+            if vb::charge_node(crate::span::Span::new(0,0)).is_err(){return true;}
             if ty.is_linear(){return true;}
             match ty {
                 Type::Struct(name)=>if seen.insert(name.as_str()){
@@ -112,7 +114,7 @@ impl<'a> Contracts<'a>{
         let scalar=|ty:&Type|matches!(ty,Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_));
         if g.nodes.len()>64||!scalar(&g.f.ret_ty)||g.f.params.iter().any(|(_,ty,_)|!scalar(ty)){return false;}
         let mut stmts:Vec<_>=g.f.body.iter().collect();
-        while let Some(stmt)=stmts.pop(){match stmt{
+        while let Some(stmt)=stmts.pop(){if vb::charge_node(crate::span::Span::new(0,0)).is_err(){return false;}match stmt{
             SirStmt::While {..}|SirStmt::ForRange {..}|SirStmt::TailCallSelf {..}|SirStmt::CfgGraph {..}=>return false,
             SirStmt::If {then_body,else_body,..}=>{stmts.extend(then_body);stmts.extend(else_body);}
             SirStmt::Switch {cases,default_body,..}=>{stmts.extend(default_body);for(_,body)in cases{stmts.extend(body);}}
@@ -125,7 +127,7 @@ impl<'a> Contracts<'a>{
                 Op::RangeInit(_,_,_,_)|Op::RangeTest(_,_)|Op::Step(_)|Op::Tail(_)=>return false,
                 Op::Nop|Op::Return(None)=>Vec::new(),
             };
-            while let Some(expr)=exprs.pop(){if matches!(expr,SirExpr::Call {..}){return false;}exprs.extend(crate::sir_verify::expr_children(expr));}
+            while let Some(expr)=exprs.pop(){if vb::charge_node(crate::span::Span::new(0,0)).is_err(){return false;}if matches!(expr,SirExpr::Call {..}){return false;}exprs.extend(crate::sir_verify::expr_children(expr));}
         }true
     }
     #[cfg(test)]
@@ -224,7 +226,7 @@ impl Run<'_,'_,'_>{
             }).collect()
         }).collect()
     }
-    fn spend(&mut self,f:&SirFunc,n:usize)->Result<(),Diagnostic>{*self.fuel=self.fuel.checked_sub(n).ok_or_else(||err(f,"replay work budget exceeded"))?;Ok(())}
+    fn spend(&mut self,f:&SirFunc,n:usize)->Result<(),Diagnostic>{vb::charge_work(n,f.span)?;*self.fuel=self.fuel.checked_sub(n).ok_or_else(||err(f,"replay work budget exceeded"))?;Ok(())}
     // Immutable, interned field snapshots: copies and cache keys cannot observe
     // later stores to the source local. No host address or caller slot identity
     // is used as an aggregate value identity.
@@ -466,6 +468,7 @@ impl Run<'_,'_,'_>{
         }else{caller.reachable=false;Ok(Some(Argument::default()))}
     }
     fn transfer(&mut self,g:&Graph<'_>,op:Op<'_>,state:&mut Frame,check:bool)->Result<Option<(Argument,Option<usize>)>,Diagnostic>{
+        vb::charge_nodes(1,g.f.span)?;
         let mut result=Argument::default();let mut edge=None;
         match op{
             Op::Nop=>{},Op::Eval(e)=>{let Some(a)=self.expr(g,e,state,check,0,true)?else{return Ok(None);};result=a;},
@@ -490,6 +493,7 @@ impl Run<'_,'_,'_>{
         }Ok(Some((result,edge)))
     }
     fn expr(&mut self,g:&Graph<'_>,e:&SirExpr,state:&mut Frame,check:bool,depth:usize,root:bool)->Result<Option<Argument>,Diagnostic>{
+        vb::charge_nodes(1,g.f.span)?;
         self.spend(g.f,1)?;if depth>128{return Err(err(g.f,"expression replay depth exceeded"));}
         use SirExpr::*;
         // No write speculation across sibling evaluation orders. Only root

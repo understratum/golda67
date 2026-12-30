@@ -48,8 +48,14 @@ impl<'a> AsyncSafetyWalker<'a> {
     fn enter_node(&self) -> Result<NestingGuard, Diagnostic> {
         self.budget
             .charge_ast_node()
-            .and_then(|()| self.budget.charge_ctfe_work(1))
-            .and_then(|()| self.budget.enter_nesting())
+            .map_err(|error| self.resource(error))?;
+        crate::verifier_budget::note_if_current(self.budget, 1, 0);
+        self.budget
+            .charge_ctfe_work(1)
+            .map_err(|error| self.resource(error))?;
+        crate::verifier_budget::note_if_current(self.budget, 0, 1);
+        self.budget
+            .enter_nesting()
             .map_err(|error| self.resource(error))
     }
 
@@ -59,7 +65,9 @@ impl<'a> AsyncSafetyWalker<'a> {
     fn charge_work(&self, amount: usize) -> Result<(), Diagnostic> {
         self.budget
             .charge_ctfe_work(amount)
-            .map_err(|error| self.resource(error))
+            .map_err(|error| self.resource(error))?;
+        crate::verifier_budget::note_if_current(self.budget, 0, amount);
+        Ok(())
     }
 
     fn push_slot(&self, out: &mut Vec<usize>, slot: usize) -> Result<(), Diagnostic> {
@@ -530,7 +538,11 @@ pub fn verify_async_safety_fn_with_budget(
 /// `verify_async_safety_fn_with_budget` so the budget is shared with other
 /// compiler passes.
 pub fn verify_async_safety_fn(f: &SirFunc) -> Result<(), Diagnostic> {
-    verify_async_safety_fn_with_budget(f, &InvocationBudget::new())
+    if let Some(budget) = crate::verifier_budget::current() {
+        verify_async_safety_fn_with_budget(f, &budget)
+    } else {
+        verify_async_safety_fn_with_budget(f, &InvocationBudget::new())
+    }
 }
 
 /// Verify the async/await safety contract for the whole program with one shared
@@ -555,7 +567,11 @@ pub fn verify_async_safety_with_budget(
 /// Compatibility entry point for whole-program callers.  The budgeted form
 /// above is required when this pass is composed with other invocation work.
 pub fn verify_async_safety(p: &CompiledProgram) -> Result<(), Diagnostic> {
-    verify_async_safety_with_budget(p, &InvocationBudget::new())
+    if let Some(budget) = crate::verifier_budget::current() {
+        verify_async_safety_with_budget(p, &budget)
+    } else {
+        verify_async_safety_with_budget(p, &InvocationBudget::new())
+    }
 }
 
 #[cfg(test)]

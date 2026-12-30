@@ -20,7 +20,7 @@
 //! type checkers and the definite-initialization/resource-lifetime dataflow
 //! over these same sites, the runtime helpers fail closed on join, and the
 //! remaining evidence lives in `docs/LINUX_FUTEX_V1_DESIGN.md`.
-use crate::{ast::*,diag::Diagnostic,sir_verify::{expr_children,VerificationLimits}};
+use crate::{ast::*,diag::Diagnostic,sir_verify::{expr_children,VerificationLimits},verifier_budget as vb};
 
 fn error(message:&str)->Diagnostic {
     Diagnostic::error("E0901",message,crate::span::Span::new(0,0),"scoped futex confinement is not established")
@@ -43,7 +43,7 @@ pub(crate) fn reject_optimizer_operations(p:&CompiledProgram,mut left:usize)->Re
     enum Task<'a>{Stmt(&'a SirStmt),Expr(&'a SirExpr)}
     let mut todo=Vec::new();
     let limits=VerificationLimits::default();
-    macro_rules! spend {()=>{left=left.checked_sub(1).ok_or_else(||error("scoped optimizer scan work limit exceeded"))?};}
+    macro_rules! spend {()=>{vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped optimizer scan work limit exceeded"))?};}
     macro_rules! add {($item:expr)=>{{spend!();todo.push($item);}};}
     // Every struct definition is inspected, including unused ones. Named
     // references therefore need no recursive struct-graph traversal here;
@@ -116,7 +116,7 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
         return Err(error("scoped worker parameter slots do not match their nominal types"));
     }
     for (slot,local) in f.locals.iter().enumerate() {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
         if local.qword_count!=1 || if slot==participant {local.ty!=Type::ScopedFutexParticipant}
             else {!matches!(local.ty,Type::Int(_)|Type::BitInt {..}|Type::Bool)} {
             return Err(error("scoped worker locals must be scalar and contain exactly one participant"));
@@ -131,7 +131,7 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
     let mut initialized=vec![false;f.locals.len()];
     initialized[participant]=true;initialized[index]=true;
     for stmt in &f.body {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
         match stmt {
             SirStmt::Let {slot,init:SirExpr::Int(_)|SirExpr::Bool(_)} if *slot<f.locals.len() && *slot!=participant=>
                 initialized[*slot]=true,
@@ -143,7 +143,7 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
     macro_rules! add {($task:expr)=>{{if todo.len()>=*left{return Err(error("scoped worker work limit exceeded"));}todo.push($task);}};}
     for stmt in &f.body {add!(Task::Stmt(stmt,0,0));}
     while let Some(task)=todo.pop() {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
         match task {
             Task::Expr(e,depth)=>{
                 if depth>limits.max_depth{return Err(error("scoped worker depth limit exceeded"));}
@@ -241,11 +241,11 @@ fn verify_run_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirExpr],
 fn initialized_scope_operand(f:&SirFunc,slot:usize,left:&mut usize)->Result<bool,Diagnostic> {
     if !f.locals.get(slot).is_some_and(|l|l.ty==Type::int() && l.qword_count==1) {return Ok(false);}
     for (_,ty,param_slot) in &f.params {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
         if *param_slot==slot && *ty==Type::int() {return Ok(true);}
     }
     for stmt in &f.body {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
         match stmt {
             SirStmt::Let {slot:init_slot,init:SirExpr::Int(_)|SirExpr::Bool(_)}=>{
                 if *init_slot==slot && matches!(stmt,SirStmt::Let {init:SirExpr::Int(_),..}) {return Ok(true);}
@@ -299,7 +299,7 @@ fn verify_status_slice(f:&SirFunc,arg:&SirExpr,left:&mut usize)->Result<(),Diagn
     // full-width int storage. Exhaustion is an error, never a clean result.
     let mut stmts:Vec<&SirStmt>=f.body.iter().collect();
     while let Some(s)=stmts.pop() {
-        let Some(n)=left.checked_sub(1) else{return Err(error("scoped status slice work limit exceeded"));};
+        vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Err(error("scoped status slice work limit exceeded"));};
         *left=n;
         match s {
             SirStmt::Let {slot:def_slot,init:SirExpr::StdCall {func:crate::stdlib::StdFn::SliceFromArray,args}}|
@@ -378,14 +378,14 @@ fn verify_drop_site(p:&CompiledProgram,caller:usize,args:&[SirExpr],
 fn verify_worker_target(p:&CompiledProgram,caller:usize,worker:usize,
                         limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let symbol=p.strings.get(worker).ok_or_else(||error("invalid scoped worker symbol"))?;
-    *left=left.checked_sub(symbol.len()).ok_or_else(||error("scoped worker symbol work limit exceeded"))?;
+    vb::charge_work(symbol.len(),crate::span::Span::new(0,0))?;*left=left.checked_sub(symbol.len()).ok_or_else(||error("scoped worker symbol work limit exceeded"))?;
     // Bind the string-table symbol to exactly one function in this snapshot.
     // All transformations must preserve/remap it and final verification must
     // repeat the check. This helper by itself is not an authorization receipt.
     let mut target=None;
     for (idx,other) in p.funcs.iter().enumerate() {
         let work=1usize.saturating_add(other.name.len().min(symbol.len()));
-        *left=left.checked_sub(work).ok_or_else(||error("scoped run work limit exceeded"))?;
+        vb::charge_work(work,crate::span::Span::new(0,0))?;*left=left.checked_sub(work).ok_or_else(||error("scoped run work limit exceeded"))?;
         if other.name==*symbol {
             if target.is_some() {return Err(error("ambiguous scoped worker name"));}
             target=Some((idx,other));
@@ -405,7 +405,7 @@ fn verify_worker_target(p:&CompiledProgram,caller:usize,worker:usize,
 fn reject_nested_capability(ty:&Type,allow_participant:bool,allow_owner:bool,limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let mut todo=vec![(ty,0usize)];
     while let Some((ty,depth))=todo.pop() {
-        *left=left.checked_sub(1).ok_or_else(||error("scoped metadata work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error("scoped metadata work limit exceeded"))?;
         if depth>limits.max_depth {return Err(error("scoped metadata depth limit exceeded"));}
         match ty {
             Type::ScopedFutexWord if depth!=0 || !allow_owner=>
@@ -426,6 +426,7 @@ fn reject_nested_capability(ty:&Type,allow_participant:bool,allow_owner:bool,lim
 /// confinement, optimization preservation or cleanup. No caller may use a
 /// successful result to bypass the unconditional SIR and optimizer fences.
 pub(crate) fn candidate_preflight(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Diagnostic>{
+    vb::set_pass("scope_confinement");
     verify_with_mode(p,limits,true)
 }
 
@@ -435,6 +436,7 @@ pub(crate) fn candidate_preflight(p:&CompiledProgram,limits:VerificationLimits)-
 /// reserved metadata exists and from the structural verifier at the first
 /// scoped operation, so operation-only SIR receives the same receipt.
 pub(crate) fn verify(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Diagnostic>{
+    vb::set_pass("scope_confinement");
     verify_with_mode(p,limits,false)
 }
 
@@ -445,13 +447,13 @@ pub(crate) fn verify(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Di
 /// atomic access. This does not prove the site is reachable, that a scope
 /// runs successfully, or that no optimizer later rewrites the symbol; final
 /// verification repeats this binding after every transformation.
-fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::HashSet<usize> {
+fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->Result<std::collections::HashSet<usize>,Diagnostic> {
     let mut bound=std::collections::HashSet::new();
     let mut stmts:Vec<&SirStmt>=Vec::new();
     let mut exprs:Vec<&SirExpr>=Vec::new();
     for f in &p.funcs {for s in &f.body {stmts.push(s);}}
     while let Some(s)=stmts.pop() {
-        let Some(n)=left.checked_sub(1) else{return bound;};
+        vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Ok(bound);};
         left=n;
         match s {
             SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>exprs.push(init),
@@ -472,7 +474,7 @@ fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::H
         }
     }
     while let Some(e)=exprs.pop() {
-        let Some(n)=left.checked_sub(1) else{return bound;};
+        vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Ok(bound);};
         left=n;
         if let SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker}|crate::stdlib::StdFn::ScopedRun {worker},..}=e {
             // An unresolvable symbol binds nothing here; the site check
@@ -485,7 +487,7 @@ fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::H
         }
         for child in expr_children(e) {exprs.push(child);}
     }
-    bound
+    Ok(bound)
 }
 
 fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)->Result<(),Diagnostic>{
@@ -508,12 +510,12 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         // charged to the same global budget as the traversal.
         for (idx,f) in p.funcs.iter().enumerate() {
             let work=f.name.len().checked_add(1).ok_or_else(||error("scoped call directory work limit exceeded"))?;
-            left=left.checked_sub(work).ok_or_else(||error("scoped call directory work limit exceeded"))?;
+            vb::charge_work(work,crate::span::Span::new(0,0))?;left=left.checked_sub(work).ok_or_else(||error("scoped call directory work limit exceeded"))?;
             if directory.insert(f.name.as_str(),idx).is_some() {return Err(error("ambiguous scoped program function name"));}
         }
         // Inspect all declared field types, even of unused structs. Named
         // references need no graph walk because every declaration is checked.
-        left=left.checked_sub(p.structs.len()).ok_or_else(||error("scoped metadata work limit exceeded"))?;
+        vb::charge_work(p.structs.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(p.structs.len()).ok_or_else(||error("scoped metadata work limit exceeded"))?;
         for structure in &p.structs {for (_,ty) in &structure.fields {
             reject_nested_capability(ty,false,false,limits,&mut left)?;
         }}
@@ -525,13 +527,13 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         // each with max_nodes parameters to consume quadratic work, even when
         // no body task is ever queued. This budget covers both strict and
         // candidate modes; downstream checks may conservatively charge again.
-        left=left.checked_sub(1).and_then(|n|n.checked_sub(f.params.len()))
+        vb::charge_work(f.params.len(),crate::span::Span::new(0,0))?;vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).and_then(|n|n.checked_sub(f.params.len()))
             .ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
         if f.is_async {return Err(error("async functions are not confined with scoped futex capabilities"));}
         let is_worker=f.params.iter().any(|(_,ty,_)|*ty==Type::ScopedFutexParticipant);
         if is_worker {
             verify_worker(f,limits,&mut left)?;
-            left=left.checked_sub(f.name.len()).ok_or_else(||error("scoped worker name work limit exceeded"))?;
+            vb::charge_work(f.name.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(f.name.len()).ok_or_else(||error("scoped worker name work limit exceeded"))?;
             if candidate {scoped_effect[idx]=true;}
             worker_names.insert(f.name.as_str());worker_indices.insert(idx);
         }
@@ -552,10 +554,10 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         }
         for s in &f.body {add!(Task::Stmt(s));}
     }
-    let bound_workers=collect_bound_workers(p,left);
+    let bound_workers=collect_bound_workers(p,left)?;
     while let Some((task,idx))=todo.pop(){
         current=idx;
-        left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
+        vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
         match task {
             Task::Expr(e)=>{
                 match e {
@@ -570,12 +572,12 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                     _=>{},
                 }
                 if let SirExpr::Call {func_name,..}=e {
-                    left=left.checked_sub(func_name.len()).ok_or_else(||error("scoped call name work limit exceeded"))?;
+                    vb::charge_work(func_name.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(func_name.len()).ok_or_else(||error("scoped call name work limit exceeded"))?;
                     if worker_names.contains(func_name.as_str()) {
                         return Err(error("a scoped worker cannot be called by ordinary SIR"));
                     }
                     if candidate {
-                        left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+                        vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
                         let callee=*directory.get(func_name.as_str()).ok_or_else(||error("unknown scoped program callee"))?;
                         callers[callee].push(current);
                     }
@@ -643,12 +645,12 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                 SirStmt::Switch {scrut,cases,default_body}=>{
                     add!(Task::Expr(scrut));for s in default_body{add!(Task::Stmt(s));}
                     for (_,body) in cases {
-                        left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
+                        vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
                         for s in body{add!(Task::Stmt(s));}
                     }
                 }
                 SirStmt::CfgGraph {blocks,..}=>for b in blocks {
-                    left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
+                    vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
                     add!(Task::Term(&b.term));for s in &b.stmts{add!(Task::Stmt(s));}
                 },
                 SirStmt::TailCallSelf {args}=>for e in args{add!(Task::Expr(e));},
@@ -665,10 +667,10 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         let mut queue=std::collections::VecDeque::new();
         for (idx,effect) in scoped_effect.iter().enumerate() {if *effect {queue.push_back(idx);}}
         while let Some(idx)=queue.pop_front() {
-            left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+            vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
             if p.funcs[idx].is_pure {return Err(error("scoped effect cannot have pure function metadata"));}
             for &caller in &callers[idx] {
-                left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+                vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
                 if !scoped_effect[caller] {scoped_effect[caller]=true;queue.push_back(caller);}
             }
         }

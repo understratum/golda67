@@ -102,6 +102,25 @@ impl VerifiedRevision {
         call_edges.dedup();
         Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats,call_edges})})
     }
+    /// Budgeted construction counterpart.  Verification uses the caller's
+    /// sticky invocation budget.  The Arc allocation/publication itself is an
+    /// explicit residual: no allocator-header or deep-payload size is guessed.
+    pub fn new_with_budget(
+        program:CompiledProgram,
+        budget:&crate::input_budgets::InvocationBudget,
+    )->Result<Self,Diagnostic> {
+        let mut edges=Vec::new();
+        let stats=sir_verify::verify_structural_with_budget(
+            &program,
+            sir_verify::VerificationLimits::default(),
+            budget,
+            &mut edges,
+        )?;
+        let mut call_edges:Vec<(String,String)>=edges.into_iter().map(|(caller,callee)|(caller.to_string(),callee.to_string())).collect();
+        call_edges.sort();
+        call_edges.dedup();
+        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats,call_edges})})
+    }
     pub fn program(&self)->&CompiledProgram { &self.inner.program }
     /// Dependency record of this immutable revision: sorted, unique `(caller, callee)`
     /// user-call edges. Stale or foreign revisions cannot change it (no mutable API).
@@ -184,6 +203,25 @@ impl EditTransaction {
     pub fn commit(self)->Result<VerifiedRevision,Diagnostic> {
         match self.candidate {
             Some(candidate)=>VerifiedRevision::new(candidate),
+            None=>Ok(self.baseline),
+        }
+    }
+    /// Budgeted counterpart of `commit`.  The candidate is verified with the
+    /// caller's shared sticky budget before publication.  An untouched
+    /// transaction still returns the identical baseline revision.  Arc
+    /// publication remains an explicit, uncharged residual; no header size or
+    /// deep-payload formula is invented here.
+    pub fn commit_with_budget(
+        self,
+        budget:&crate::input_budgets::InvocationBudget,
+    )->Result<VerifiedRevision,Diagnostic> {
+        let span=self.baseline.program().funcs.first().map(|f|f.span)
+            .unwrap_or_default();
+        if let Err(error)=budget.ensure_ok() {
+            return Err(budget.resource_diagnostic(span,&error));
+        }
+        match self.candidate {
+            Some(candidate)=>VerifiedRevision::new_with_budget(candidate,budget),
             None=>Ok(self.baseline),
         }
     }

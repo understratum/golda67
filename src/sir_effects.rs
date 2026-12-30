@@ -1,7 +1,7 @@
 //! Body-derived transitive may-write summaries and bounded parameter snapshot
 //! plans. Neither is a purity/termination or byte-validity proof.
 //! No frontend `is_pure` bit or cross-revision cache is trusted.
-use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn,verifier_budget as vb};
 use std::collections::{HashMap,HashSet,VecDeque};
 use crate::sir_param_contracts::Contract;
 pub(crate) struct Summary { pub may_write:bool,pub may_allocate:bool, pub contract:Option<Contract> }
@@ -54,6 +54,7 @@ fn intrinsic_may_allocate(func:StdFn)->bool {
 fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<(),Diagnostic>{
     let mut queue:VecDeque<_>=writes.iter().enumerate().filter_map(|(i,&w)|w.then_some(i)).collect();
     while let Some(callee)=queue.pop_front(){for &caller in &callers[callee]{
+        vb::charge_work(1,crate::span::Span::new(0,0))?;
         fuel=fuel.checked_sub(1).ok_or_else(||error("summary edge-work budget exceeded"))?;
         if !writes[caller]{writes[caller]=true;queue.push_back(caller);}
     }}Ok(())
@@ -70,6 +71,7 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
     for (fi,f) in p.funcs.iter().enumerate(){
         let mut stmts:Vec<_>=f.body.iter().collect();let mut exprs=Vec::new();
         while let Some(s)=stmts.pop(){
+            vb::charge_node(crate::span::Span::new(0,0))?;
             fuel=fuel.checked_sub(1).ok_or_else(||error("summary traversal budget exceeded"))?;
             match s {
                 SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
@@ -90,6 +92,7 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
             }
         }
         while let Some(e)=exprs.pop(){
+            vb::charge_node(crate::span::Span::new(0,0))?;
             fuel=fuel.checked_sub(1).ok_or_else(||error("summary traversal budget exceeded"))?;
             match e {
                 SirExpr::Call {func_name,..}=>{
@@ -104,9 +107,13 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
     }
     propagate(&mut writes,&callers,max_work)?;propagate(&mut allocations,&callers,max_work)?;propagate(&mut nested_writes,&callers,max_work)?;
     let readonly=p.funcs.iter().zip(&nested_writes).zip(&allocations).filter_map(|((f,may_write),may_allocate)|(!*may_write&&!*may_allocate).then_some(f.name.as_str())).collect();
+    vb::set_pass("parameter_contracts");
     let mut contracts=crate::sir_param_contracts::analyze(p,max_work,&callers)?;
+    vb::set_pass("effects");
     let functions=p.funcs.iter().zip(writes).zip(allocations).map(|((f,may_write),may_allocate)|(f.name.as_str(),Summary {may_write,may_allocate,contract:contracts.remove(f.name.as_str())})).collect();
+    vb::set_pass("memory_contracts");
     let memory=crate::sir_memory_contracts::Contracts::analyze_with_readonly(p,max_work,readonly)?;
+    vb::set_pass("effects");
     Ok(Summaries {functions,memory})
 }
 
@@ -140,9 +147,10 @@ fn intrinsic_restricted_pure(func: StdFn) -> bool {
     )
 }
 
-fn collect_declared_slots(statements: &[SirStmt], slots: &mut HashSet<usize>) {
+fn collect_declared_slots(statements: &[SirStmt], slots: &mut HashSet<usize>) -> Result<(),Diagnostic> {
     let mut pending: Vec<&SirStmt> = statements.iter().collect();
     while let Some(statement) = pending.pop() {
+        vb::charge_node(crate::span::Span::new(0,0))?;
         match statement {
             SirStmt::Let { slot, .. } => { slots.insert(*slot); }
             SirStmt::If { then_body, else_body, .. } => {
@@ -167,6 +175,7 @@ fn collect_declared_slots(statements: &[SirStmt], slots: &mut HashSet<usize>) {
             SirStmt::SimdVecLoop { .. } | SirStmt::Prefetch { .. } => {}
         }
     }
+    Ok(())
 }
 
 struct ParallelAnalysis<'a> {
@@ -182,21 +191,22 @@ struct ParallelAnalysis<'a> {
 }
 
 impl<'a> ParallelAnalysis<'a> {
-    fn new(program: &'a CompiledProgram, effects: Vec<bool>, fuel: usize) -> Self {
+    fn new(program: &'a CompiledProgram, effects: Vec<bool>, fuel: usize) -> Result<Self,Diagnostic> {
         let directory = program.funcs.iter().enumerate()
             .map(|(index, function)| (function.name.as_str(), index)).collect();
         let callers = vec![Vec::new(); program.funcs.len()];
-        let let_slots = program.funcs.iter().map(|function| {
+        let mut let_slots = Vec::with_capacity(program.funcs.len());
+        for function in &program.funcs {
             let mut slots = HashSet::new();
-            collect_declared_slots(&function.body, &mut slots);
-            slots
-        }).collect();
+            collect_declared_slots(&function.body, &mut slots)?;
+            let_slots.push(slots);
+        }
         let parameter_slots = program.funcs.iter().map(|function| {
             function.params.iter().map(|(_, _, slot)| *slot).collect()
         }).collect();
         let structs = program.structs.iter().map(|definition| (definition.name.as_str(), definition)).collect();
         let enums = program.enums.iter().map(|definition| definition.name.as_str()).collect();
-        Self { program, directory, effects, callers, let_slots, parameter_slots, structs, enums, fuel }
+        Ok(Self { program, directory, effects, callers, let_slots, parameter_slots, structs, enums, fuel })
     }
 
     fn plain_type(&self, ty: &Type, depth: usize) -> bool {
@@ -286,6 +296,7 @@ fn parallel_tick(analysis: &mut ParallelAnalysis<'_>, span: crate::span::Span, d
     if depth > 256 || analysis.fuel == 0 {
         return Err(parallel_error(span, "purity analysis work/depth limit exceeded"));
     }
+    vb::charge_node(span)?;
     analysis.fuel -= 1;
     Ok(())
 }
@@ -426,7 +437,7 @@ fn summary_stmts(
 
 fn compute_parallel_effects(program: &CompiledProgram, max_work: usize) -> Result<Vec<bool>, Diagnostic> {
     let funcs = &program.funcs;
-    let mut analysis = ParallelAnalysis::new(program, vec![false; funcs.len()], max_work);
+    let mut analysis = ParallelAnalysis::new(program, vec![false; funcs.len()], max_work)?;
     for function_index in 0..funcs.len() {
         let effect = summary_stmts(funcs, &mut analysis, function_index, &funcs[function_index].body, 0)?;
         analysis.effects[function_index] = effect;
@@ -633,7 +644,7 @@ fn check_parallel_stmts(
         match statement {
             SirStmt::ForRange { start, end, body, is_parallel: true, .. } => {
                 let mut locals = HashSet::new();
-                collect_declared_slots(body, &mut locals);
+                collect_declared_slots(body, &mut locals)?;
                 check_worker_stmts(funcs, analysis, function_index, body, &locals, depth + 1)?;
                 check_parallel_expr(funcs, analysis, function_index, start, depth + 1)?;
                 check_parallel_expr(funcs, analysis, function_index, end, depth + 1)?;
@@ -699,7 +710,7 @@ fn check_parallel_stmts(
 /// contracts, not worker-body effects.
 pub(crate) fn verify_parallel_purity(program: &CompiledProgram, max_work: usize) -> Result<(), Diagnostic> {
     let effects = compute_parallel_effects(program, max_work)?;
-    let mut analysis = ParallelAnalysis::new(program, effects, max_work);
+    let mut analysis = ParallelAnalysis::new(program, effects, max_work)?;
     let funcs = &program.funcs;
     for function_index in 0..funcs.len() {
         check_parallel_stmts(funcs, &mut analysis, function_index, &funcs[function_index].body, 0)?;
