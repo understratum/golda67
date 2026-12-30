@@ -211,6 +211,15 @@ fn verify_target(p: &CompiledProgram, t: TargetOs) -> Result<(), golda::diag::Di
     golda::sir_verify::verify_target(p, t)
 }
 
+/// Program with no locals, for the cross-target gate test (the member gate runs first).
+fn bare(body: Vec<SirStmt>) -> CompiledProgram {
+    let mut p = golda::compile_to_sir_with_tier("fn main() -> int {\n    return 0\n}\n", OptTier::O0)
+        .expect("base program compiles");
+    p.funcs[0].locals = Vec::new();
+    p.funcs[0].body = body;
+    p
+}
+
 fn main_with(func: StdFn, args: Vec<SirExpr>) -> CompiledProgram {
     program(vec![call(func, args)])
 }
@@ -289,14 +298,54 @@ fn writer_with_immutable_operand0_is_rejected() {
         args[0] = SirExpr::Var(RO);
         let e = verify(&main_with(*func, args)).expect_err(&format!("{name}: immutable operand 0 must be rejected"));
         assert_eq!(e.code, "E0901", "{name}: {}", e.title);
-        assert!(e.title.contains("write through an immutable slice"), "{name}: {}", e.title);
+        // sir_types.rs rejects an immutable operand 0 for some writers first (host output buffer
+        // requires a checked mutable u8 slice); the rest reach the writes_operand0 rule in sir_verify.rs.
+        assert!(
+            e.title.contains("write through an immutable slice") || e.title.contains("requires a checked mutable u8 slice"),
+            "{name}: {}",
+            e.title
+        );
     }
 }
 
+const IMMUTABLE_OUTPUT_EXEMPT: &[&str] = &[
+    "HostCapget",
+    "HostClockRead",
+    "HostClockRes",
+    "HostEpollPwait",
+    "HostEpollPwait2",
+    "HostEpollWait",
+    "HostFstat",
+    "HostFstatat",
+    "HostFstatfs",
+    "HostGetrandom",
+    "HostGroups",
+    "HostLstat",
+    "HostRead",
+    "HostReadDir",
+    "HostReadlink",
+    "HostResIds",
+    "HostRlimit",
+    "HostRusage",
+    "HostSchedGetattr",
+    "HostSchedGetparam",
+    "HostSchedRrGetInterval",
+    "HostSocketLocal",
+    "HostSocketPeer",
+    "HostSocketRecv",
+    "HostSocketRecvFrom",
+    "HostSocketSendTo",
+    "HostStatfs",
+    "HostStatx",
+    "HostTimerfdGettime",
+];
+
 #[test]
-fn immutable_output_buffers_at_other_positions_are_recorded() {
-    // Recorded, not claimed as correct: writes_operand0 does not cover operands 1..n, and the existing
-    // `accepts` check ignores mutability. The verdict is printed so the gate log holds it.
+fn immutable_output_buffers_at_other_positions_follow_sir_types() {
+    // Pinned to src/sir_types.rs (the `!matches!(func, ..)` exemption list on the bulk-I/O arm):
+    // an immutable u8 slice at operand 1..n is accepted for the exempt members and rejected with
+    // E0901 "host bulk I/O requires a checked u8 slice with matching mutability" for the others.
+    // writes_operand0 covers operand 0 only; this is the existing rule for the other positions.
     for &(name, func) in MEMBERS {
         let schema = func.group_schema().expect("schema");
         for pos in 1..schema.operands.len() {
@@ -305,11 +354,13 @@ fn immutable_output_buffers_at_other_positions_are_recorded() {
             }
             let mut args = right_args(schema.operands);
             args[pos] = SirExpr::Var(RO);
+            let exempt = IMMUTABLE_OUTPUT_EXEMPT.contains(&name);
             match verify(&main_with(func, args)) {
-                Ok(()) => eprintln!("IMMUTABLE_OUTPUT_VERDICT {name} operand {}: accepted", pos + 1),
+                Ok(()) => assert!(exempt, "{name} operand {} accepted an immutable slice but is not exempt", pos + 1),
                 Err(e) => {
-                    eprintln!("IMMUTABLE_OUTPUT_VERDICT {name} operand {}: code={} title={}", pos + 1, e.code, e.title);
+                    assert!(!exempt, "{name} operand {} rejected but is exempt: {}", pos + 1, e.title);
                     assert_eq!(e.code, "E0901", "{name}/{}: {}", pos + 1, e.title);
+                    assert!(e.title.contains("host bulk I/O requires a checked u8 slice"), "{name}/{}: {}", pos + 1, e.title);
                 }
             }
         }
@@ -318,13 +369,16 @@ fn immutable_output_buffers_at_other_positions_are_recorded() {
 
 #[test]
 fn cross_target_members_are_rejected_by_name() {
+    // Literal operands: the member gate runs before the page-ABI check on the cross path.
     for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         for &(name, func) in MEMBERS {
             let schema = func.group_schema().expect("group member");
-            let p = main_with(func, right_args(schema.operands));
-            let e = verify_target(&p, target).expect_err(&format!("{name} on {target:?} must be E0902"));
+            let args: Vec<SirExpr> = schema.operands.iter().map(|_| SirExpr::Int(1)).collect();
+            let body = vec![call(func, args), SirStmt::Return(Some(SirExpr::Int(0)))];
+            let e = verify_target(&bare(body), target).expect_err(&format!("{name} on {target:?} must be E0902"));
             assert_eq!(e.code, "E0902", "{name} on {target:?}: {}", e.title);
-            assert!(e.title.contains("group member"), "{name} on {target:?}: {}", e.title);
+            assert!(e.title.contains("is not implemented"), "{name} on {target:?}: {}", e.title);
+            assert!(e.title.contains(name), "{name} on {target:?}: {}", e.title);
         }
     }
 }

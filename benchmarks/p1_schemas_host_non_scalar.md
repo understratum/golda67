@@ -23,15 +23,22 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
 - `pure`: `!writes_operand0 && is_pure()` (source: the blocklist in src/stdlib.rs `is_pure`).
 
 ## Verifier effect
-- Operand kinds and arity: the existing `accepts` check and the arity check. `accepts` treats
-  `ByteSlice` as accepting any `Slice`/`Fat`, mutability not checked.
-- New rule (sir_verify.rs, existing rule for `writes_operand0`): an immutable `Slice` local at operand 0
-  of the eight writers is rejected with E0901 `write through an immutable slice`. Before this slice the
-  same call was accepted. Verdict change for those programs only; no existing test or stdlib wrapper
-  passes an immutable slice to these members (checked by grep of tests/ and src/).
+- Operand kinds and arity: existing checks (`sir_types.rs` bulk-I/O arm, `accepts` in `sir_verify.rs`,
+  arity check). `accepts` treats `ByteSlice` as any `Slice`/`Fat` and does not check mutability.
+- Operand 0 of the eight writers: new rule in `sir_verify.rs` (existing `writes_operand0` check). An
+  immutable slice is rejected with E0901 `write through an immutable slice`. Operand 0 of the other
+  members is `Int` or `Str`, so this rule does not apply to them.
+- Operands 1..n, immutable slice at a mutable-buffer position: the existing rule in `sir_types.rs`
+  (bulk-I/O arm, `!matches!(func, ...)` exemption list) decides. 29 members are exempt and accept an
+  immutable u8 slice (for example `HostRead`, `HostFstat`, `HostSocketRecv`); the other ByteSlice
+  output members reject it with E0901 `host bulk I/O requires a checked u8 slice with matching
+  mutability`. Pinned in tests/host_non_scalar_schema_tests.rs
+  (`immutable_output_buffers_at_other_positions_follow_sir_types`); the exempt list is copied from
+  src/sir_types.rs.
 - Cross targets: the member gate rejects each member by name, E0902 `... is not implemented (group
-  member)`. Before this slice the same programs were rejected with E0902 `unsupported SIR expression`.
-  The code is unchanged; the title is different.
+  member)`, with literal operands and no locals (`bare()`, as in tests/buf_mapped_schema_tests.rs).
+  Before this slice the same programs were rejected with E0902 `unsupported SIR expression`. The code
+  is unchanged; the title is different.
 
 ## Recorded findings (not corrected, not claimed as correct)
 1. `pure` is true for four members because `is_pure()` marks them pure: `HostSocketLocal` and
@@ -39,9 +46,10 @@ slice (#256, 109 members) was one short. Not corrected in place; recorded here.
    `HostUtimensat` act on OS state. `writes_operand0` does not cover operands 1..n, so the flag is
    true by formula. The verifier does not read `pure`; only the schema test does. Pinned as recorded
    in tests/host_non_scalar_schema_tests.rs (`recorded_pure_flags_are_the_is_pure_table`).
-2. Immutable output buffers at operands 1..n (for example `HostFstat` with an immutable slice at
-   operand 2) are accepted by the existing `accepts` check. The rule above covers operand 0 only. The
-   verdict is printed (`IMMUTABLE_OUTPUT_VERDICT`) and pinned as accept or E0901.
+2. Writers that are not in the exempt list reject an immutable slice at operand 0 and at other
+   output positions with the sir_types.rs message. Non-writers with an output buffer at operand 1..n
+   (the exempt members) accept an immutable slice; that is the existing contract and is pinned, not
+   corrected.
 3. `intrinsic_contracts.rs` test `purity_is_false_exactly_for_mutating_members` lists the members that
    may write their first operand. The eight writers are added to that list (it is the design decision
    the test pins, not a new behaviour).
