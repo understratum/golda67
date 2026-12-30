@@ -2115,8 +2115,9 @@ fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Opti
 
 /// Phase 2 for whole_prog inlining: replay recorded events in
 /// order, gating each through the `inline_expansion` witness
-/// (structural hard-deny at any policy). First deny rolls the
-/// statement back to the last admitted event.
+/// (common policy gate, slice 3: Certified fail-closed, Legacy
+/// admit-with-record). First reject rolls the statement back to
+/// the last admitted event.
 #[allow(clippy::too_many_arguments)]
 fn wp_path_clone(ac: &mut WpAccounting<'_>, path: &[WpStep]) -> Result<Vec<WpStep>, BudgetError> {
     ac.charge_path_clone(path)?;
@@ -5922,12 +5923,16 @@ mod r24_budget_tests {
         let mut legacy = s15_denial_fixture();
         let original_body = legacy.funcs[0].body.clone();
         let mut legacy_report = SuperoptReport::default();
+        // Slice 3: denial rejects under Certified (fail-closed);
+        // Legacy would admit-with-record and change the body.
+        legacy_report.p7_policy = crate::trust::Policy::Certified;
         run_whole_program_opt(&mut legacy, &mut legacy_report);
         assert_eq!(legacy.funcs[0].body, original_body);
         assert_eq!(legacy_report.whole_prog_inlined, 0);
 
         let mut budgeted = s15_denial_fixture();
         let mut budgeted_report = SuperoptReport::default();
+        budgeted_report.p7_policy = crate::trust::Policy::Certified;
         let success_budget = InvocationBudget::new();
         run_whole_program_opt_with_budget(&mut budgeted, &mut budgeted_report, &success_budget)
             .unwrap();
@@ -5938,6 +5943,7 @@ mod r24_budget_tests {
         );
 
         let mut initial_report = SuperoptReport::default();
+        initial_report.p7_policy = crate::trust::Policy::Certified;
         initial_report.notes.push("preserve S15 note".into());
         assert_actual_work_boundary_rollback(s15_denial_fixture, initial_report, false);
     }
@@ -6501,13 +6507,13 @@ mod r24_budget_tests {
     }
 
     #[test]
-    fn r24_3_cfg_terminator_residual_matches_legacy_and_is_budgeted() {
+    fn r24_3_cfg_terminator_gated_matches_legacy_and_is_budgeted() {
         let (program, report) = assert_differential(cfg_terminator_fixture);
         assert!(report.whole_prog_inlined > 0);
-        assert_eq!(
-            report.p7_admitted, 0,
-            "CFG terms retain the documented residual"
-        );
+        // Slice 3 (finding 8): CFG terminators go through the
+        // common gate — every inline is an admission (was: ungated
+        // residual, p7_admitted stayed 0).
+        assert_eq!(report.p7_admitted, report.whole_prog_inlined);
         assert!(program.funcs.iter().any(|func| func.name == "main"));
         assert_transaction_boundaries(cfg_terminator_fixture);
     }
