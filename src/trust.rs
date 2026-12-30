@@ -1226,6 +1226,132 @@ pub fn validate_translation_capsule_with_policy(
     }
 }
 
+/// Budgeted counterpart of [`validate_translation_capsule_with_policy`].
+///
+/// The two owned witness programs use the existing measured deep-clone walk:
+/// each clone charges its traversal and one logical allocation bound before
+/// the ordinary value clone.  The legacy capsule checker then runs under the
+/// same thread-local verifier guard, so its existing structural passes charge
+/// the caller's invocation rather than silently starting a fresh allowance.
+///
+/// `PreparedProgram` preparation, witness metadata, and execution scratch are
+/// deliberately not assigned a synthetic charge here.  In particular, fuel
+/// records describe execution only and do not measure those allocations.
+pub fn validate_translation_capsule_with_policy_with_budget(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+    budget: &crate::input_budgets::InvocationBudget,
+) -> Result<usize, crate::diag::Diagnostic> {
+    let _guard = crate::verifier_budget::Guard::new(budget);
+    let span = unoptimized
+        .funcs
+        .first()
+        .map(|function| function.span)
+        .unwrap_or_else(|| crate::span::Span::new(0, 0));
+    let witness = (|| -> Result<FunctionCapsuleWitness, crate::diag::Diagnostic> {
+        let baseline = unoptimized
+            .clone_with_budget(budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))?;
+        let candidate = optimized
+            .clone_with_budget(budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))?;
+        Ok(FunctionCapsuleWitness {
+            baseline,
+            candidate,
+            function: "main".to_string(),
+            cases: vec![CapsuleCase {
+                arguments: Vec::new(),
+                fuel: 50_000,
+            }],
+        })
+    })();
+    let witness = match witness {
+        Ok(witness) => witness,
+        Err(error) => return Err(error),
+    };
+
+    let verdict = check_function_capsule(&witness);
+    // A verifier resource failure is returned as E0905, never hidden behind
+    // the capsule checker's InvalidSir denial or the legacy E0904 mapping.
+    if let Err(error) = budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span, &error));
+    }
+    let _ = admit_capsule(&verdict, policy, report);
+    use CapsuleDeny as CD;
+    let result = match &verdict {
+        CapsuleVerdict::Accept { agreed } => Ok(*agreed),
+        CapsuleVerdict::Deny(deny) => match deny {
+            CD::CaseInconclusive { .. } | CD::NoCases => {
+                if policy.is_certified() {
+                    Err(crate::diag::Diagnostic::error(
+                        "E0904",
+                        "bounded capsule translation inconclusive under certified policy (fuel/unsupported/engine prepare); refusing to admit optimized output",
+                        crate::span::Span::new(0, 0),
+                        "optimizer changed the scalar reference result",
+                    )
+                    .with_fix("report the source and compile with -O0 until the optimizer bug is fixed"))
+                } else {
+                    Ok(0)
+                }
+            }
+            CD::CaseMismatch { case } => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "bounded capsule translation mismatch on case {case}: optimized output disagrees with baseline"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::EngineDisagreement { case } => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "oracle engine disagreement on case {case} (tree oracle vs bytecode VM); refusing optimized output"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::SignatureMismatch => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: baseline/candidate signature mismatch",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::UnknownFunction => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: `main` not found in baseline or candidate",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::InvalidSir(code) => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "bounded capsule: invalid SIR in baseline or candidate ({code})"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::InvalidRegion | CD::RegionNotClosed => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: invalid region witness (function capsule expected)",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+        },
+    };
+    if let Err(error) = budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span, &error));
+    }
+    result
+}
+
 /// Exhaustive 8-bit (`u8`) Formal Verification of Peephole / Closed-Form / Magic-Multiplier Identities!
 pub fn prove_peephole_identities_exhaustive() -> Result<usize, String> {
     let mut proven_cases = 0usize;
