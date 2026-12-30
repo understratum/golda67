@@ -5,8 +5,22 @@ use golda::input_budgets::{BudgetErrorKind,InvocationBudget,InvocationBudgetLimi
 fn source()->CompiledProgram {
     golda::compile_to_sir_with_tier("pure fn f(x: int) -> int { return x }\npure fn g(y: int) -> int { return y }\nfn main() -> int { return f(0) + g(0) }",OptTier::O0).unwrap()
 }
+static NEXT_REVISION_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn revision_cpu() -> golda::cpu::CpuFeatures {
+    use std::sync::atomic::Ordering;
+    let id=NEXT_REVISION_CACHE_ID.fetch_add(1,Ordering::Relaxed);
+    let mut cpu=golda::cpu::CpuFeatures::baseline();
+    // Every boundary run is cold, while the fixed-width identity keeps the
+    // retained CPU strings the same size for exact allocation comparisons.
+    let mut profile=String::with_capacity(32);
+    profile.push_str(&format!("revision-{id:016x}"));
+    cpu.profile_name=profile;
+    cpu
+}
+
 fn budgeted(base:&VerifiedRevision,tier:OptTier,budget:&InvocationBudget)->Result<(VerifiedRevision,SuperoptReport),golda::diag::Diagnostic> {
-    golda::tiers::optimize_revision_with_tier_with_budget(base,tier,&golda::cpu::CpuFeatures::baseline(),None,budget)
+    golda::tiers::optimize_revision_with_tier_with_budget(base,tier,&revision_cpu(),None,budget)
 }
 #[test]
 fn equal_content_is_not_equal_revision_and_handles_are_nominal_and_owner_bound() {
