@@ -914,6 +914,36 @@ pub(crate) const BUF_MAPPED_FAMILIES: &[&str] = &[
     "AdvisePages", "Msync", "Mincore", "Mlock", "Munlock", "Mlock2",
 ];
 
+
+/// Members of the Host scalar slice (P1 Host slice): every Host member whose operands are only
+/// `Int`/`Str` and whose result is `Int`/`Str`, in `ALL` order. Read by the cfg(test) coverage tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const HOST_SCALAR_FAMILIES: &[&str] = &[
+    "HostCreateNew", "HostRenameNew", "HostEnvCount", "HostEnvAt", "HostArgCount", "HostArgAt",
+    "HostOpen", "HostReadByte", "HostWriteByte", "HostClose", "HostSignal", "HostPollOne",
+    "HostSocketOpen", "HostSocketOpen6", "HostSocketError", "HostSocketDisconnect",
+    "HostSocketConnect", "HostSocketBind", "HostSocketConnect6", "HostSocketMulticast",
+    "HostSocketBind6", "HostSocketListen", "HostSocketShutdown", "HostSocketNonblocking",
+    "HostSocketAccept", "HostSocketPair", "HostXattrRemove", "HostXattrPathRemove",
+    "HostXattrLpathRemove", "HostInotifyOpen", "HostInotifyAdd", "HostInotifyRemove",
+    "HostTimerfdCreate", "HostTimerfdSettime", "HostEpollOpen", "HostEpollCtl", "HostMemfdCreate",
+    "HostFdDup3", "HostFdPipe", "HostFdDup", "HostFdSync", "HostFdDataSync", "HostMemfdGetSeals",
+    "HostMemfdAddSeal", "HostEventfdOpen", "HostPidfdOpen", "HostPidfdSendSignal",
+    "HostSocketOption", "HostSocketTimeout", "HostSocketMulticastInterface", "HostSocketIpOption",
+    "HostChmod", "HostMkdir", "HostRemove", "HostRename", "HostOpenDir", "HostSymlink",
+    "HostLinkat", "HostGetpriority", "HostIoprioGet", "HostSchedGetscheduler",
+    "HostSchedGetPriorityMin", "HostSchedGetPriorityMax", "HostSigsuspend", "HostSigtimedwait",
+    "HostSigqueue", "HostTgSigqueue", "HostSignalfd", "HostTgkill", "HostSchedYield",
+    "HostSchedSetparam", "HostSchedSetscheduler", "HostSchedSetaffinity", "HostFallocate",
+    "HostFadvise64", "HostSyncFileRange", "HostSyncfs", "HostFlock", "HostSendfile",
+    "HostCopyFileRange", "HostSplice", "HostTee", "HostSetpgid", "HostSetsid", "HostSetpriority",
+    "HostSetrlimit", "HostReadahead", "HostOpenat2", "HostPidfdGetfd", "HostUtime", "HostUtimes",
+    "HostFutimesat", "HostClockSleep", "HostNanosleep", "HostMembarrier", "HostSessionQuery",
+    "HostGroupsCount", "HostAccess", "HostFaccessat", "HostFaccessat2", "HostFchmod",
+    "HostFchmodat", "HostFchown", "HostFchownat", "HostLchown", "HostMkdirat", "HostTruncatePath",
+    "HostSeek", "HostTruncate",
+];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
 /// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
@@ -1033,6 +1063,27 @@ impl StdFn {
                 false,
                 false,
             ),
+            // Host scalar slice (P1 Host slice): Int/Str operands and an Int or Str result, no mutable
+            // buffer operand. writes_operand0=false (no member mutates memory through operand 0),
+            // cross_target=false (no AArch64/RISC-V arm), x86_native from `x86_runtime_supported`
+            // (true for all 109; pinned by tests/host_scalar_schema_tests.rs).
+            HostCreateNew | HostMemfdCreate | HostOpenDir => mk(Arity::Exact(1), &[A::Str], R::Int, false, false),
+            HostRenameNew | HostXattrPathRemove | HostXattrLpathRemove | HostRename => mk(Arity::Exact(2), &[A::Str,A::Str], R::Int, false, false),
+            HostEnvCount | HostArgCount | HostSocketPair | HostSchedYield | HostSetsid | HostGroupsCount => mk(Arity::Exact(0), &[], R::Int, false, false),
+            HostEnvAt | HostArgAt => mk(Arity::Exact(1), &[A::Int], R::Str, false, false),
+            HostOpen | HostXattrRemove | HostChmod | HostMkdir | HostRemove | HostAccess | HostTruncatePath => mk(Arity::Exact(2), &[A::Str,A::Int], R::Int, false, false),
+            HostReadByte | HostClose | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostInotifyOpen | HostEpollOpen | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostPidfdOpen | HostSchedGetscheduler | HostSchedGetPriorityMin | HostSchedGetPriorityMax | HostSigsuspend | HostSyncfs | HostNanosleep | HostMembarrier => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
+            HostWriteByte | HostSignal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostInotifyRemove | HostTimerfdCreate | HostFdDup3 | HostMemfdAddSeal | HostEventfdOpen | HostPidfdSendSignal | HostGetpriority | HostIoprioGet | HostSignalfd | HostSchedSetparam | HostSchedSetaffinity | HostFlock | HostSetpgid | HostPidfdGetfd | HostClockSleep | HostSessionQuery | HostFchmod | HostTruncate => mk(Arity::Exact(2), &[A::Int,A::Int], R::Int, false, false),
+            HostPollOne | HostSocketConnect | HostSocketBind | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSigtimedwait | HostSigqueue | HostTgkill | HostSchedSetscheduler | HostSetpriority | HostSetrlimit | HostReadahead | HostFchown | HostSeek => mk(Arity::Exact(3), &[A::Int,A::Int,A::Int], R::Int, false, false),
+            HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostCopyFileRange | HostSplice => mk(Arity::Exact(5), &[A::Int,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostInotifyAdd | HostUtime | HostLchown | HostMkdirat => mk(Arity::Exact(3), &[A::Str,A::Int,A::Int], R::Int, false, false),
+            HostTimerfdSettime | HostEpollCtl | HostSocketIpOption | HostTgSigqueue | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSendfile | HostTee => mk(Arity::Exact(4), &[A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostSymlink => mk(Arity::Exact(3), &[A::Str,A::Str,A::Int], R::Int, false, false),
+            HostLinkat => mk(Arity::Exact(5), &[A::Str,A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostOpenat2 => mk(Arity::Exact(5), &[A::Int,A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostUtimes | HostFchownat => mk(Arity::Exact(5), &[A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostFutimesat => mk(Arity::Exact(6), &[A::Int,A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostFaccessat | HostFaccessat2 | HostFchmodat => mk(Arity::Exact(4), &[A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
             _ => None,
         }
     }
@@ -1080,6 +1131,7 @@ mod str_slice_array_schema_tests {
             .chain(FAT_PTR_FAMILIES)
             .chain(FLOAT_FAMILIES)
             .chain(BUF_MAPPED_FAMILIES)
+            .chain(HOST_SCALAR_FAMILIES)
         {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
@@ -1093,7 +1145,8 @@ mod str_slice_array_schema_tests {
                 || SRET_REF_FAMILIES.contains(&fam.as_str())
                 || FAT_PTR_FAMILIES.contains(&fam.as_str())
                 || FLOAT_FAMILIES.contains(&fam.as_str())
-                || BUF_MAPPED_FAMILIES.contains(&fam.as_str());
+                || BUF_MAPPED_FAMILIES.contains(&fam.as_str())
+                || HOST_SCALAR_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -1110,6 +1163,7 @@ mod str_slice_array_schema_tests {
                     + FAT_PTR_FAMILIES.len()
                     + FLOAT_FAMILIES.len()
                     + BUF_MAPPED_FAMILIES.len()
+                    + HOST_SCALAR_FAMILIES.len()
         );
     }
 
