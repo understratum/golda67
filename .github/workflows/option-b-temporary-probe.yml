@@ -21,7 +21,20 @@ jobs:
       - name: Verifier budget unit tests
         run: cargo test --lib verifier_budget -- --nocapture
       - name: Full library tests
-        run: cargo test --lib -- --nocapture
+        shell: bash
+        run: |
+          set +e
+          cargo test --lib -- --nocapture > option-b-lib.log 2>&1
+          status=$?
+          cat option-b-lib.log
+          exit $status
+      - name: Preserve focused library log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: option-b-focused-logs
+          path: option-b-lib.log
+          if-no-files-found: warn
       - name: Revision verifier and clone tests
         run: cargo test --test revision_tests --test verifier_budget_tests --test program_clone_tests -- --nocapture
       - name: Capsule integration tests
