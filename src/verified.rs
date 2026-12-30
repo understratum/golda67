@@ -89,7 +89,7 @@ pub struct LocalId { function:FuncId, index:usize }
 /// use golda::{ast::OptTier,verified::VerifiedRevision};
 /// let raw=golda::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
 /// let next=VerifiedRevision::new(raw).unwrap().edit().commit().unwrap();
-/// next.program_mut();
+/// next.whole_program_mut();
 /// ```
 pub struct EditTransaction { baseline:VerifiedRevision, candidate:Option<CompiledProgram>, touched:Vec<usize> }
 
@@ -181,15 +181,9 @@ impl EditTransaction {
     pub fn whole_program_mut(&mut self)->&mut CompiledProgram {
         self.candidate.get_or_insert_with(||self.baseline.program().clone())
     }
-    /// Legacy name of `whole_program_mut`. Kept only as a thin wrapper for the
-    /// optimizer call site in `tiers.rs`; removed when that site is migrated.
-    /// Do not add callers.
-    #[doc(hidden)]
-    #[deprecated(note="use function_mut, or whole_program_mut for whole-program edits")]
-    pub fn program_mut(&mut self)->&mut CompiledProgram { self.whole_program_mut() }
-    /// Budgeted counterpart of `program_mut`.  The baseline is cloned only once,
-    /// after the complete pre-clone measurement and allocation charge.  The
-    /// legacy method above is deliberately unchanged for compatibility callers.
+    /// Budgeted counterpart of `whole_program_mut`.  The baseline is cloned only
+    /// once, after the complete pre-clone measurement and allocation charge.  The
+    /// unbudgeted `whole_program_mut` is unchanged.
     pub fn program_mut_with_budget(
         &mut self,
         budget:&crate::input_budgets::InvocationBudget,

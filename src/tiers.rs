@@ -1123,7 +1123,7 @@ pub fn optimize_revision_with_tier(
     pgo_weights:Option<&HashMap<String,u64>>,
 )->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
     let mut transaction=baseline.edit();
-    let report=optimize_program_with_tier(transaction.program_mut(),tier,cpu,pgo_weights)?;
+    let report=optimize_program_with_tier(transaction.whole_program_mut(),tier,cpu,pgo_weights)?;
     let candidate=transaction.commit()?;
     Ok((candidate,report))
 }
