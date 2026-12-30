@@ -1,0 +1,30 @@
+name: Option B temporary focused probe
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  option-b-focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Option B boundary and capsule tests
+        run: cargo test --lib option_b_budget_tests -- --nocapture
+      - name: Verifier budget unit tests
+        run: cargo test --lib verifier_budget -- --nocapture
+      - name: Full library tests
+        run: cargo test --lib -- --nocapture
+      - name: Revision verifier and clone tests
+        run: cargo test --test revision_tests --test verifier_budget_tests --test program_clone_tests -- --nocapture
+      - name: Capsule integration tests
+        run: cargo test --test p7_integration_tests -- --nocapture
+      - name: P2 scan call-edge and seal tests
+        run: cargo test --test p2_scan_count_tests --test p2_call_edges_tests --test p2_seal_tests -- --nocapture
