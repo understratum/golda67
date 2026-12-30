@@ -188,3 +188,121 @@ fn budgeted_capsule_matches_legacy_and_has_three_axis_boundaries() {
         }
     }
 }
+
+fn cache_entry(function: &SirFunc, cpu: &CpuFeatures) -> CacheEntry {
+    CacheEntry {
+        input: function.clone(),
+        structs: Vec::new(),
+        tier: OptTier::O2,
+        cpu: cpu.clone(),
+        policy: Policy::Legacy,
+        output: function.clone(),
+        report: SuperoptReport::default(),
+    }
+}
+
+#[test]
+fn function_cache_budgeted_insert_has_retained_size_boundaries() {
+    let mut program = program();
+    let function = program.funcs.remove(0);
+    let cpu = CpuFeatures::baseline();
+    let bytes = retained_entry_size(&cache_entry(&function, &cpu)).unwrap();
+    assert!(bytes > 0);
+
+    for delta in [-1isize, 0, 1] {
+        let adjusted = bytes as i128 + delta as i128;
+        assert!(adjusted >= 0);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = adjusted as u64;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut cache = FunctionCache::with_limits(8, usize::MAX);
+        let result = cache.insert_with_budget(
+            7,
+            cache_entry(&function, &cpu),
+            &budget,
+        );
+        if delta < 0 {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, BudgetErrorKind::AllocationBytes);
+            assert_eq!(cache.entries, 0, "failed insertion must not publish");
+            assert_eq!(cache.retained_bytes, 0);
+            let snapshot = budget.snapshot();
+            let failure = budget.failure();
+            let result = cache.insert_with_budget(
+                7,
+                cache_entry(&function, &cpu),
+                &budget,
+            );
+            assert_eq!(result.unwrap_err().kind, BudgetErrorKind::AllocationBytes);
+            assert_eq!(budget.snapshot(), snapshot);
+            assert_eq!(budget.failure(), failure);
+            assert_eq!(cache.entries, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(cache.entries, 1);
+            assert_eq!(cache.retained_bytes, bytes);
+            assert_eq!(budget.snapshot().7, bytes as u64);
+            assert!(budget.failure().is_none());
+        }
+    }
+}
+
+#[test]
+fn function_cache_refusal_and_legacy_insert_do_not_charge() {
+    let mut program = program();
+    let function = program.funcs.remove(0);
+    let cpu = CpuFeatures::baseline();
+    let bytes = retained_entry_size(&cache_entry(&function, &cpu)).unwrap();
+
+    let budget = InvocationBudget::new();
+    let mut refused = FunctionCache::with_limits(8, bytes - 1);
+    refused
+        .insert_with_budget(7, cache_entry(&function, &cpu), &budget)
+        .unwrap();
+    assert_eq!(refused.entries, 0);
+    assert_eq!(budget.snapshot().7, 0);
+    assert!(budget.failure().is_none());
+
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = 0;
+    let legacy_budget = InvocationBudget::with_limits(limits);
+    let mut legacy = FunctionCache::with_limits(8, usize::MAX);
+    legacy.insert(7, cache_entry(&function, &cpu));
+    assert_eq!(legacy.entries, 1);
+    assert_eq!(legacy_budget.snapshot().7, 0);
+    assert!(legacy_budget.failure().is_none());
+}
+
+#[test]
+fn function_cache_budgeted_eviction_matches_legacy_state() {
+    let mut program = program();
+    let function = program.funcs.remove(0);
+    let cpu = CpuFeatures::baseline();
+    let budget = InvocationBudget::new();
+    let mut budgeted = FunctionCache::with_limits(1, usize::MAX);
+    let mut legacy = FunctionCache::with_limits(1, usize::MAX);
+
+    let mut first = cache_entry(&function, &cpu);
+    first.tier = OptTier::O1;
+    budgeted
+        .insert_with_budget(7, first, &budget)
+        .unwrap();
+    let mut legacy_first = cache_entry(&function, &cpu);
+    legacy_first.tier = OptTier::O1;
+    legacy.insert(7, legacy_first);
+
+    let mut budgeted_second = cache_entry(&function, &cpu);
+    budgeted_second.tier = OptTier::O3;
+    budgeted
+        .insert_with_budget(7, budgeted_second, &budget)
+        .unwrap();
+    let mut legacy_second = cache_entry(&function, &cpu);
+    legacy_second.tier = OptTier::O3;
+    legacy.insert(7, legacy_second);
+
+    assert_eq!(budgeted.entries, legacy.entries);
+    assert_eq!(budgeted.retained_bytes, legacy.retained_bytes);
+    assert_eq!(budgeted.oldest, legacy.oldest);
+    assert_eq!(budgeted.next_id, legacy.next_id);
+    assert!(budget.failure().is_none());
+}

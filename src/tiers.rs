@@ -369,6 +369,66 @@ impl FunctionCache {
         self.retained_bytes = retained_bytes;
         self.next_id = next_id;
     }
+    /// Budgeted counterpart of `insert`.  The existing retained-entry measure
+    /// is charged only when the entry will actually be retained.  The dry-run
+    /// below mirrors the legacy eviction loop without mutating the cache, so a
+    /// budget failure cannot evict an old entry or publish a partial insertion.
+    fn insert_with_budget(
+        &mut self,
+        hash: u64,
+        entry: CacheEntry,
+        budget: &InvocationBudget,
+    ) -> Result<(), crate::input_budgets::BudgetError> {
+        let Some(bytes) = retained_entry_size(&entry) else { return Ok(()); };
+        if self.entry_cap == 0 || bytes > self.byte_cap { return Ok(()); }
+        if self.retained_bytes.checked_add(bytes).is_none() { return Ok(()); }
+        let id = self.next_id;
+        let Some(next_id) = id.checked_add(1) else { return Ok(()); };
+        if self.entries.checked_add(1).is_none() { return Ok(()); }
+
+        // Determine the exact number of legacy FIFO evictions before charging
+        // or mutating.  This is control-flow planning, not a new size formula.
+        let (evictions, final_retained_bytes) = {
+            let mut entries = self.entries;
+            let mut retained_bytes = self.retained_bytes;
+            let mut oldest = self.oldest.iter();
+            let mut count = 0usize;
+            loop {
+                let Some(total) = retained_bytes.checked_add(bytes) else { return Ok(()); };
+                if entries < self.entry_cap && total <= self.byte_cap { break (count, total); }
+                let Some((hash, id)) = oldest.next() else { return Ok(()); };
+                let Some(slot_bytes) = self.buckets.get(hash).and_then(|bucket| {
+                    bucket.iter().find(|slot| slot.id == *id).map(|slot| slot.bytes)
+                }) else { return Ok(()); };
+                let Some(next_retained) = retained_bytes.checked_sub(slot_bytes) else { return Ok(()); };
+                let Some(next_entries) = entries.checked_sub(1) else { return Ok(()); };
+                retained_bytes = next_retained;
+                entries = next_entries;
+                count += 1;
+            }
+        };
+
+        // Charge before the first eviction or HashMap/Vec allocation.  The
+        // logical unit is exactly the existing retained_entry_size bound;
+        // HashMap bucket storage and allocator padding remain outside it.
+        budget.charge_allocation_bytes(bytes)?;
+        for _ in 0..evictions {
+            if self.evict_oldest().is_none() {
+                // The dry-run and mutation use the same &mut self state.  Keep
+                // this defensive check fail-closed if that invariant breaks.
+                return Err(crate::input_budgets::BudgetError::allocation_failed(
+                    "function cache eviction plan changed during insertion",
+                ));
+            }
+        }
+        let entries = self.entries.checked_add(1).expect("entry count was checked before charging");
+        self.buckets.entry(hash).or_default().push(CacheSlot { id, bytes, entry });
+        self.oldest.push_back((hash, id));
+        self.entries = entries;
+        self.retained_bytes = final_retained_bytes;
+        self.next_id = next_id;
+        Ok(())
+    }
 }
 static INCREMENTAL_FUNC_CACHE: Mutex<Option<FunctionCache>> = Mutex::new(None);
 
@@ -617,14 +677,17 @@ fn optimize_program_with_tier_policy_inner(
     let workers=if funcs_snapshot.len()>=4 {
         std::thread::available_parallelism().map_or(1,|n|n.get()).min(4)
     } else { 1 };
-    let results: Vec<(SirFunc, SuperoptReport, bool)> = if workers>=2 && funcs_snapshot.len()>=4 {
+    let results: Vec<(usize, Result<(SirFunc, SuperoptReport, bool), crate::diag::Diagnostic>)> = if workers>=2 && funcs_snapshot.len()>=4 {
         let queue=Mutex::new(funcs_snapshot.into_iter().enumerate());
         let run=|| {
             let mut results=Vec::new();
             loop {
                 let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
                 let Some((index,f))=next else { break; };
-                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu,policy)));
+                let result=optimize_single_function_cached(f,&structs,tier,cpu,policy,budget);
+                let failed=result.is_err();
+                results.push((index,result));
+                if failed { break; }
             }
             results
         };
@@ -638,14 +701,17 @@ fn optimize_program_with_tier_policy_inner(
             let mut results=run();
             for handle in handles { results.extend(handle.join().expect("optimizer worker panicked")); }
             results.sort_unstable_by_key(|(index,_)|*index);
-            results.into_iter().map(|(_,r)|r).collect()
+            results
         })
     } else {
-        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu,policy)).collect()
+        funcs_snapshot.into_iter().enumerate().map(|(index,f)| {
+            (index,optimize_single_function_cached(f,&structs,tier,cpu,policy,budget))
+        }).collect()
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
-    for (opt_f, f_rep, cache_hit) in results {
+    for (_, result) in results {
+        let (opt_f, f_rep, cache_hit) = result?;
         new_funcs.push(opt_f);
         merge_report(&mut total_report, f_rep);
         if cache_hit {
@@ -703,14 +769,21 @@ fn optimize_single_function_cached(
     tier: OptTier,
     cpu: &CpuFeatures,
     policy: crate::trust::Policy,
-) -> (SirFunc, SuperoptReport, bool) {
+    budget: Option<&InvocationBudget>,
+) -> Result<(SirFunc, SuperoptReport, bool), crate::diag::Diagnostic> {
+    let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
+    if let Some(budget) = budget {
+        if let Err(error) = budget.ensure_ok() {
+            return Err(budget.resource_diagnostic(func.span, &error));
+        }
+    }
     // Neither cache identity nor the function passes model a symbolic scoped
     // worker binding and its program-wide lifetime. Preserve a direct owner or
     // participant function without looking it up, transforming it, or
     // caching it. This is defense in depth, not an enabling verifier; earlier
     // and later program-wide phases remain outside this guard.
     if crate::sir_scope_confinement::has_direct_capability(&func) {
-        return (func,SuperoptReport::default(),false);
+        return Ok((func,SuperoptReport::default(),false));
     }
     let key = fnv1a_hash_func(&func, structs, tier, cpu);
     // P7 admission policy changes which rewrites may be applied (see
@@ -721,7 +794,7 @@ fn optimize_single_function_cached(
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
             if let Some((cached_f,cached_rep)) = map.lookup_with_policy(key,&func,structs,tier,cpu,policy) {
-                return (cached_f,cached_rep,true);
+                return Ok((cached_f,cached_rep,true));
             }
         }
     }
@@ -790,11 +863,17 @@ fn optimize_single_function_cached(
 
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
         let map = guard.get_or_insert_with(FunctionCache::default);
-        map.insert(key,CacheEntry { input:original,structs:structs.to_vec(),tier,
-            cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() });
+        let entry=CacheEntry { input:original,structs:structs.to_vec(),tier,
+            cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() };
+        if let Some(budget) = budget {
+            map.insert_with_budget(key,entry,budget)
+                .map_err(|error| budget.resource_diagnostic(func.span,&error))?;
+        } else {
+            map.insert(key,entry);
+        }
     }
 
-    (func, rep, false)
+    Ok((func, rep, false))
 }
 
 pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
@@ -955,7 +1034,7 @@ mod cache_regressions {
                     guard.get_or_insert_with(FunctionCache::default).insert(key,stale);
                 }
                 for _ in 0..2 {
-                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy);
+                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy,None).unwrap();
                     assert!(!hit,"case={case} tier={tier:?}");
                     assert_eq!(out,f,"case={case} tier={tier:?}");
                 }
@@ -1096,8 +1175,8 @@ mod cache_regressions {
             let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
             guard.replace(FunctionCache::with_limits(1,1))
         };
-        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
-        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
+        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy,None).unwrap();
+        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy,None).unwrap();
         assert!(!first.2); assert!(!second.2);
         assert_eq!(first.0,second.0);
         *INCREMENTAL_FUNC_CACHE.lock().unwrap()=previous;
