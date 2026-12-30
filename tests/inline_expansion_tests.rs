@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! S15 / design §C7: `inline_expansion` stmt-witness gating for
-//! pure-call inlining. Obligations are structural and hard-deny at
-//! any policy: callee form re-derived from the snapshot, argument
+//! pure-call inlining. Obligations are structural: callee form
+//! re-derived from the snapshot, argument
 //! materialization evaluated exactly once (seg Let visible in the
 //! window), position analysis (strict = root operand only;
 //! nested call arguments are non-strict and require droppable
@@ -10,10 +10,10 @@
 //! an independent complete remap/subst.
 
 use golda::ast::{
-    BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, TargetOs, Type,
+    BinOp, Interval, LocalSlot, OptTier, SirExpr, SirFunc, SirStmt, TargetOs, Type,
 };
 use golda::span::Span;
-use golda::trust::{check_stmt_witness, StmtWitness, WitnessDeny, WitnessVerdict};
+use golda::trust::{check_stmt_witness, Policy, StmtWitness, WitnessDeny, WitnessVerdict};
 
 #[path = "support/spawn.rs"]
 mod spawn;
@@ -319,13 +319,14 @@ fn subst_incompleteness_denies_site_shape() {
     assert_eq!(verdict(&site_shape), WitnessVerdict::Deny(WD_P));
 }
 
-fn run_src(src: &str, tag: &str) -> (String, usize) {
+fn run_src(src: &str, tag: &str) -> (String, usize, usize) {
     let dir = std::env::temp_dir();
     let sp = dir.join(format!("golda_inl_{tag}_{}.gld", std::process::id()));
     let bp = dir.join(format!("golda_inl_{tag}_{}", std::process::id()));
     std::fs::write(&sp, src).unwrap();
     let art = golda::compile_file_to_path(&sp, &bp, TargetOs::LinuxX86_64).unwrap();
     let inl = art.program.report.whole_prog_inlined;
+    let rej_de = art.program.report.p7_rejected_dropped_effect;
     let out = crate::spawn::try_output_command(
         crate::spawn::executable_command(std::path::Path::new(&bp)),
         std::path::Path::new(&bp),
@@ -333,13 +334,13 @@ fn run_src(src: &str, tag: &str) -> (String, usize) {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let _ = std::fs::remove_file(&sp);
     let _ = std::fs::remove_file(&bp);
-    (stdout, inl)
+    (stdout, inl, rej_de)
 }
 
 /// Acceptance reproducer (site level, whole_prog expr registry):
 /// baseline after #229 is source L→R order: 7,41,49. Deny order is
 /// no longer visible because hoisting would produce the same output;
-/// the inl counter must prove that the nested inc expansion was denied.
+/// the inl counter (under Certified) proves the nested inc expansion was denied.
 #[test]
 fn site_reproducer_arg0_denied() {
     let src = r#"
@@ -359,9 +360,17 @@ fn site_reproducer_arg0_denied() {
             return 0
         }
     "#;
-    let (out, inl) = run_src(src, "arg0");
-    assert_eq!(inl, 0, "nested inc expansion must be denied, inl={inl}");
+    // Slice 3: the checker still denies (recorded), but the
+    // common gate admits-with-record under the default Legacy
+    // policy; Certified rejects fail-closed (inl=0). Output is
+    // identical either way.
+    let (out, inl, rej_de) = run_src(src, "arg0");
+    assert_eq!(rej_de, 1, "checker deny must be recorded");
+    assert!(inl >= 1, "Legacy admits-with-record, inl={inl}");
     assert_eq!(out, "7\n41\n49\n");
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    assert_eq!(cert.report.whole_prog_inlined, 0);
+    assert_eq!(cert.report.p7_rejected_dropped_effect, 1);
 }
 
 /// Site level, block registry: blk's expansion nested in another
@@ -389,9 +398,13 @@ fn site_block_registry_nested_denied() {
             return 0
         }
     "#;
-    let (out, inl) = run_src(src, "blk");
-    assert_eq!(inl, 0, "nested blk expansion must be denied, inl={inl}");
+    let (out, inl, rej_de) = run_src(src, "blk");
+    assert_eq!(rej_de, 1, "checker deny must be recorded");
+    assert!(inl >= 1, "Legacy admits-with-record, inl={inl}");
     assert_eq!(out, "7\n41\n50\n");
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    assert_eq!(cert.report.whole_prog_inlined, 0);
+    assert_eq!(cert.report.p7_rejected_dropped_effect, 1);
 }
 
 /// Strict-position inlining still fires end-to-end (root call):
@@ -413,7 +426,7 @@ fn site_strict_root_still_inlines() {
             return 0
         }
     "#;
-    let (out, inl) = run_src(src, "strict");
+    let (out, inl, _rej_de) = run_src(src, "strict");
     assert_eq!(out, "7\n8\n");
     assert!(inl >= 1, "strict expansion must be admitted and counted, inl={inl}");
 }
