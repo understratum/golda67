@@ -86,7 +86,8 @@ fn committed_edit_recomputes_edges_and_leaves_the_baseline_untouched() {
     assert!(before.iter().any(|(c, _)| c == "main"));
 
     let mut tx = base.edit();
-    let main = tx.program_mut().funcs.iter_mut().find(|f| f.name == "main").expect("main");
+    let main_id = base.function_id("main").expect("main");
+    let main = tx.function_mut(&main_id).expect("main handle");
     main.body = vec![SirStmt::Return(Some(SirExpr::Int(0)))];
     let next = tx.commit().expect("edit verifies");
 

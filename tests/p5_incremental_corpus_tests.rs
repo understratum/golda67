@@ -230,8 +230,7 @@ fn p5_stale_revision_and_target_edit_matches_fresh_and_keeps_baseline() {
     let src = "fn main() -> int { return 41 }";
     let base: CompiledProgram = golda::compile_to_sir_with_tier_policy(src, OptTier::O0, Policy::Legacy).unwrap();
 
-    fn bump_main(p: &mut CompiledProgram) {
-        let f = p.funcs.iter_mut().find(|f| f.name == "main").expect("main");
+    fn bump_main(f: &mut golda::ast::SirFunc) {
         for s in f.body.iter_mut() {
             if let SirStmt::Return(Some(SirExpr::Int(v))) = s {
                 *v += 1;
@@ -250,13 +249,14 @@ fn p5_stale_revision_and_target_edit_matches_fresh_and_keeps_baseline() {
     let rev0 = VerifiedRevision::new(base.clone()).expect("verify base");
     let before = x86(&rev0);
 
+    let main_id = rev0.function_id("main").expect("main");
     let mut tx = rev0.edit();
-    bump_main(tx.program_mut());
+    bump_main(tx.function_mut(&main_id).expect("main handle"));
     let rev1 = tx.commit().expect("commit edit");
 
     assert_eq!(x86(&rev0), before, "baseline revision changed after commit of an edit");
     let mut fresh_program = base.clone();
-    bump_main(&mut fresh_program);
+    bump_main(fresh_program.funcs.iter_mut().find(|f| f.name == "main").expect("main"));
     let fresh = VerifiedRevision::new(fresh_program).expect("verify fresh");
     assert_eq!(x86(&rev1), x86(&fresh), "committed edit differs from fresh edit (x86-64)");
     assert_eq!(arm(&rev1), arm(&fresh), "committed edit differs from fresh edit (aarch64)");
