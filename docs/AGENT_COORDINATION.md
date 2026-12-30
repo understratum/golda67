@@ -3475,3 +3475,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   — пин; если пина нет — добавить). (6) T1 живой
   SIGSTOP как в пакете. Всё одним PR, коммиты
   по темам; ветку сперва FF на актуальный main.
+- 2026-12-29: агент 2 темы 1+2 СМЕРЖЕНЫ #252
+  `8969727` (head c3a441b, +131/-47, 6 файлов,
+  CI 6/6; coordinator diff прочитан полностью;
+  gate run 52783398862 все RC=0). program_mut
+  УДАЛЁН: tiers на whole_program_mut, клон-тест
+  мигрирован, grep -w program_mut в src/tests —
+  0 (остался только program_mut_with_budget).
+  S3 сделан: StructuralFacts (приватные поля,
+  единственный конструктор verify_structural_
+  facts) + crate-internal from_verified_facts;
+  tiers inner возвращает (report, facts) — entry
+  проход для O0/scoped early-return (программа
+  там не меняется), финальный — источник handoff;
+  lib.rs budget-free без второго прохода.
+  Пины S1 измерены до/после (baseline-зонд на
+  текущем main доказал: #249 счётчики не двигал):
+  O0 2->1, O1 6->5, O2 6->5 (arx 7->6), O3 8->7
+  (arx 9->8) — ровно минус lib.rs:348.
+  Остаток осознанный: budgeted compile-путь
+  по-прежнему верифицирует в new_with_budget
+  (проход списывает sticky-бюджет; убирать —
+  отдельное решение, в S3 не входило).
+  P2 по плану: S1-S4 закрыты (S4 — rename-форма,
+  S3 — budget-free путь); остались только §4
+  заблокированные пункты.
