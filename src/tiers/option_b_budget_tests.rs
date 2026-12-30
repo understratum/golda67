@@ -222,8 +222,9 @@ fn function_cache_budgeted_insert_has_retained_size_boundaries() {
             &budget,
         );
         if delta < 0 {
-            let error = result.unwrap_err();
+            let (error, returned_entry) = result.unwrap_err();
             assert_eq!(error.kind, BudgetErrorKind::AllocationBytes);
+            assert_eq!(returned_entry.input, function);
             assert_eq!(cache.entries, 0, "failed insertion must not publish");
             assert_eq!(cache.retained_bytes, 0);
             let snapshot = budget.snapshot();
@@ -233,7 +234,7 @@ fn function_cache_budgeted_insert_has_retained_size_boundaries() {
                 cache_entry(&function, &cpu),
                 &budget,
             );
-            assert_eq!(result.unwrap_err().kind, BudgetErrorKind::AllocationBytes);
+            assert_eq!(result.unwrap_err().0.kind, BudgetErrorKind::AllocationBytes);
             assert_eq!(budget.snapshot(), snapshot);
             assert_eq!(budget.failure(), failure);
             assert_eq!(cache.entries, 0);
@@ -305,4 +306,53 @@ fn function_cache_budgeted_eviction_matches_legacy_state() {
     assert_eq!(budgeted.oldest, legacy.oldest);
     assert_eq!(budgeted.next_id, legacy.next_id);
     assert!(budget.failure().is_none());
+}
+
+#[test]
+fn phase_c_budget_failure_reassembles_every_function() {
+    let source = "pure fn a(x: int) -> int { return x }\n\
+                  pure fn b(x: int) -> int { return x }\n\
+                  pure fn c(x: int) -> int { return x }\n\
+                  pure fn d(x: int) -> int { return x }\n\
+                  fn main() -> int { return a(0) + b(0) + c(0) + d(0) }";
+    let base = crate::compile_to_sir_with_tier(source, OptTier::O0).unwrap();
+    let original_names: Vec<_> = base.funcs.iter().map(|function| function.name.clone()).collect();
+    let cpu_for = |label: &str| {
+        let mut cpu = CpuFeatures::baseline();
+        cpu.profile_name = format!("{label:0<32}");
+        cpu
+    };
+
+    let mut measured_program = base.clone();
+    let measured = InvocationBudget::new();
+    crate::tiers::optimize_program_with_tier_with_budget(
+        &mut measured_program,
+        OptTier::O1,
+        &cpu_for("phase_c_healthy"),
+        None,
+        &measured,
+    )
+    .unwrap();
+    let allocation = measured.snapshot().7;
+    assert!(allocation > 0, "Phase C fixture must exercise cache allocation");
+
+    let mut limits = InvocationBudgetLimits::default();
+    limits.allocation_bytes = allocation - 1;
+    let budget = InvocationBudget::with_limits(limits);
+    let mut candidate = base.clone();
+    let error = crate::tiers::optimize_program_with_tier_with_budget(
+        &mut candidate,
+        OptTier::O1,
+        &cpu_for("phase_c_below"),
+        None,
+        &budget,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, RESOURCE_DIAGNOSTIC_CODE);
+    assert_eq!(candidate.funcs.len(), base.funcs.len());
+    assert_eq!(
+        candidate.funcs.iter().map(|function| function.name.clone()).collect::<Vec<_>>(),
+        original_names,
+        "a failed worker must not drop or reorder input functions"
+    );
 }

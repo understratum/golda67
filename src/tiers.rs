@@ -378,7 +378,7 @@ impl FunctionCache {
         hash: u64,
         entry: CacheEntry,
         budget: &InvocationBudget,
-    ) -> Result<(), crate::input_budgets::BudgetError> {
+    ) -> Result<(), (crate::input_budgets::BudgetError, CacheEntry)> {
         let Some(bytes) = retained_entry_size(&entry) else { return Ok(()); };
         if self.entry_cap == 0 || bytes > self.byte_cap { return Ok(()); }
         if self.retained_bytes.checked_add(bytes).is_none() { return Ok(()); }
@@ -411,14 +411,18 @@ impl FunctionCache {
         // Charge before the first eviction or HashMap/Vec allocation.  The
         // logical unit is exactly the existing retained_entry_size bound;
         // HashMap bucket storage and allocator padding remain outside it.
-        budget.charge_allocation_bytes(bytes)?;
+        if let Err(error) = budget.charge_allocation_bytes(bytes) {
+            return Err((error, entry));
+        }
         for _ in 0..evictions {
             if self.evict_oldest().is_none() {
                 // The dry-run and mutation use the same &mut self state.  Keep
                 // this defensive check fail-closed if that invariant breaks.
-                return Err(crate::input_budgets::BudgetError::allocation_failed(
+                let error = crate::input_budgets::BudgetError::allocation_failed(
                     "function cache eviction plan changed during insertion",
-                ));
+                );
+                budget.record_failure(error.clone());
+                return Err((error, entry));
             }
         }
         let entries = self.entries.checked_add(1).expect("entry count was checked before charging");
@@ -677,17 +681,17 @@ fn optimize_program_with_tier_policy_inner(
     let workers=if funcs_snapshot.len()>=4 {
         std::thread::available_parallelism().map_or(1,|n|n.get()).min(4)
     } else { 1 };
-    let results: Vec<(usize, Result<(SirFunc, SuperoptReport, bool), crate::diag::Diagnostic>)> = if workers>=2 && funcs_snapshot.len()>=4 {
+    let results: Vec<(usize, Result<(SirFunc, SuperoptReport, bool), (crate::diag::Diagnostic, SirFunc)>)> = if workers>=2 && funcs_snapshot.len()>=4 {
         let queue=Mutex::new(funcs_snapshot.into_iter().enumerate());
         let run=|| {
             let mut results=Vec::new();
             loop {
                 let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
                 let Some((index,f))=next else { break; };
+                // Drain every input slot even after a sticky budget failure.
+                // Each error carries its input so reassembly can restore it.
                 let result=optimize_single_function_cached(f,&structs,tier,cpu,policy,budget);
-                let failed=result.is_err();
                 results.push((index,result));
-                if failed { break; }
             }
             results
         };
@@ -710,15 +714,32 @@ fn optimize_program_with_tier_policy_inner(
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
+    let mut first_error = None;
     for (_, result) in results {
-        let (opt_f, f_rep, cache_hit) = result?;
-        new_funcs.push(opt_f);
-        merge_report(&mut total_report, f_rep);
-        if cache_hit {
-            total_report.incremental_cache_hits += 1;
+        match result {
+            Ok((opt_f, f_rep, cache_hit)) => {
+                new_funcs.push(opt_f);
+                merge_report(&mut total_report, f_rep);
+                if cache_hit {
+                    total_report.incremental_cache_hits += 1;
+                }
+            }
+            Err((error, original)) => {
+                // A worker may fail after earlier siblings succeeded.  Keep
+                // every input position: successful siblings retain their
+                // results, while failed and not-yet-processed functions are
+                // restored from the ownership carried by the error.
+                new_funcs.push(original);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
     }
     prog.funcs = new_funcs;
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
@@ -770,11 +791,12 @@ fn optimize_single_function_cached(
     cpu: &CpuFeatures,
     policy: crate::trust::Policy,
     budget: Option<&InvocationBudget>,
-) -> Result<(SirFunc, SuperoptReport, bool), crate::diag::Diagnostic> {
+) -> Result<(SirFunc, SuperoptReport, bool), (crate::diag::Diagnostic, SirFunc)> {
     let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
     if let Some(budget) = budget {
         if let Err(error) = budget.ensure_ok() {
-            return Err(budget.resource_diagnostic(func.span, &error));
+            let diagnostic = budget.resource_diagnostic(func.span, &error);
+            return Err((diagnostic, func));
         }
     }
     // Neither cache identity nor the function passes model a symbolic scoped
@@ -866,8 +888,10 @@ fn optimize_single_function_cached(
         let entry=CacheEntry { input:original,structs:structs.to_vec(),tier,
             cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() };
         if let Some(budget) = budget {
-            map.insert_with_budget(key,entry,budget)
-                .map_err(|error| budget.resource_diagnostic(func.span,&error))?;
+            if let Err((error, entry)) = map.insert_with_budget(key,entry,budget) {
+                let diagnostic = budget.resource_diagnostic(func.span,&error);
+                return Err((diagnostic, entry.input));
+            }
         } else {
             map.insert(key,entry);
         }
