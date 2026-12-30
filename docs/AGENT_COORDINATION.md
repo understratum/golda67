@@ -3612,3 +3612,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   перепроверяет sync-дифф (partition script
   --check локально) и мержит после зелёных
   checks на новом head. Self-merge запрещён.
+- 2026-12-29: агент 4 residuals PR #255
+  (head 6c0dff1, +645/-17, 6 файлов; CI 6/6
+  exact head; coordinator diff прочитан
+  полностью) НЕ смержен до синка: база
+  4c92242 (#249), main с тех пор 2a3de2b
+  (#251/#252/#253/#256); пересечение —
+  src/trust.rs (#253 capsule wrapper).
+  Содержание принято по существу: T1 superopt
+  is_side_effect_free с provenance (Div/Rem
+  только interval-доказанный ненулевой
+  делитель + исключение пары MIN/-1;
+  Index/FieldLoad исключены; LICM Index-пин
+  мигрирован с was→now), T2 adversarial
+  return-crossing пины без кода (контрпримера
+  нет), T3 overflow evaluator-паритет пины
+  без кода, T4 trust DivOr/ModOr arity≠3 ->
+  EvalError::Arity до eager sweep (матричные
+  строки обновлены). Батарея агента на старой
+  базе: lib 269 + не-linux 127/127. РЕШЕНИЕ:
+  агент 4 мержит main 2a3de2b merge-коммитом
+  (trust.rs: сохранить ОБА — T4 arity в
+  eval_expr и #253 capsule wrapper), заново
+  батарея на мёржнутом дереве (lib,
+  eager_select, return_crossing,
+  evaluator_semantics, p7_integration),
+  push, body-evidence на новом head.
+  Self-merge запрещён.
