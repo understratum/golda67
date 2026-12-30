@@ -3001,13 +3001,21 @@ fn superopt_binary(
 /// Side-effect-free AND trap-free under lazy evaluation: an
 /// expression qualifies only if evaluating it eagerly (both
 /// Select arms, a DCE/DSE-dropped value) cannot trap. Trapping
-/// forms (Div/Rem, Index loads, FieldLoad) are excluded outright
-/// -- aligned with the slice-2 `droppable` classification in
+/// forms follow the slice-2 `droppable` classification in
 /// trust.rs (residuals package T1, audit finding 2 residual):
-/// previously Binary recursed on operands for every op, so
-/// `10 / x` with pure operands counted as side-effect-free and
-/// fed the ssa_opt DSE/DCE site guards. SafeDiv stays eligible:
-/// it is total (fallback on both edges), matching droppable.
+/// a Div/Rem counts only with droppable provenance -- its
+/// divisor interval proves it nonzero (lo > 0 or hi < 0) and
+/// the MIN/-1 overflow pair is excluded by the operand
+/// intervals; an unproven Div/Rem, an Index load, or a
+/// FieldLoad never counts. Previously Binary recursed on
+/// operands for every op, so `10 / x` with pure operands
+/// counted as side-effect-free regardless of x's range and
+/// fed the ssa_opt DSE/DCE site guards. SafeDiv stays
+/// eligible: it is total (fallback on both edges), matching
+/// droppable. (The checker-side droppable classification
+/// remains categorical -- Div denies under Certified even
+/// when interval-proven; this predicate is the site filter,
+/// and Legacy admit-with-record still applies there.)
 pub fn is_side_effect_free(e: &SirExpr) -> bool {
     match e {
         SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
@@ -3021,10 +3029,13 @@ pub fn is_side_effect_free(e: &SirExpr) -> bool {
         | SirExpr::Abs(expr)
         | SirExpr::ClosedFormSquareSum { end: expr }
         | SirExpr::ClosedFormXorZeroToN { end: expr } => is_side_effect_free(expr),
-        SirExpr::Binary { op, lhs, rhs, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Rem)
-                && is_side_effect_free(lhs)
-                && is_side_effect_free(rhs)
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => {
+            let provenance_ok = !matches!(op, BinOp::Div | BinOp::Rem)
+                || ((rhs_iv.lo > 0 || rhs_iv.hi < 0)
+                    && !(lhs_iv.lo == i64::MIN as i128
+                        && rhs_iv.lo <= -1
+                        && rhs_iv.hi >= -1));
+            provenance_ok && is_side_effect_free(lhs) && is_side_effect_free(rhs)
         }
         SirExpr::Rotl(lhs, rhs)
         | SirExpr::Rotr(lhs, rhs)
