@@ -29,12 +29,23 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          {
-            echo "=== revision_tests"; cargo test --release --test revision_tests 2>&1 | grep -E "^test |test result|panicked"
-            echo "=== p2_call_edges_tests"; cargo test --release --test p2_call_edges_tests 2>&1 | grep -E "^test |test result|panicked"
-          } | tee p2_suites.log
-          if grep -q "panicked\|FAILED\|failed;" p2_suites.log && ! grep -q "0 failed" p2_suites.log; then exit 1; fi
-          if grep -E "test result" p2_suites.log | grep -v " 0 failed" | grep -q "failed"; then exit 1; fi
+          : > p2_suites.log
+          run_suite() {
+            name="$1"; shift
+            cargo test --release "$@" > "$name.raw" 2>&1
+            rc=$?
+            {
+              echo "=== $name exit=$rc"
+              grep -E "^test |test result|panicked|error(\[|:)" "$name.raw" || true
+            } | tee -a p2_suites.log
+            return $rc
+          }
+          set +e
+          run_suite revision_tests --test revision_tests; a=$?
+          run_suite p2_call_edges_tests --test p2_call_edges_tests; b=$?
+          set -e
+          echo "suite exits: revision_tests=$a p2_call_edges_tests=$b" | tee -a p2_suites.log
+          [ "$a" -eq 0 ] && [ "$b" -eq 0 ]
       - name: Attribution probe (temp) - where each structural pass starts
         shell: bash
         env:
