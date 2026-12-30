@@ -97,7 +97,7 @@ jobs:
         run: |
           pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
-            { echo "P2 S1 temp gate on $GITHUB_SHA (job: ${{ job.status }})"; echo '```'; grep -E "P2SCAN|test result|panicked" p2_scan.log || tail -n 80 p2_scan.log; echo '```'; if [ -f p2_trace_summary.txt ]; then echo "attribution (where each structural pass starts):"; echo '```'; head -c 50000 p2_trace_summary.txt; echo '```'; fi; } > comment.md
+            { echo "P2 S1 temp gate on $GITHUB_SHA (job: ${{ job.status }})"; echo '```'; grep -E "P2SCAN|test result|panicked" p2_scan.log || tail -n 80 p2_scan.log; echo '```'; if [ -f p2_suites.log ]; then echo "target suites:"; echo '```'; cat p2_suites.log; echo '```'; fi; for f in revision_tests p2_call_edges_tests; do if [ -f "$f.raw" ] && grep -q "panicked\|error" "$f.raw"; then echo "tail of $f:"; echo '```'; tail -n 60 "$f.raw" | cut -c1-300; echo '```'; fi; done; if [ -f p2_trace_summary.txt ]; then echo "attribution (where each structural pass starts):"; echo '```'; head -c 30000 p2_trace_summary.txt; echo '```'; fi; } > comment.md
             gh pr comment "$pr" --body-file comment.md
           fi
       - uses: actions/upload-artifact@v4
