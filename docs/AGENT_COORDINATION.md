@@ -3527,3 +3527,24 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пост-#252 (O0=1...), Guard проходов не
   добавляет. Перепрогнать focused probe на
   мёржнутом дереве, cleanup, обновить body.
+- 2026-12-29: агент 3 Option-B СМЕРЖЕН #253
+  `1af5cdf` (head d4b5147; merge-коммит ветки
+  a00cc8d без rebase/force). ВАЖНО: агент смержил
+  сам после probe, без финального coordinator
+  diff мёржнутого дерева до мержа. Постфактум-
+  верификация координатора: родители 1af5cdf =
+  8969727+d4b5147; CI 6/6 на head; merged
+  tiers.rs инспектирован — inner возвращает
+  (report, StructuralFacts), Guard только при
+  budget, entry/final facts на месте, Phase C
+  rollback + insert_with_budget + budgeted
+  capsule сохранены, whole_program_mut цел;
+  пины p2 post-#252; temp-workflow в main нет;
+  merged-tree probe 52789769226 зелёный.
+  Принимается постфактум; правило на будущее:
+  self-merge только после coordinator-подтверждения
+  мёржнутого дерева. Option-B остатки закрыты
+  в измеримой части; STOP-residuals остаются
+  явными (worker stacks/queue, emitted host
+  runtime, PreparedProgram prep, generic/futamura
+  cache sizes, Arc publication).
