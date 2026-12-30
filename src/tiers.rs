@@ -522,9 +522,10 @@ pub fn optimize_program_with_tier_policy(
     optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None)
 }
 
-/// Budgeted counterpart of [`optimize_program_with_tier_policy`]. Only Phase B
-/// uses the budgeted whole-program implementation; verifier, scoped-scan,
-/// worker and cache internals intentionally remain on their existing paths.
+/// Budgeted counterpart of [`optimize_program_with_tier_policy`]. The caller's
+/// invocation budget is shared by Phase B, structural verification, Phase C
+/// workers/cache insertion, and the O3 translation capsule. Legacy entry points
+/// pass `None` and retain their original unbudgeted behavior.
 pub fn optimize_program_with_tier_policy_with_budget(
     prog: &mut CompiledProgram,
     tier: OptTier,
