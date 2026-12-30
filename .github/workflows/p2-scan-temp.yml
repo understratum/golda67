@@ -25,6 +25,16 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release --test p2_scan_count_tests -- --nocapture 2>&1 | tee p2_scan.log
+      - name: Target suites gate (temp, P2 S2/S4)
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            echo "=== revision_tests"; cargo test --release --test revision_tests 2>&1 | grep -E "^test |test result|panicked"
+            echo "=== p2_call_edges_tests"; cargo test --release --test p2_call_edges_tests 2>&1 | grep -E "^test |test result|panicked"
+          } | tee p2_suites.log
+          if grep -q "panicked\|FAILED\|failed;" p2_suites.log && ! grep -q "0 failed" p2_suites.log; then exit 1; fi
+          if grep -E "test result" p2_suites.log | grep -v " 0 failed" | grep -q "failed"; then exit 1; fi
       - name: Attribution probe (temp) - where each structural pass starts
         shell: bash
         env:
@@ -66,6 +76,7 @@ jobs:
             grep -E "P2SCAN|test result|panicked" p2_scan.log || echo "(no P2SCAN lines)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f p2_suites.log ]; then { echo "### target suites"; echo '```'; cat p2_suites.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f p2_trace_summary.txt ]; then { echo "### attribution"; echo '```'; head -c 60000 p2_trace_summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Comment on PR with the measured table (always; artifacts are not readable from the author sandbox)
         if: always()
