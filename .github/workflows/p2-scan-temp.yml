@@ -35,15 +35,15 @@ jobs:
             grep -E "P2SCAN|test result|panicked" p2_scan.log || echo "(no P2SCAN lines)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Comment on PR when the test failed
-        if: failure()
+      - name: Comment on PR with the measured table (always; artifacts are not readable from the author sandbox)
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
-            { echo "P2 S1 temp gate FAILED on $GITHUB_SHA. Tail of output:"; echo '```'; tail -n 80 p2_scan.log; echo '```'; } > comment.md
+            { echo "P2 S1 temp gate on $GITHUB_SHA (job: ${{ job.status }})"; echo '```'; grep -E "P2SCAN|test result|panicked" p2_scan.log || tail -n 80 p2_scan.log; echo '```'; } > comment.md
             gh pr comment "$pr" --body-file comment.md
           fi
       - uses: actions/upload-artifact@v4
