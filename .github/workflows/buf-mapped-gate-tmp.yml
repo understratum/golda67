@@ -1,8 +1,11 @@
 name: TEMP host non-scalar gate (full)
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
 permissions:
-  contents: write
+  contents: read
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -331,49 +334,45 @@ jobs:
           print('missing', missing, 'extra', extra, 'dups', dups)
           raise SystemExit(1 if (missing or extra or dups) else 0)
           PY
-      - name: Verdict (all gate parts)
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -u
-          fail=0
-          parts="lib focused compiler_tests full-c1 full-c2 full-c3 full-c4 full-c5 full-iso full-bins-examples full-doc"
-          {
-            echo "## TEMP full gate on ${GITHUB_SHA:0:7} (run ${GITHUB_RUN_ID})"
-            echo ""
-            echo "| part | RC |"
-            echo "|---|---|"
-          } > /tmp/verdict.md
-          for p in $parts; do
-            rc=$(cat gate-logs/$p.rc 2>/dev/null || echo missing)
-            echo "$p=$rc"
-            echo "| $p | $rc |" >> /tmp/verdict.md
-            if [ "$rc" != "0" ]; then fail=1; fi
-          done
-          {
-            echo ""
-            echo "### per-target RC (chunks)"
-            echo ""
-            echo '```'
-            for f in gate-logs/full-c*.targets gate-logs/full-iso.targets; do
-              [ -f "$f" ] && sed "s|^|$(basename $f .targets): |" "$f"
-            done
-            echo '```'
-            echo ""
-            echo "### failing lines (first 150)"
-            echo ""
-            echo '```'
-            grep -h -E "^test .* FAILED$|panicked at|test result: FAILED|^error(\[|:)" gate-logs/*.log 2>/dev/null | head -150
-            echo '```'
-          } >> /tmp/verdict.md
-          cat /tmp/verdict.md | head -c 60000
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/verdict.md > /dev/null 2>&1 || echo "::warning::comment post failed"
-          exit $fail
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gate-logs
           path: gate-logs/
+
+  verdict:
+    needs: gate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download gate logs
+        uses: actions/download-artifact@v4
+        with:
+          name: gate-logs
+          path: gate-logs
+      - name: Verdict (per part and per target)
+        shell: bash
+        run: |
+          set -u
+          fail=0
+          out=""
+          for p in lib focused compiler_tests full-c1 full-c2 full-c3 full-c4 full-c5 full-iso bins_examples doc; do
+            f=gate-logs/$p.rc
+            if [ -f "$f" ]; then rc=$(cat "$f"); else rc=missing; fi
+            out="${out}${p}=${rc}%0A"
+            [ "$rc" = "0" ] || fail=1
+          done
+          echo "::notice title=Verdict-parts::${out}"
+          tg=""
+          for f in gate-logs/full-c1.targets gate-logs/full-c2.targets gate-logs/full-c3.targets gate-logs/full-c4.targets gate-logs/full-c5.targets gate-logs/full-iso.targets; do
+            [ -f "$f" ] && tg="${tg}$(basename $f .targets): $(tr '\n' ' ' < $f)%0A"
+          done
+          echo "::notice title=Verdict-targets::${tg}"
+          bad=$(grep -h -v "=0$" gate-logs/*.targets 2>/dev/null | tr '\n' ' ')
+          echo "::notice title=Verdict-nonzero-targets::${bad:-none}"
+          echo "::notice title=Verdict-status::fail=${fail}"
+          exit $fail
