@@ -3119,3 +3119,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   local-unverified в body, мерж только по
   coordinator diff + CI 6/6; числа S1 — из CI-
   прогона его теста.
+- 2026-12-29: агент 3 сдал revision Option 2 как
+  PR #247, координатором смержен после чтения
+  diff и 6/6 (1da1048): program_clone.rs —
+  pre-clone walk по owned-аллокациям (ёмкости
+  Vec/String, inline только у heap-владельцев,
+  без padding; варианты Await/SimdVecLoop/
+  FieldLoad проверены координатором по ast.rs —
+  heap-детей нет, недоучёта нет) + clone_with_
+  budget (walk-оси nodes/work, allocation один
+  раз, poison при отказе); verified.rs —
+  аддитивный program_mut_with_budget (клон один
+  раз, legacy program_mut байт-в-байт прежний);
+  tiers.rs — O3 pre_opt_snapshot бюджетирован
+  отдельным зарядом, адаптер переведён на
+  budgeted accessor. Аддитивность clone+Phase B
+  запинена точно по осям. Явные residuals без
+  выдуманных формул: commit verifier и Arc —
+  вне бюджета (нужен отдельный budgeted verifier
+  пакет, если владелец захочет). Temp CI probe
+  воркфлоу убран агентом до финала (в diff нет).
