@@ -5809,10 +5809,6 @@ fn check_sret_inline_expansion(w: &StmtWitness, func: &SirFunc) -> WitnessVerdic
             }
         }
     }
-    if reg == 0 {
-        // No binding pins the allocation base; fail closed.
-        return deny(WD::PatternMismatch);
-    }
     let rank_of = |slot: usize| -> Option<usize> {
         let mut r = 0usize;
         for idx in 0..snap.locals.len() {
@@ -5826,6 +5822,13 @@ fn check_sret_inline_expansion(w: &StmtWitness, func: &SirFunc) -> WitnessVerdic
         }
         None
     };
+    // Allocation base: the site allocates consecutive fresh slots
+    // starting at the caller frame length. With >= 1 regular
+    // params the bindings pin the base (fresh = base + rank) and
+    // must agree with the frame length; with zero regular params
+    // no binding exists and the base is the frame length itself
+    // (the remap equality below then pins every slot use).
+    let frame_len = func.locals.len();
     let mut b0: Option<usize> = None;
     for j in 0..reg {
         let Some(r) = rank_of(snap.params[j].2) else {
@@ -5840,12 +5843,18 @@ fn check_sret_inline_expansion(w: &StmtWitness, func: &SirFunc) -> WitnessVerdic
             _ => {}
         }
     }
-    let Some(b0) = b0 else {
-        return deny(WD::PatternMismatch);
+    let b0 = match b0 {
+        Some(b) => {
+            if b < frame_len {
+                return deny(WD::DroppedEffect);
+            }
+            if b != frame_len {
+                return deny(WD::PatternMismatch);
+            }
+            b
+        }
+        None => frame_len,
     };
-    if b0 < func.locals.len() {
-        return deny(WD::DroppedEffect);
-    }
     let mut slot_map = std::collections::HashMap::new();
     {
         let mut r = 0usize;
