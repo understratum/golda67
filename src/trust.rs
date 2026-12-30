@@ -770,6 +770,22 @@ pub(crate) fn eval_expr(
                     return Ok(*arr_slot as i64);
                 }
             }
+            // DivOr/ModOr lazy authority (slice 1b semantics, theme B):
+            // the fallback evaluates ONLY on the trapping edges
+            // (b == 0, or a == i64::MIN && b == -1); on a valid
+            // divisor it is never evaluated -- the generic eager
+            // arg sweep below would trap/error on a fallback the
+            // lazy semantics skip. Arity != 3 falls through to the
+            // generic path (CTFE delegate Unsupported), preserving
+            // the pinned arity divergence vs reference/memory/VM.
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 {
+                let a = eval_expr(&args[0], slots, func_map, strings, stdout, steps)?;
+                let b = eval_expr(&args[1], slots, func_map, strings, stdout, steps)?;
+                if b == 0 || (a == i64::MIN && b == -1) {
+                    return Ok(eval_expr(&args[2], slots, func_map, strings, stdout, steps)?);
+                }
+                return Ok(if *func == StdFn::DivOr { a / b } else { a % b });
+            }
             // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
             if let Some(SirExpr::Var(arr_slot)) = args.first() {
                 if let InterpVal::Array(arr) = &slots[*arr_slot] {
@@ -1208,6 +1224,132 @@ pub fn validate_translation_capsule_with_policy(
             }
         },
     }
+}
+
+/// Budgeted counterpart of [`validate_translation_capsule_with_policy`].
+///
+/// The two owned witness programs use the existing measured deep-clone walk:
+/// each clone charges its traversal and one logical allocation bound before
+/// the ordinary value clone.  The legacy capsule checker then runs under the
+/// same thread-local verifier guard, so its existing structural passes charge
+/// the caller's invocation rather than silently starting a fresh allowance.
+///
+/// `PreparedProgram` preparation, witness metadata, and execution scratch are
+/// deliberately not assigned a synthetic charge here.  In particular, fuel
+/// records describe execution only and do not measure those allocations.
+pub fn validate_translation_capsule_with_policy_with_budget(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+    budget: &crate::input_budgets::InvocationBudget,
+) -> Result<usize, crate::diag::Diagnostic> {
+    let _guard = crate::verifier_budget::Guard::new(budget);
+    let span = unoptimized
+        .funcs
+        .first()
+        .map(|function| function.span)
+        .unwrap_or_else(|| crate::span::Span::new(0, 0));
+    let witness = (|| -> Result<FunctionCapsuleWitness, crate::diag::Diagnostic> {
+        let baseline = unoptimized
+            .clone_with_budget(budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))?;
+        let candidate = optimized
+            .clone_with_budget(budget)
+            .map_err(|error| budget.resource_diagnostic(span, &error))?;
+        Ok(FunctionCapsuleWitness {
+            baseline,
+            candidate,
+            function: "main".to_string(),
+            cases: vec![CapsuleCase {
+                arguments: Vec::new(),
+                fuel: 50_000,
+            }],
+        })
+    })();
+    let witness = match witness {
+        Ok(witness) => witness,
+        Err(error) => return Err(error),
+    };
+
+    let verdict = check_function_capsule(&witness);
+    // A verifier resource failure is returned as E0905, never hidden behind
+    // the capsule checker's InvalidSir denial or the legacy E0904 mapping.
+    if let Err(error) = budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span, &error));
+    }
+    let _ = admit_capsule(&verdict, policy, report);
+    use CapsuleDeny as CD;
+    let result = match &verdict {
+        CapsuleVerdict::Accept { agreed } => Ok(*agreed),
+        CapsuleVerdict::Deny(deny) => match deny {
+            CD::CaseInconclusive { .. } | CD::NoCases => {
+                if policy.is_certified() {
+                    Err(crate::diag::Diagnostic::error(
+                        "E0904",
+                        "bounded capsule translation inconclusive under certified policy (fuel/unsupported/engine prepare); refusing to admit optimized output",
+                        crate::span::Span::new(0, 0),
+                        "optimizer changed the scalar reference result",
+                    )
+                    .with_fix("report the source and compile with -O0 until the optimizer bug is fixed"))
+                } else {
+                    Ok(0)
+                }
+            }
+            CD::CaseMismatch { case } => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "bounded capsule translation mismatch on case {case}: optimized output disagrees with baseline"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::EngineDisagreement { case } => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "oracle engine disagreement on case {case} (tree oracle vs bytecode VM); refusing optimized output"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::SignatureMismatch => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: baseline/candidate signature mismatch",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::UnknownFunction => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: `main` not found in baseline or candidate",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::InvalidSir(code) => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                format!(
+                    "bounded capsule: invalid SIR in baseline or candidate ({code})"
+                ),
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            CD::InvalidRegion | CD::RegionNotClosed => Err(crate::diag::Diagnostic::error(
+                "E0904",
+                "bounded capsule: invalid region witness (function capsule expected)",
+                crate::span::Span::new(0, 0),
+                "optimizer changed the scalar reference result",
+            )
+            .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+        },
+    };
+    if let Err(error) = budget.ensure_ok() {
+        return Err(budget.resource_diagnostic(span, &error));
+    }
+    result
 }
 
 /// Exhaustive 8-bit (`u8`) Formal Verification of Peephole / Closed-Form / Magic-Multiplier Identities!
@@ -1695,13 +1837,22 @@ fn bool_typed(e: &SirExpr, func: &SirFunc) -> bool {
 /// Dropping the evaluation of `e` entirely (MulZero / BitXorSelf) is sound
 /// only when e is a leaf or a composition of non-trapping, effect-free ops.
 /// Calls and StdCalls are effects; Div/Rem/Index are traps; anything else
-/// (float ops, aggregates, SafeGetOr fallback) is conservatively denied.
+/// (float ops, aggregates) is conservatively denied. The classification
+/// mirrors the dictionary-free evaluator semantics (slices 1/1b):
+/// Div/Rem trap (ZeroDivisor/Overflow), Index traps (Bounds), while
+/// SafeDiv is total (0 on both edges), SafeGetOr is total with a lazy
+/// fallback, and DivOr/ModOr are total with a lazy fallback -- so those
+/// three are droppable exactly when every subexpression that can
+/// evaluate is droppable (for DivOr/ModOr: all three args, arity
+/// checked; a wrong-arity form errors instead of evaluating a value).
+/// Select is lazy, but either branch may be the evaluated one, so all
+/// three parts must be droppable.
 fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     match e {
         SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => Ok(()),
         SirExpr::Unary { expr, .. } => droppable(expr),
         SirExpr::Binary { op, lhs, rhs, .. } => {
-            if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) { return Err(WD::DroppedTrap); }
+            if matches!(op, BinOp::Div | BinOp::Rem) { return Err(WD::DroppedTrap); }
             droppable(lhs)?; droppable(rhs)
         }
         SirExpr::Select { cond, then_val, else_val } => { droppable(cond)?; droppable(then_val)?; droppable(else_val) }
@@ -1712,14 +1863,32 @@ fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
             if let Some(b) = base { droppable(b)?; }
             droppable(index)
         }
+        // SafeGetOr: total load (fallback on any miss), fallback lazy.
+        // The base is a slot read, which cannot trap or effect.
+        SirExpr::SafeGetOr { idx, fallback, .. } => { droppable(idx)?; droppable(fallback) }
+        // DivOr/ModOr: total with a lazy fallback (slice 1b). Droppable
+        // iff the arity is exact and every argument is droppable; the
+        // fallback may evaluate on the trapping edges, so it counts.
+        SirExpr::StdCall { func, args }
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 =>
+        {
+            for a in args { droppable(a)?; }
+            Ok(())
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => Err(WD::DroppedEffect),
-        SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } => Err(WD::DroppedTrap),
+        SirExpr::Index { .. } => Err(WD::DroppedTrap),
         _ => Err(WD::DroppedEffect),
     }
 }
 
 fn contains_call(e: &SirExpr) -> bool {
     match e {
+        // DivOr/ModOr are total, lazy-fallback forms (slice 1b), not
+        // calls for effect purposes: only a call inside their
+        // arguments counts.
+        SirExpr::StdCall { func, args } if matches!(func, StdFn::DivOr | StdFn::ModOr) => {
+            args.iter().any(contains_call)
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => true,
         SirExpr::Unary { expr, .. } => contains_call(expr),
         SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => contains_call(lhs) || contains_call(rhs),
@@ -1727,7 +1896,9 @@ fn contains_call(e: &SirExpr) -> bool {
         SirExpr::Fma { a, b, c } => contains_call(a) || contains_call(b) || contains_call(c),
         SirExpr::ArrayLit { elems, .. } => elems.iter().any(contains_call),
         SirExpr::ArrayRepeat { val, .. } => contains_call(val),
-        SirExpr::Index { idx, .. } | SirExpr::SafeGetOr { idx, .. } => contains_call(idx),
+        SirExpr::Index { idx, .. } => contains_call(idx),
+        // SafeGetOr's fallback evaluates on a miss, so calls there count.
+        SirExpr::SafeGetOr { idx, fallback, .. } => contains_call(idx) || contains_call(fallback),
         _ => false,
     }
 }
@@ -3251,7 +3422,9 @@ fn licm_expr_reads_mem(e: &SirExpr) -> bool {
 ///   * init reads only slots never written in the body
 ///     (recomputed writes incl. nested stmts and call kills);
 ///   * init is `droppable` -- a zero-trip loop must not gain a
-///     trap (denies Div/Rem/Index/SafeGetOr and effectful forms;
+///     trap (denies Div/Rem/Index and effectful forms; total
+///     SafeDiv/SafeGetOr pass when their evaluating parts are
+///     droppable);
 ///     the site's `is_side_effect_free` alone admits trapping
 ///     inits, which is exactly the design's adversarial case);
 ///   * the let's slot is written exactly once in the body (the
@@ -4193,7 +4366,7 @@ pub struct StmtWitness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
-    LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
+    LetAssignCollapse, DeadUnreadStore, InlineExpansion, SretInlineExpansion, SingleUseForward,
     CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold, CfgBlockMerge, CfgBranchLoadHoist, LenRematerialization }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
@@ -4207,6 +4380,7 @@ impl StmtRule {
             "let_assign_collapse" => Self::LetAssignCollapse,
             "dead_unread_store" => Self::DeadUnreadStore,
             "inline_expansion" => Self::InlineExpansion,
+            "sret_inline_expansion" => Self::SretInlineExpansion,
             "single_use_forward" => Self::SingleUseForward,
             "copy_alias" => Self::CopyAlias,
             "gvn_available" => Self::GvnAvailable,
@@ -4400,6 +4574,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::LetAssignCollapse => check_let_assign_collapse(w, func),
         StmtRule::DeadUnreadStore => check_dead_unread_store(w, func),
         StmtRule::InlineExpansion => check_inline_expansion(w, func),
+        StmtRule::SretInlineExpansion => check_sret_inline_expansion(w, func),
         StmtRule::SingleUseForward => check_single_use_forward(w),
         StmtRule::CopyAlias => check_copy_alias(w, func),
         StmtRule::GvnAvailable => check_gvn_available(w, func),
@@ -5075,13 +5250,14 @@ fn cf_seg_init(seg: &[SirStmt], i: usize) -> Option<&SirExpr> {
 /// Position obligation shared by all interpretations: at a
 /// non-strict occurrence every prelude let's initializer evaluates
 /// ahead of the enclosing statement, so each must be `droppable`.
-/// C7-local droppable: the shared `droppable` denies every
-/// Div/Rem/SafeDiv; a division by a nonzero constant (≠ -1, whose
-/// idiv overflows on INT_MIN) cannot trap, so it stays droppable
+/// C7-local droppable: the shared `droppable` denies Div/Rem
+/// (SafeDiv is total there and passes through the recursion
+/// below); a Div/Rem by a nonzero constant (≠ -1, whose idiv
+/// overflows on INT_MIN) cannot trap, so it stays droppable
 /// here. Divisions by variables keep the shared DroppedTrap deny.
 fn cf_droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     if let SirExpr::Binary { op, lhs, rhs, .. } = e {
-        if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) {
+        if matches!(op, BinOp::Div | BinOp::Rem) {
             if let SirExpr::Int(k) = rhs.as_ref() {
                 if *k != 0 && *k != -1 {
                     cf_droppable(lhs)?;
@@ -5401,26 +5577,440 @@ fn check_inline_expansion(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
     }
 }
 
-/// Admission gate for `inline_expansion` windows: structural
-/// obligations hard-deny at ANY policy (S12/S13/S14 precedent) —
-/// admit-with-record never applies. Accept increments
-/// `p7_admitted` (admit_stmt_witness pattern); deny moves no
-/// counters. The site additionally counts `algebraic_rewrites`
-/// post-admission only.
+/// Shared admission tail for the inline gates: Accept increments
+/// `p7_admitted`; Deny records the rejected class and then applies
+/// the common policy — Certified rejects (fail-closed), Legacy /
+/// Experimental admit-with-record (the `admit_stmt_witness`
+/// pattern). The policy rides on the report (`p7_policy`), set by
+/// the tier driver before any optimizer pass runs.
+fn admit_with_policy(
+    verdict: WitnessVerdict,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match verdict {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            !matches!(report.p7_policy, Policy::Certified)
+        }
+    }
+}
+
+/// Admission gate for `inline_expansion` windows — the common
+/// policy gate for whole-program inlining (slice 3, audit
+/// finding 8): `admit_with_policy` semantics (Certified
+/// fail-closed, Legacy admit-with-record). Previously this gate
+/// hard-denied at ANY policy (S12/S13/S14 precedent) while the
+/// SRET inliner and the CfgGraph-terminator path in whole_prog
+/// applied expansions with no gate at all; all inlining paths now
+/// share this admission (whole_prog normal + terminator events,
+/// superopt kernel, SRET via `admit_sret_inline_expansion`). The
+/// site additionally counts its own counters post-admission only.
 pub fn admit_inline_expansion(
     w: &StmtWitness,
     func: &SirFunc,
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
-    match check_stmt_witness(w, func) {
-        WitnessVerdict::Accept => {
-            report.p7_admitted += 1;
-            true
-        }
-        WitnessVerdict::Deny(_) => {
-            false
+    admit_with_policy(check_stmt_witness(w, func), report)
+}
+
+/// Checker-side mirror of the whole_prog SRET remap
+/// (`remap_sret_expr`): structural slot renaming through the
+/// listed forms; unlisted forms clone unchanged (the site's
+/// `other` arm) — mirrored exactly, quirk included, so the
+/// equality below proves the site output, not an idealization.
+fn cf_sret_remap_expr(
+    e: &SirExpr,
+    slot_map: &std::collections::HashMap<usize, usize>,
+) -> SirExpr {
+    let map_s = |s: usize| slot_map.get(&s).copied().unwrap_or(s);
+    match e {
+        SirExpr::Var(s) => SirExpr::Var(map_s(*s)),
+        SirExpr::Index { base_slot, idx, elem_size } => SirExpr::Index {
+            base_slot: map_s(*base_slot),
+            idx: Box::new(cf_sret_remap_expr(idx, slot_map)),
+            elem_size: *elem_size,
+        },
+        SirExpr::SafeGetOr { base_slot, len, idx, fallback } => SirExpr::SafeGetOr {
+            base_slot: map_s(*base_slot),
+            len: *len,
+            idx: Box::new(cf_sret_remap_expr(idx, slot_map)),
+            fallback: Box::new(cf_sret_remap_expr(fallback, slot_map)),
+        },
+        SirExpr::FieldLoad { base_slot, offset_slots } => SirExpr::FieldLoad {
+            base_slot: map_s(*base_slot),
+            offset_slots: *offset_slots,
+        },
+        SirExpr::ArrayLit { slot, elems } => SirExpr::ArrayLit {
+            slot: map_s(*slot),
+            elems: elems.iter().map(|x| cf_sret_remap_expr(x, slot_map)).collect(),
+        },
+        SirExpr::ArrayRepeat { slot, val, len } => SirExpr::ArrayRepeat {
+            slot: map_s(*slot),
+            val: Box::new(cf_sret_remap_expr(val, slot_map)),
+            len: *len,
+        },
+        SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
+            slot: map_s(*slot),
+            fields: fields.iter().map(|x| cf_sret_remap_expr(x, slot_map)).collect(),
+        },
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op: *op,
+            expr: Box::new(cf_sret_remap_expr(a, slot_map)),
+        },
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => SirExpr::Binary {
+            op: *op,
+            lhs: Box::new(cf_sret_remap_expr(lhs, slot_map)),
+            rhs: Box::new(cf_sret_remap_expr(rhs, slot_map)),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        },
+        SirExpr::FloatBin { op, lhs, rhs, fast_math } => SirExpr::FloatBin {
+            op: *op,
+            lhs: Box::new(cf_sret_remap_expr(lhs, slot_map)),
+            rhs: Box::new(cf_sret_remap_expr(rhs, slot_map)),
+            fast_math: *fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma {
+            a: Box::new(cf_sret_remap_expr(a, slot_map)),
+            b: Box::new(cf_sret_remap_expr(b, slot_map)),
+            c: Box::new(cf_sret_remap_expr(c, slot_map)),
+        },
+        SirExpr::Select { cond, then_val, else_val } => SirExpr::Select {
+            cond: Box::new(cf_sret_remap_expr(cond, slot_map)),
+            then_val: Box::new(cf_sret_remap_expr(then_val, slot_map)),
+            else_val: Box::new(cf_sret_remap_expr(else_val, slot_map)),
+        },
+        SirExpr::Lea { base, index, scale, disp } => SirExpr::Lea {
+            base: base.as_ref().map(|b| Box::new(cf_sret_remap_expr(b, slot_map))),
+            index: Box::new(cf_sret_remap_expr(index, slot_map)),
+            scale: *scale,
+            disp: *disp,
+        },
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Bswap(a) => SirExpr::Bswap(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Blsr(a) => SirExpr::Blsr(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Blsi(a) => SirExpr::Blsi(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Abs(a) => SirExpr::Abs(Box::new(cf_sret_remap_expr(a, slot_map))),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+        ),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+        ),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+        ),
+        SirExpr::Min(a, b) => SirExpr::Min(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+        ),
+        SirExpr::Max(a, b) => SirExpr::Max(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+        ),
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(
+            Box::new(cf_sret_remap_expr(a, slot_map)),
+            Box::new(cf_sret_remap_expr(b, slot_map)),
+            Box::new(cf_sret_remap_expr(c, slot_map)),
+        ),
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name: func_name.clone(),
+            args: args.iter().map(|x| cf_sret_remap_expr(x, slot_map)).collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func: *func,
+            args: args.iter().map(|x| cf_sret_remap_expr(x, slot_map)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Checker-side mirror of the whole_prog SRET body remap
+/// (`remap_sret_body`), including the `other => clone` arm.
+fn cf_sret_remap_body(
+    stmts: &[SirStmt],
+    slot_map: &std::collections::HashMap<usize, usize>,
+    callee_sret_slot: usize,
+    caller_arr_slot: usize,
+) -> Vec<SirStmt> {
+    let map_s = |s: usize| slot_map.get(&s).copied().unwrap_or(s);
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        match st {
+            SirStmt::Expr(SirExpr::StdCall {
+                func: StdFn::SretStore { field },
+                args,
+            }) if args.len() == 2 && args[0] == SirExpr::Var(callee_sret_slot) => {
+                out.push(SirStmt::FieldAssign {
+                    base_slot: caller_arr_slot,
+                    offset_slots: *field,
+                    val: cf_sret_remap_expr(&args[1], slot_map),
+                });
+            }
+            SirStmt::Expr(SirExpr::StdCall {
+                func: StdFn::SliceSet { .. },
+                args,
+            }) if args.len() == 3 && args[0] == SirExpr::Var(callee_sret_slot) => {
+                out.push(SirStmt::IndexAssign {
+                    base_slot: caller_arr_slot,
+                    idx: cf_sret_remap_expr(&args[1], slot_map),
+                    val: cf_sret_remap_expr(&args[2], slot_map),
+                });
+            }
+            SirStmt::Let { slot, init } => out.push(SirStmt::Let {
+                slot: map_s(*slot),
+                init: cf_sret_remap_expr(init, slot_map),
+            }),
+            SirStmt::Assign { slot, val } => out.push(SirStmt::Assign {
+                slot: map_s(*slot),
+                val: cf_sret_remap_expr(val, slot_map),
+            }),
+            SirStmt::FieldAssign { base_slot, offset_slots, val } => {
+                out.push(SirStmt::FieldAssign {
+                    base_slot: map_s(*base_slot),
+                    offset_slots: *offset_slots,
+                    val: cf_sret_remap_expr(val, slot_map),
+                })
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => out.push(SirStmt::IndexAssign {
+                base_slot: map_s(*base_slot),
+                idx: cf_sret_remap_expr(idx, slot_map),
+                val: cf_sret_remap_expr(val, slot_map),
+            }),
+            SirStmt::Expr(e) => out.push(SirStmt::Expr(cf_sret_remap_expr(e, slot_map))),
+            SirStmt::If { cond, then_body, else_body } => out.push(SirStmt::If {
+                cond: cf_sret_remap_expr(cond, slot_map),
+                then_body: cf_sret_remap_body(then_body, slot_map, callee_sret_slot, caller_arr_slot),
+                else_body: cf_sret_remap_body(else_body, slot_map, callee_sret_slot, caller_arr_slot),
+            }),
+            SirStmt::Switch { scrut, cases, default_body } => out.push(SirStmt::Switch {
+                scrut: cf_sret_remap_expr(scrut, slot_map),
+                cases: cases
+                    .iter()
+                    .map(|(vs, b)| {
+                        (
+                            vs.clone(),
+                            cf_sret_remap_body(b, slot_map, callee_sret_slot, caller_arr_slot),
+                        )
+                    })
+                    .collect(),
+                default_body: cf_sret_remap_body(
+                    default_body,
+                    slot_map,
+                    callee_sret_slot,
+                    caller_arr_slot,
+                ),
+            }),
+            other => out.push(other.clone()),
         }
     }
+    out
+}
+
+/// SRET envelope mirror: the normalized callee body the site
+/// accepts contains no While/ForRange/CfgGraph/TailCallSelf at
+/// any depth and no (mutual) recursion through its own name.
+fn sret_envelope_denies(stmts: &[SirStmt], self_name: &str) -> bool {
+    fn expr_denies(e: &SirExpr, self_name: &str) -> bool {
+        if let SirExpr::Call { func_name, args } = e {
+            if func_name == self_name {
+                return true;
+            }
+            return args.iter().any(|a| expr_denies(a, self_name));
+        }
+        crate::sir_verify::expr_children(e).any(|c| expr_denies(c, self_name))
+    }
+    stmts.iter().any(|s| match s {
+        SirStmt::While { .. } | SirStmt::ForRange { .. } | SirStmt::CfgGraph { .. }
+        | SirStmt::TailCallSelf { .. } => true,
+        SirStmt::If { cond, then_body, else_body } => {
+            expr_denies(cond, self_name)
+                || sret_envelope_denies(then_body, self_name)
+                || sret_envelope_denies(else_body, self_name)
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            expr_denies(scrut, self_name)
+                || cases.iter().any(|(_, b)| sret_envelope_denies(b, self_name))
+                || sret_envelope_denies(default_body, self_name)
+        }
+        SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+            expr_denies(init, self_name)
+        }
+        SirStmt::Return(Some(e)) => expr_denies(e, self_name),
+        SirStmt::IndexAssign { idx, val, .. } => expr_denies(idx, self_name) || expr_denies(val, self_name),
+        SirStmt::FieldAssign { val, .. } => expr_denies(val, self_name),
+        _ => false,
+    })
+}
+
+/// `sret_inline_expansion` (slice 3, audit finding 8): window is
+/// one statement-level `Expr(Call{callee, args})` whose last arg
+/// is `SretBorrow(Var(caller_slot))`; `after` is the site's
+/// expansion segment — one binding `Let` per regular parameter
+/// (source-order args, fresh slots) followed by the remapped
+/// normalized callee body. The checker re-derives everything:
+/// snapshot envelope (last param `__sret`, size bound, no loops /
+/// CfgGraph / tail-calls / self-recursion), exact binding order
+/// and shapes, fresh-slot disjointness (pairwise, vs caller-slot
+/// reads, vs the caller frame passed in `func`), the consecutive
+/// allocation rank the site uses (locals order skipping the
+/// sret slot, rebased at the first binding), and finally the
+/// remapped body via the mirrored remap — equality, not trust.
+fn check_sret_inline_expansion(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let Some(snap) = w.callee.as_deref() else {
+        return deny(WD::PatternMismatch);
+    };
+    let Some((_, _, sret_slot)) = snap.params.last() else {
+        return deny(WD::PatternMismatch);
+    };
+    let sret_slot = *sret_slot;
+    if snap.params.last().map(|p| p.0.as_str()) != Some("__sret") || snap.body.len() > 32 {
+        return deny(WD::PatternMismatch);
+    }
+    if sret_envelope_denies(&snap.body, &snap.name) {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::Expr(SirExpr::Call { func_name, args }) = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    if func_name != &snap.name || args.len() != snap.params.len() || args.is_empty() {
+        return deny(WD::PatternMismatch);
+    }
+    let Some(SirExpr::StdCall {
+        func: StdFn::SretBorrow,
+        args: bargs,
+    }) = args.last()
+    else {
+        return deny(WD::PatternMismatch);
+    };
+    if bargs.len() != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirExpr::Var(caller_slot) = &bargs[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    let caller_slot = *caller_slot;
+    let reg = snap.params.len() - 1;
+    if w.after.len() != reg + snap.body.len() {
+        return deny(WD::PatternMismatch);
+    }
+    let mut fresh: Vec<usize> = Vec::with_capacity(reg);
+    for i in 0..reg {
+        match &w.after[i] {
+            SirStmt::Let { slot, init } if init == &args[i] => fresh.push(*slot),
+            _ => return deny(WD::PatternMismatch),
+        }
+    }
+    let mut arg_reads = std::collections::HashSet::new();
+    for a in args {
+        collect_expr_var_reads(a, &mut arg_reads);
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for fslot in &fresh {
+            if !seen.insert(*fslot)
+                || arg_reads.contains(fslot)
+                || *fslot == caller_slot
+                || *fslot < func.locals.len()
+            {
+                return deny(WD::DroppedEffect);
+            }
+        }
+    }
+    let rank_of = |slot: usize| -> Option<usize> {
+        let mut r = 0usize;
+        for idx in 0..snap.locals.len() {
+            if idx == sret_slot {
+                continue;
+            }
+            if idx == slot {
+                return Some(r);
+            }
+            r += 1;
+        }
+        None
+    };
+    // Allocation base: the site allocates consecutive fresh slots
+    // starting at the caller frame length. With >= 1 regular
+    // params the bindings pin the base (fresh = base + rank) and
+    // must agree with the frame length; with zero regular params
+    // no binding exists and the base is the frame length itself
+    // (the remap equality below then pins every slot use).
+    let frame_len = func.locals.len();
+    let mut b0: Option<usize> = None;
+    for j in 0..reg {
+        let Some(r) = rank_of(snap.params[j].2) else {
+            return deny(WD::PatternMismatch);
+        };
+        let Some(base) = fresh[j].checked_sub(r) else {
+            return deny(WD::PatternMismatch);
+        };
+        match b0 {
+            None => b0 = Some(base),
+            Some(b) if b != base => return deny(WD::PatternMismatch),
+            _ => {}
+        }
+    }
+    let b0 = match b0 {
+        Some(b) => {
+            if b < frame_len {
+                return deny(WD::DroppedEffect);
+            }
+            if b != frame_len {
+                return deny(WD::PatternMismatch);
+            }
+            b
+        }
+        None => frame_len,
+    };
+    let mut slot_map = std::collections::HashMap::new();
+    {
+        let mut r = 0usize;
+        for idx in 0..snap.locals.len() {
+            if idx == sret_slot {
+                continue;
+            }
+            slot_map.insert(idx, b0 + r);
+            r += 1;
+        }
+    }
+    for j in 0..reg {
+        if slot_map.get(&snap.params[j].2) != Some(&fresh[j]) {
+            return deny(WD::PatternMismatch);
+        }
+    }
+    if cf_sret_remap_body(&snap.body, &slot_map, sret_slot, caller_slot) != w.after[reg..] {
+        return deny(WD::PatternMismatch);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `sret_inline_expansion`: common policy
+/// semantics (`admit_with_policy`), same as `admit_inline_expansion`.
+pub fn admit_sret_inline_expansion(
+    w: &StmtWitness,
+    func: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    admit_with_policy(check_stmt_witness(w, func), report)
 }
 
 /// Collect every slot read by `e` (Var plus implicit base/magic slots).
@@ -5989,7 +6579,11 @@ fn cf14_subst_stmt(
 /// `single_use_forward` (C14): window `[Let{s,init}, between...,
 /// use]`; after drops the Let and substitutes init at the single
 /// read. The checker recounts everything: init is pure-scalar
-/// forwardable and does not read s; s is read exactly once in the
+/// forwardable, does not read s, and is `droppable` under the
+/// slice-1/1b classification (forwarding must not skip a trap on
+/// paths that bypass the use nor move one across intervening
+/// effects; droppable inits are finite and trap-free, hence
+/// terminating); s is read exactly once in the
 /// window (in the use stmt) and written nowhere after the Let;
 /// deps(init) are untouched by interference in `between` and by
 /// pre-read interference inside the use stmt (slot writes,
@@ -6062,6 +6656,16 @@ fn check_single_use_forward(w: &StmtWitness) -> WitnessVerdict {
     if !cf14_pure_scalar_forwardable(init) || deps.contains(&s) {
         return deny(WD::PatternMismatch);
     }
+    // Trap/effect preservation (audit finding 6): forwarding drops
+    // the Let's evaluation on every path that bypasses the use
+    // (an early return in `between`, an untaken branch around the
+    // use, a zero-trip loop) and moves it after intervening
+    // effects otherwise. Sound only when init cannot trap, error,
+    // or effect at all -- exactly `droppable` (div/rem and
+    // NaN-erroring float ops deny; total SafeDiv passes when its
+    // operands droppable). Hard deny at any policy, like every
+    // other C14 obligation.
+    if let Err(d) = droppable(init) { return deny(d); }
     // The checker performs the substitution itself and compares.
     let Some(substituted) = cf14_subst_stmt(use_stmt, s, init) else {
         return deny(WD::PatternMismatch);

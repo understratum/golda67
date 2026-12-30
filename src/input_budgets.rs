@@ -243,6 +243,11 @@ impl InvocationBudget {
         self.state.limits
     }
 
+    /// Whether two handles share the same invocation counters.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     fn lock_counters(&self) -> MutexGuard<'_, BudgetCounters> {
         // A panic in unrelated compiler code must not turn a later resource
         // diagnostic into a second panic.  The counters remain usable after

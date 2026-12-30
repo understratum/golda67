@@ -26,6 +26,7 @@ const CACHE_SCHEMA: u32 = 2;
 const FUNCTION_CACHE_ENTRY_CAP: usize = 2048;
 const FUNCTION_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
 struct CacheEntry {
     input: SirFunc,
     structs: Vec<StructDef>,
@@ -369,6 +370,70 @@ impl FunctionCache {
         self.retained_bytes = retained_bytes;
         self.next_id = next_id;
     }
+    /// Budgeted counterpart of `insert`.  The existing retained-entry measure
+    /// is charged only when the entry will actually be retained.  The dry-run
+    /// below mirrors the legacy eviction loop without mutating the cache, so a
+    /// budget failure cannot evict an old entry or publish a partial insertion.
+    fn insert_with_budget(
+        &mut self,
+        hash: u64,
+        entry: CacheEntry,
+        budget: &InvocationBudget,
+    ) -> Result<(), (crate::input_budgets::BudgetError, CacheEntry)> {
+        let Some(bytes) = retained_entry_size(&entry) else { return Ok(()); };
+        if self.entry_cap == 0 || bytes > self.byte_cap { return Ok(()); }
+        if self.retained_bytes.checked_add(bytes).is_none() { return Ok(()); }
+        let id = self.next_id;
+        let Some(next_id) = id.checked_add(1) else { return Ok(()); };
+        if self.entries.checked_add(1).is_none() { return Ok(()); }
+
+        // Determine the exact number of legacy FIFO evictions before charging
+        // or mutating.  This is control-flow planning, not a new size formula.
+        let (evictions, final_retained_bytes) = {
+            let mut entries = self.entries;
+            let mut retained_bytes = self.retained_bytes;
+            let mut oldest = self.oldest.iter();
+            let mut count = 0usize;
+            loop {
+                let Some(total) = retained_bytes.checked_add(bytes) else { return Ok(()); };
+                if entries < self.entry_cap && total <= self.byte_cap { break (count, total); }
+                let Some((hash, id)) = oldest.next() else { return Ok(()); };
+                let Some(slot_bytes) = self.buckets.get(hash).and_then(|bucket| {
+                    bucket.iter().find(|slot| slot.id == *id).map(|slot| slot.bytes)
+                }) else { return Ok(()); };
+                let Some(next_retained) = retained_bytes.checked_sub(slot_bytes) else { return Ok(()); };
+                let Some(next_entries) = entries.checked_sub(1) else { return Ok(()); };
+                retained_bytes = next_retained;
+                entries = next_entries;
+                count += 1;
+            }
+        };
+
+        // Charge before the first eviction or HashMap/Vec allocation.  The
+        // logical unit is exactly the existing retained_entry_size bound;
+        // HashMap bucket storage and allocator padding remain outside it.
+        if let Err(error) = budget.charge_allocation_bytes(bytes) {
+            return Err((error, entry));
+        }
+        for _ in 0..evictions {
+            if self.evict_oldest().is_none() {
+                // The dry-run and mutation use the same &mut self state.  Keep
+                // this defensive check fail-closed if that invariant breaks.
+                let error = crate::input_budgets::BudgetError::allocation_failed(
+                    "function cache eviction plan changed during insertion",
+                );
+                budget.record_failure(error.clone());
+                return Err((error, entry));
+            }
+        }
+        let entries = self.entries.checked_add(1).expect("entry count was checked before charging");
+        self.buckets.entry(hash).or_default().push(CacheSlot { id, bytes, entry });
+        self.oldest.push_back((hash, id));
+        self.entries = entries;
+        self.retained_bytes = final_retained_bytes;
+        self.next_id = next_id;
+        Ok(())
+    }
 }
 static INCREMENTAL_FUNC_CACHE: Mutex<Option<FunctionCache>> = Mutex::new(None);
 
@@ -454,12 +519,26 @@ pub fn optimize_program_with_tier_policy(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: crate::trust::Policy,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None).map(|(report,_)|report)
+}
+
+/// Crate-internal (P2 S3): the legacy policy path, also returning the structural
+/// facts of the optimizer's final verification of `prog`. Used by the budget-free
+/// compile handoff; the public signatures above are unchanged.
+pub(crate) fn optimize_program_with_tier_policy_facts(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+) -> Result<(SuperoptReport, crate::verified::StructuralFacts), crate::diag::Diagnostic> {
     optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, None)
 }
 
-/// Budgeted counterpart of [`optimize_program_with_tier_policy`]. Only Phase B
-/// uses the budgeted whole-program implementation; verifier, scoped-scan,
-/// worker and cache internals intentionally remain on their existing paths.
+/// Budgeted counterpart of [`optimize_program_with_tier_policy`]. The caller's
+/// invocation budget is shared by Phase B, structural verification, Phase C
+/// workers/cache insertion, and the O3 translation capsule. Legacy entry points
+/// pass `None` and retain their original unbudgeted behavior.
 pub fn optimize_program_with_tier_policy_with_budget(
     prog: &mut CompiledProgram,
     tier: OptTier,
@@ -468,7 +547,7 @@ pub fn optimize_program_with_tier_policy_with_budget(
     policy: crate::trust::Policy,
     budget: &InvocationBudget,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
-    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, Some(budget))
+    optimize_program_with_tier_policy_inner(prog, tier, cpu, pgo_weights, policy, Some(budget)).map(|(report,_)|report)
 }
 
 fn optimize_program_with_tier_policy_inner(
@@ -478,9 +557,16 @@ fn optimize_program_with_tier_policy_inner(
     pgo_weights: Option<&HashMap<String, u64>>,
     policy: crate::trust::Policy,
     budget: Option<&InvocationBudget>,
-) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+) -> Result<(SuperoptReport, crate::verified::StructuralFacts), crate::diag::Diagnostic> {
     ensure_tier_budget(budget, prog)?;
-    crate::sir_verify::verify_program(prog)?;
+    // The legacy verifier entry points intentionally do not install a guard.
+    // Install one only for the budgeted tiers invocation so every existing
+    // structural verification pass observes the caller's shared counters.
+    let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
+    // Mandatory entry pass. Its facts are the result unless a later pass changes
+    // the program; the O0 and scoped early returns change nothing after it.
+    // This is the same single structural pass as verify_program, with call edges.
+    let mut facts = crate::verified::verify_structural_facts(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
     total_report.p7_policy = policy;
     // A program that passes mandatory verification but still trips the
@@ -494,17 +580,27 @@ fn optimize_program_with_tier_policy_inner(
     if scoped_result.is_err() {
         prog.report = total_report.clone();
         ensure_tier_budget(budget, prog)?;
-        return Ok(total_report);
+        return Ok((total_report, facts));
     }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
         ensure_tier_budget(budget, prog)?;
-        return Ok(total_report);
+        return Ok((total_report, facts));
     }
 
     // Snapshot unoptimized SIR at `-O3` for Alive2-style Translation Validation!
+    // This is a distinct allocation from the revision candidate and the Phase-B
+    // transaction snapshot.  The budgeted path charges it independently; the
+    // legacy `None` path retains the original derived clone.
     let pre_opt_snapshot = if tier == OptTier::O3 {
-        Some(prog.clone())
+        match budget {
+            Some(budget) => Some(prog.clone_with_budget(budget).map_err(|error| {
+                let span = prog.funcs.first().map(|f| f.span)
+                    .unwrap_or_else(|| crate::span::Span::new(0, 0));
+                budget.resource_diagnostic(span, &error)
+            })?),
+            None => Some(prog.clone()),
+        }
     } else {
         None
     };
@@ -603,14 +699,17 @@ fn optimize_program_with_tier_policy_inner(
     let workers=if funcs_snapshot.len()>=4 {
         std::thread::available_parallelism().map_or(1,|n|n.get()).min(4)
     } else { 1 };
-    let results: Vec<(SirFunc, SuperoptReport, bool)> = if workers>=2 && funcs_snapshot.len()>=4 {
+    let results: Vec<(usize, Result<(SirFunc, SuperoptReport, bool), (crate::diag::Diagnostic, SirFunc)>)> = if workers>=2 && funcs_snapshot.len()>=4 {
         let queue=Mutex::new(funcs_snapshot.into_iter().enumerate());
         let run=|| {
             let mut results=Vec::new();
             loop {
                 let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
                 let Some((index,f))=next else { break; };
-                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu,policy)));
+                // Drain every input slot even after a sticky budget failure.
+                // Each error carries its input so reassembly can restore it.
+                let result=optimize_single_function_cached(f,&structs,tier,cpu,policy,budget);
+                results.push((index,result));
             }
             results
         };
@@ -624,21 +723,41 @@ fn optimize_program_with_tier_policy_inner(
             let mut results=run();
             for handle in handles { results.extend(handle.join().expect("optimizer worker panicked")); }
             results.sort_unstable_by_key(|(index,_)|*index);
-            results.into_iter().map(|(_,r)|r).collect()
+            results
         })
     } else {
-        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu,policy)).collect()
+        funcs_snapshot.into_iter().enumerate().map(|(index,f)| {
+            (index,optimize_single_function_cached(f,&structs,tier,cpu,policy,budget))
+        }).collect()
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
-    for (opt_f, f_rep, cache_hit) in results {
-        new_funcs.push(opt_f);
-        merge_report(&mut total_report, f_rep);
-        if cache_hit {
-            total_report.incremental_cache_hits += 1;
+    let mut first_error = None;
+    for (_, result) in results {
+        match result {
+            Ok((opt_f, f_rep, cache_hit)) => {
+                new_funcs.push(opt_f);
+                merge_report(&mut total_report, f_rep);
+                if cache_hit {
+                    total_report.incremental_cache_hits += 1;
+                }
+            }
+            Err((error, original)) => {
+                // A worker may fail after earlier siblings succeeded.  Keep
+                // every input position: successful siblings retain their
+                // results, while failed and not-yet-processed functions are
+                // restored from the ownership carried by the error.
+                new_funcs.push(original);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
     }
     prog.funcs = new_funcs;
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     ensure_tier_budget(budget, prog)?;
 
     crate::sir_verify::verify_program(prog)?;
@@ -657,20 +776,32 @@ fn optimize_program_with_tier_policy_inner(
         total_report.multiversioned_funcs += mv.len();
         ensure_tier_budget(budget, prog)?;
         if let Some(ref pre) = pre_opt_snapshot {
-            match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
-                Ok(validated) => total_report.alive2_validated_rewrites += validated,
-                Err(message) => return Err(crate::diag::Diagnostic::error(
-                    "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
-                    .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+            if let Some(budget) = budget {
+                match crate::trust::validate_translation_capsule_with_policy_with_budget(
+                    pre, prog, policy, &mut total_report, budget,
+                ) {
+                    Ok(validated) => total_report.alive2_validated_rewrites += validated,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                // Keep the legacy entry point and its E0904 mapping unchanged.
+                match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
+                    Ok(validated) => total_report.alive2_validated_rewrites += validated,
+                    Err(message) => return Err(crate::diag::Diagnostic::error(
+                        "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
+                        .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
+                }
             }
         }
     }
     ensure_tier_budget(budget, prog)?;
 
-    crate::sir_verify::verify_program(prog)?;
+    // Final pass: the last change to `prog` precedes it, so its facts describe
+    // the published program. This is the handoff source (P2 S3).
+    facts = crate::verified::verify_structural_facts(prog)?;
     prog.report = total_report.clone();
     ensure_tier_budget(budget, prog)?;
-    Ok(total_report)
+    Ok((total_report, facts))
 }
 
 fn optimize_single_function_cached(
@@ -679,14 +810,22 @@ fn optimize_single_function_cached(
     tier: OptTier,
     cpu: &CpuFeatures,
     policy: crate::trust::Policy,
-) -> (SirFunc, SuperoptReport, bool) {
+    budget: Option<&InvocationBudget>,
+) -> Result<(SirFunc, SuperoptReport, bool), (crate::diag::Diagnostic, SirFunc)> {
+    let _guard = budget.map(|budget| crate::verifier_budget::Guard::new(budget));
+    if let Some(budget) = budget {
+        if let Err(error) = budget.ensure_ok() {
+            let diagnostic = budget.resource_diagnostic(func.span, &error);
+            return Err((diagnostic, func));
+        }
+    }
     // Neither cache identity nor the function passes model a symbolic scoped
     // worker binding and its program-wide lifetime. Preserve a direct owner or
     // participant function without looking it up, transforming it, or
     // caching it. This is defense in depth, not an enabling verifier; earlier
     // and later program-wide phases remain outside this guard.
     if crate::sir_scope_confinement::has_direct_capability(&func) {
-        return (func,SuperoptReport::default(),false);
+        return Ok((func,SuperoptReport::default(),false));
     }
     let key = fnv1a_hash_func(&func, structs, tier, cpu);
     // P7 admission policy changes which rewrites may be applied (see
@@ -697,7 +836,7 @@ fn optimize_single_function_cached(
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
             if let Some((cached_f,cached_rep)) = map.lookup_with_policy(key,&func,structs,tier,cpu,policy) {
-                return (cached_f,cached_rep,true);
+                return Ok((cached_f,cached_rep,true));
             }
         }
     }
@@ -766,11 +905,19 @@ fn optimize_single_function_cached(
 
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
         let map = guard.get_or_insert_with(FunctionCache::default);
-        map.insert(key,CacheEntry { input:original,structs:structs.to_vec(),tier,
-            cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() });
+        let entry=CacheEntry { input:original,structs:structs.to_vec(),tier,
+            cpu:cpu.clone(),policy,output:func.clone(),report:rep.clone() };
+        if let Some(budget) = budget {
+            if let Err((error, entry)) = map.insert_with_budget(key,entry,budget) {
+                let diagnostic = budget.resource_diagnostic(func.span,&error);
+                return Err((diagnostic, entry.input));
+            }
+        } else {
+            map.insert(key,entry);
+        }
     }
 
-    (func, rep, false)
+    Ok((func, rep, false))
 }
 
 pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
@@ -931,7 +1078,7 @@ mod cache_regressions {
                     guard.get_or_insert_with(FunctionCache::default).insert(key,stale);
                 }
                 for _ in 0..2 {
-                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy);
+                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy,None).unwrap();
                     assert!(!hit,"case={case} tier={tier:?}");
                     assert_eq!(out,f,"case={case} tier={tier:?}");
                 }
@@ -1072,8 +1219,8 @@ mod cache_regressions {
             let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
             guard.replace(FunctionCache::with_limits(1,1))
         };
-        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
-        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
+        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy,None).unwrap();
+        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy,None).unwrap();
         assert!(!first.2); assert!(!second.2);
         assert_eq!(first.0,second.0);
         *INCREMENTAL_FUNC_CACHE.lock().unwrap()=previous;
@@ -1113,13 +1260,14 @@ pub fn optimize_revision_with_tier(
     pgo_weights:Option<&HashMap<String,u64>>,
 )->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
     let mut transaction=baseline.edit();
-    let report=optimize_program_with_tier(transaction.program_mut(),tier,cpu,pgo_weights)?;
+    let report=optimize_program_with_tier(transaction.whole_program_mut(),tier,cpu,pgo_weights)?;
     let candidate=transaction.commit()?;
     Ok((candidate,report))
 }
 
-/// Budgeted revision adapter for the Phase-B slice. The legacy clone and
-/// commit verifier remain outside this budget; baseline is never a fallback.
+/// Budgeted revision adapter for the Phase-B slice, lazy candidate clone and
+/// commit verifier.  The legacy wrapper is unchanged.  Arc publication remains
+/// an explicit residual; baseline is never a fallback on an error.
 pub fn optimize_revision_with_tier_with_budget(
     baseline:&crate::verified::VerifiedRevision,
     tier:OptTier,
@@ -1129,11 +1277,19 @@ pub fn optimize_revision_with_tier_with_budget(
 )->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
     ensure_tier_budget(Some(budget),baseline.program())?;
     let mut transaction=baseline.edit();
-    let report=optimize_program_with_tier_with_budget(transaction.program_mut(),tier,cpu,pgo_weights,budget)?;
+    let report=optimize_program_with_tier_with_budget(
+        transaction.program_mut_with_budget(budget)?,
+        tier,
+        cpu,
+        pgo_weights,
+        budget,
+    )?;
     ensure_tier_budget(Some(budget),baseline.program())?;
-    let candidate=transaction.commit()?;
+    let candidate=transaction.commit_with_budget(budget)?;
     Ok((candidate,report))
 }
 
 #[cfg(test)]
 mod r24_budget_tests;
+#[cfg(test)]
+mod option_b_budget_tests;

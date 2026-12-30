@@ -4191,12 +4191,12 @@ fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFun
         S::Let {init,..}|S::Assign {val:init,..}|S::Expr(init)|S::Return(Some(init))=>exprs.push(init),
         S::IndexAssign {idx,val,..}=>exprs.extend([idx,val]),S::FieldAssign {val,..}=>exprs.push(val),
         S::If {cond,then_body,else_body}=>{exprs.push(cond);stmts.extend(then_body);stmts.extend(else_body);},
-        S::While {cond,body}=>{exprs.push(cond);stmts.extend(body);},S::ForRange {start,end,body,is_parallel,..}=>{exprs.extend([start,end]);stmts.extend(body);if *is_parallel{for n in ["__rt_sched_fork","__rt_sched_wait","__rt_sched_workers"]{names.insert(n);}}},
+        S::While {cond,body}=>{exprs.push(cond);stmts.extend(body);},S::ForRange {start,end,body,is_parallel,..}=>{exprs.extend([start,end]);stmts.extend(body);if *is_parallel{for n in ["__rt_scope_fork_registered","__rt_scope_wait_exact","__rt_sched_workers","__rt_sched_mmap","__rt_sched_store"]{names.insert(n);}}},
         S::Switch {scrut,cases,default_body}=>{exprs.push(scrut);stmts.extend(default_body);for (_,b)in cases{stmts.extend(b);}},
         S::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term{T::Branch {cond,..}|T::Return(Some(cond))=>exprs.push(cond),_=>{}}},
         S::TailCallSelf {args}=>exprs.extend(args),S::Prefetch {idx,..}=>exprs.push(idx),_=>{},
     }}
-    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}if matches!(e,E::Await{..}){names.insert("__rt_sched_value");}if matches!(e,E::ParReduce{..}){for n in ["__rt_sched_mmap","__rt_sched_fork","__rt_sched_wait","__rt_sched_load","__rt_sched_store","__rt_sched_workers"]{names.insert(n);}}exprs.extend(crate::sir_verify::expr_children(e));}
+    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}if matches!(e,E::Await{..}){names.insert("__rt_sched_value");}if matches!(e,E::ParReduce{..}){for n in ["__rt_sched_mmap","__rt_scope_fork_registered","__rt_scope_wait_exact","__rt_sched_load","__rt_sched_store","__rt_sched_workers"]{names.insert(n);}}exprs.extend(crate::sir_verify::expr_children(e));}
     if stmts.is_empty(){break;}
     }
     names

@@ -26,6 +26,8 @@ pub mod multiversion;
 pub mod pe64;
 pub mod pgo_branch;
 pub mod process_budget;
+mod program_clone;
+mod verifier_budget;
 pub mod regalloc;
 pub mod scev;
 pub mod span;
@@ -342,10 +344,19 @@ fn compile_source_with_symbols_and_budget_policy(
         )
     };
     let mut program = compiler.compile_unoptimized()?;
-    let _ = optimize_program_for_invocation(
-        &mut program, tier, &cpu, pgo_weights, policy, &tier_budget, budgeted,
-    )?;
-    let revision=verified::VerifiedRevision::new(program)?;
+    // Budget-free path (P2 S3): the optimizer's final structural pass is the
+    // revision's verification; no second pass. The budgeted path is unchanged.
+    let revision=if budgeted {
+        let _ = optimize_program_for_invocation(
+            &mut program, tier, &cpu, pgo_weights, policy, &tier_budget, true,
+        )?;
+        verified::VerifiedRevision::new_with_budget(program,&tier_budget)?
+    } else {
+        let (_, facts) = tiers::optimize_program_with_tier_policy_facts(
+            &mut program, tier, &cpu, pgo_weights, policy,
+        )?;
+        verified::VerifiedRevision::from_verified_facts(program, facts)
+    };
     let verified=revision.borrowed().for_target(target)?;
     let verification_stats=verified.stats();
 
