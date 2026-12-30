@@ -3353,3 +3353,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   C14 hard-deny, x86 R-to-L, LEA-порядок,
   ParReduce re-eval, native error-каналы,
   StrByteAt не-literal).
+- 2026-12-29: агент 2 тема 1 (S4 step 1) PR #251
+  (head a6b1a90, +93/-21, 10 файлов; coordinator
+  diff прочитан полностью; merge-tree с main
+  606e107 чист; CI 6/6 + s4-gate pass на head;
+  gate evidence: revision 8, seal 3, edges 4,
+  scan 1 (пины без движения), clone 6, typed_sret
+  27, doctests 5 — все RC=0). Содержание
+  принято: whole_program_mut введён, program_mut
+  = doc(hidden) deprecated обёртка только ради
+  tiers.rs:1126; 9 однофункциональных сайтов
+  мигрированы на function_mut; whole-program
+  сайты (revision clear/reverse/access-pin,
+  typed_sret structs) с обоснованием построчно;
+  program_clone не тронут. Осталось по
+  протоколу: cleanup-коммит удаляет ТОЛЬКО
+  s4-gate-temp.yml (src идентичен гейтованному
+  дереву), затем мерж координатором. Хвосты:
+  tiers.rs миграция + удаление обёртки после
+  #249; S3 — план в body (дельта-пинов гипотеза
+  O0 2->1, O1+ 6->5), код после #249.
