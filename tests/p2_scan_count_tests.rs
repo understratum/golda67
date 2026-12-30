@@ -76,25 +76,3 @@ fn p2_structural_passes_per_build() {
     println!("P2SCAN_ROWS={rows}");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-// TEMP P2 attribution probe (removed by cleanup commit): runs every corpus build
-// with P2_TRACE set and prints where each structural pass was started from.
-#[test]
-fn p2_trace_attribution() {
-    if std::env::var_os("P2_TRACE_RUN").is_none() {
-        return;
-    }
-    std::env::set_var("P2_TRACE", "1");
-    let dir: PathBuf = std::env::temp_dir().join(format!("p2_trace_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, src) in corpus() {
-        let input = dir.join(format!("{name}.gld"));
-        std::fs::write(&input, &src).unwrap();
-        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
-            let out = dir.join(format!("{name}.{tier:?}.bin"));
-            println!("P2TRACE_BUILD program={name} tier={tier:?}");
-            let _ = golda::compile_file_to_path_with_symbols(&input, &out, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None, false);
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}

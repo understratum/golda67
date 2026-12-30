@@ -200,30 +200,6 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
 /// are read off the single existing pass; no second traversal is made.
 pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLimits,edges:&mut Vec<(&'a str,&'a str)>)->Result<VerificationStats,Diagnostic> {
     STRUCTURAL_PASSES.with(|c|c.set(c.get()+1));
-    // TEMP P2 attribution probe (removed by cleanup commit).
-    if std::env::var_os("P2_TRACE").is_some() {
-        let bt=std::backtrace::Backtrace::force_capture().to_string();
-        let mut frames:Vec<String>=Vec::new();
-        let lines:Vec<&str>=bt.lines().collect();
-        for (i,l) in lines.iter().enumerate() {
-            let l=l.trim();
-            let name=match l.split_once(": ") { Some((idx,rest)) if idx.trim().parse::<usize>().is_ok() => rest.trim(), _ => continue };
-            if name.starts_with("P2") || name.starts_with("p2_") || name.contains("sir_verify::") || name.contains("verified::") { continue; }
-            let at=lines.get(i+1).map(|x|x.trim()).unwrap_or("");
-            if let Some(loc)=at.strip_prefix("at ") {
-                let path=loc.split(':').next().unwrap_or("");
-                if path.contains("/src/") && !path.ends_with("sir_verify.rs") && !path.ends_with("verified.rs") {
-                    frames.push(format!("{name}@{loc}"));
-                }
-            } else if name.chars().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c=='_') && name!="main" && name!="call_once" {
-                frames.push(format!("{name}@?"));
-            }
-        }
-        frames.truncate(3);
-        static RAW_SAMPLE:std::sync::Once=std::sync::Once::new();
-        RAW_SAMPLE.call_once(||{ eprintln!("P2RAW {}", bt.chars().take(1500).collect::<String>().replace('\n',"\\n")); });
-        eprintln!("P2TRACE pass={} via {}",structural_pass_count(),frames.join(" <- "));
-    }
     // Reject wide externally supplied directories before allocating metadata.
     if p.funcs.len()>limits.max_nodes {
         return Err(error(&p.funcs[0],"verification function-count limit exceeded"));
