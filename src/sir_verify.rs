@@ -184,7 +184,16 @@ pub fn verify_program(p:&CompiledProgram)->Result<(),Diagnostic> {
 pub fn verify_program_with_stats(p:&CompiledProgram)->Result<VerificationStats,Diagnostic> {
     verify_program_with_limits(p,VerificationLimits::default())
 }
+thread_local! {
+    static STRUCTURAL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Measurement hook (P2 S1): number of structural verification passes started
+/// on the calling thread. Read-only observation; no verification behaviour
+/// depends on it.
+#[doc(hidden)]
+pub fn structural_pass_count()->usize { STRUCTURAL_PASSES.with(|c|c.get()) }
 pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)->Result<VerificationStats,Diagnostic> {
+    STRUCTURAL_PASSES.with(|c|c.set(c.get()+1));
     // Reject wide externally supplied directories before allocating metadata.
     if p.funcs.len()>limits.max_nodes {
         return Err(error(&p.funcs[0],"verification function-count limit exceeded"));
