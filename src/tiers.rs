@@ -503,8 +503,18 @@ fn optimize_program_with_tier_policy_inner(
     }
 
     // Snapshot unoptimized SIR at `-O3` for Alive2-style Translation Validation!
+    // This is a distinct allocation from the revision candidate and the Phase-B
+    // transaction snapshot.  The budgeted path charges it independently; the
+    // legacy `None` path retains the original derived clone.
     let pre_opt_snapshot = if tier == OptTier::O3 {
-        Some(prog.clone())
+        match budget {
+            Some(budget) => Some(prog.clone_with_budget(budget).map_err(|error| {
+                let span = prog.funcs.first().map(|f| f.span)
+                    .unwrap_or_else(|| crate::span::Span::new(0, 0));
+                budget.resource_diagnostic(span, &error)
+            })?),
+            None => Some(prog.clone()),
+        }
     } else {
         None
     };
@@ -1118,8 +1128,9 @@ pub fn optimize_revision_with_tier(
     Ok((candidate,report))
 }
 
-/// Budgeted revision adapter for the Phase-B slice. The legacy clone and
-/// commit verifier remain outside this budget; baseline is never a fallback.
+/// Budgeted revision adapter for the Phase-B slice and its lazy candidate clone.
+/// The legacy wrapper is unchanged.  Commit verification and Arc publication
+/// remain explicit residuals; baseline is never a fallback on an error.
 pub fn optimize_revision_with_tier_with_budget(
     baseline:&crate::verified::VerifiedRevision,
     tier:OptTier,
@@ -1129,7 +1140,13 @@ pub fn optimize_revision_with_tier_with_budget(
 )->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
     ensure_tier_budget(Some(budget),baseline.program())?;
     let mut transaction=baseline.edit();
-    let report=optimize_program_with_tier_with_budget(transaction.program_mut(),tier,cpu,pgo_weights,budget)?;
+    let report=optimize_program_with_tier_with_budget(
+        transaction.program_mut_with_budget(budget)?,
+        tier,
+        cpu,
+        pgo_weights,
+        budget,
+    )?;
     ensure_tier_budget(Some(budget),baseline.program())?;
     let candidate=transaction.commit()?;
     Ok((candidate,report))

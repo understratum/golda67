@@ -1,0 +1,16 @@
+name: Program clone probe (temporary)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Clone probes and revision pins
+        run: cargo test --test program_clone_tests --test revision_tests -- --nocapture
