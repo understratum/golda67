@@ -23,8 +23,9 @@
 //!   edges (b == 0, MIN/-1). Trust was eager-CTFE (pinned
 //!   divergence: trapping fallback on a valid divisor errored
 //!   in trust only); theme B made the trust delegate lazy.
-//!   Remaining pinned divergence: wrong arity (trust
-//!   Unsupported vs Arity in reference/memory/VM).
+//!   Wrong arity: Arity in all four engines (residuals package
+//!   T4; was trust Unsupported via the CTFE delegate -- measured
+//!   on the arity-2 row `divor_arity2`/`modor_arity2` below).
 //! - VM ForRange head re-evaluates `end` per iteration (its
 //!   pre-existing fuel-parity layout; slice 1 scoped the caching
 //!   fix to reference/trust -- see the mutation pin below and the
@@ -293,10 +294,25 @@ fn parity_matrix() {
     check_row("modor_valid_fb42", &expr_prog(mod_or(int(10), int(3), int(42))), V(1), V(1), V(1), V(1));
     check_row("modor_valid_fb_div0_not_executed", &expr_prog(mod_or(int(10), int(3), div0())), V(1), V(1), V(1), V(1));
     check_row("modor_zero_fb_div0_taken", &expr_prog(mod_or(int(10), int(0), div0())), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor), E(ZeroDivisor));
+    // T4 (residuals package): trust arity != 3 measured as
+    // Unsupported (CTFE delegate fall-through, rc=-1 path) while
+    // reference/memory/VM return Arity. The trust special-case
+    // now returns EvalError::Arity before the eager sweep, so
+    // all four engines agree.
     check_row(
         "divor_arity2",
         &expr_prog(SirExpr::StdCall { func: StdFn::DivOr, args: vec![int(10), int(0)] }),
-        U, E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity),
+        E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity),
+    );
+    check_row(
+        "modor_arity2",
+        &expr_prog(SirExpr::StdCall { func: StdFn::ModOr, args: vec![int(10), int(0)] }),
+        E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity),
+    );
+    check_row(
+        "divor_arity4",
+        &expr_prog(SirExpr::StdCall { func: StdFn::DivOr, args: vec![int(10), int(2), int(42), int(1)] }),
+        E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity), E(EvalError::Arity),
     );
 
     // Item 1: Select lazy -- untaken div-by-zero is NOT an error.
