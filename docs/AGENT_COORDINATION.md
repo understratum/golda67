@@ -3089,3 +3089,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   закрыт, кроме честных остатков: live stopped
   child не моделируется харнессом (синтетический
   статус), public sched.wait — совместимый API.
+- 2026-12-29: агент 2 по P2-блоку: песочница
+  пересоздана, Rust тулчейна нет. Координатор
+  независимо проверил источники: PyPI rustc-bin
+  1.101.0 — колесо без librustc_driver (rustc не
+  запускается), проекта rustc-dev нет, npm — лишь
+  загрузчик, static.rust-lang.org недостижим;
+  рабочего локального компилятора в пересозданных
+  песочницах нет. Поведение агента корректно:
+  dirty checkout (214 чужих) не сбрасывал,
+  merge-коммит b4bcf32 не запушил, S1 — только
+  непроверенный патч /tmp/p2_s1_UNVERIFIED.patch.
+  «Однокоммитная main» у агента — shallow graft:
+  нужен fetch --unshallow; далее 9c8cce2 предок
+  main через мерж #242 (a15f494), FF-пуш обычный,
+  merge-хак не нужен и запрещён к пушу. РЕШЕНИЯ:
+  (1) авторитетный список P2 — план benchmarks/
+  p2_sealed_boundaries_plan.md (S1–S4); упоминание
+  trust/whole_prog/publication было shorthand'ом
+  файлов прежних пакетов, отдельных пунктов нет;
+  (2) §4 остаётся blocked: per-function Arc без
+  решения сейчас, incremental verification за
+  гейтом P5, sealed borrow вне scope; (3)
+  sir_verify.rs разрешён только под S1
+  measurement-only счётчик (+S3 по цифрам),
+  минимальные ханки; (4) разрешён CI-verified
+  режим для песочниц без тулчейна: коммиты по
+  пунктам S1→S2/S4(+S3) в один PR с явной пометкой
+  local-unverified в body, мерж только по
+  coordinator diff + CI 6/6; числа S1 — из CI-
+  прогона его теста.
