@@ -40,10 +40,10 @@ fn corpus() -> Vec<(String, String)> {
 /// The delta of each tier is exactly the removed lib.rs:348 pass.
 fn expected_passes(name: &str, tier: OptTier) -> usize {
     let base = match tier {
-        OptTier::O0 => 2,
-        OptTier::O1 => 6,
-        OptTier::O2 => 6,
-        OptTier::O3 => 8,
+        OptTier::O0 => 1,
+        OptTier::O1 => 5,
+        OptTier::O2 => 5,
+        OptTier::O3 => 7,
         other => panic!("no pin for tier {other:?}"),
     };
     let supercompile_changed = name == "arx" && matches!(tier, OptTier::O2 | OptTier::O3);
