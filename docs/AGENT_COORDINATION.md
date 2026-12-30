@@ -3500,3 +3500,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   P2 по плану: S1-S4 закрыты (S4 — rename-форма,
   S3 — budget-free путь); остались только §4
   заблокированные пункты.
+- 2026-12-29: агент 3 Option-B PR #253 (head
+  11e025a, +699/-29, 5 файлов, CI 6/6 на своей
+  базе; coordinator diff прочитан полностью)
+  НЕ смержен: CONFLICTING с main в tiers.rs
+  (#252 facts-threading inner vs #253 Guard/
+  Phase-C/cache). Содержание принято по
+  существу: Guard в budgeted tiers inner +
+  per-worker Guard, capsule budgeted wrapper
+  (measured clones + Guard, E0905 прежде E0904,
+  legacy байт-в-байт), FunctionCache
+  insert_with_budget (dry-run eviction без
+  мутации при отказе, заряд retained_entry_size
+  до эвiction'ов), Phase C rollback без потери
+  слотов (Err несёт исходную SirFunc, drain
+  всех воркеров), фикстуры кэша fixed-width
+  identity. Design-residual (дублирование
+  denial-mapping capsule, hard-coded witness)
+  принят как задокументированный. РЕШЕНИЕ:
+  мерж main (8969727) в ветку merge-коммитом,
+  tiers.rs разрешить семантически: inner
+  возвращает (report, facts) И ставит Guard;
+  entry/final facts-проходы #252 сохранить
+  (счётчик тот же), Phase C rollback + cache
+  insert сохранить; пины p2_scan остаются
+  пост-#252 (O0=1...), Guard проходов не
+  добавляет. Перепрогнать focused probe на
+  мёржнутом дереве, cleanup, обновить body.
