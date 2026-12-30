@@ -3663,3 +3663,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   должны попасть в манифест (скрипт: новые
   таргеты в full-c2-rest-a), иначе красный
   partition-check на мёржнутом дереве.
+- 2026-12-29: агент 4 residuals СМЕРЖЕН #255
+  `8a48bc0` (head cbd6faa; два merge-синка
+  8c9f81f->2a3de2b и 82fa2bb->74cfb7a без
+  rebase/force; recheck координатора:
+  MERGEABLE CLEAN, все 20 checks pass на
+  exact head лично, trust.rs diff к main =
+  ровно T4-hunk при целом #253 wrapper,
+  partition --check локально: 156 таргетов,
+  eager_select+return_crossing в
+  full-c2-rest-a). Батарея агента на
+  мёржнутом дереве: lib 277, не-linux 129/129,
+  пины не поехали. Пакет A4 (finding2
+  provenance-предикат, finding7 adversarial
+  пины, finding5 overflow паритет, trust
+  arity) закрыт; агент 4 СВОБОДЕН.
+  Открытых PR нет. В полёте только newly
+  выданный пакет A1 (Host ByteSlice +
+  finding3-пин).
