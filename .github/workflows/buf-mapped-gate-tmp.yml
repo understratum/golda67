@@ -1,0 +1,401 @@
+name: TEMP buf-mapped gate
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+      - name: lib
+        id: lib
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --lib --no-fail-fast > gate-logs/lib.log 2>&1
+          echo $? > gate-logs/lib.rc
+          cat gate-logs/lib.rc
+      - name: lib diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=lib::RC=$(cat gate-logs/lib.rc 2>/dev/null || echo missing)"
+          grep -E "^test result|FAILED|panicked at" gate-logs/lib.log 2>/dev/null | head -5 | while IFS= read -r l; do echo "::notice title=lib::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: focused
+        id: focused
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests --test host_scalar_schema_tests -- --nocapture > gate-logs/focused.log 2>&1
+          echo $? > gate-logs/focused.rc
+          cat gate-logs/focused.rc
+      - name: focused diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=focused::RC=$(cat gate-logs/focused.rc 2>/dev/null || echo missing)"
+          grep -E "test result|VERDICT|FAILED$|panicked at" gate-logs/focused.log 2>/dev/null | head -30 | while IFS= read -r l; do echo "::notice title=focused::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: compiler_tests
+        id: compiler_tests
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --test compiler_tests > gate-logs/compiler_tests.log 2>&1
+          echo $? > gate-logs/compiler_tests.rc
+          cat gate-logs/compiler_tests.rc
+      - name: compiler_tests diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=compiler_tests::RC=$(cat gate-logs/compiler_tests.rc 2>/dev/null || echo missing)"
+          grep -E "test result|FAILED$|panicked at" gate-logs/compiler_tests.log 2>/dev/null | head -10 | while IFS= read -r l; do echo "::notice title=compiler_tests::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c1
+        id: full_c1
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c1::compile start (36 targets)"
+          cargo test --no-fail-fast --no-run --test parallel_marker_protocol_tests --test aarch64_lea_subset_tests --test aggregate_effect_order_tests --test allocator_policy_tests --test allocator_runtime_tests --test argkind_hardening_tests --test artifact_runtime_tests --test cfg_block_merge_tests --test cfg_branch_temp_tests --test cfg_load_hoist_tests --test clock_runtime_tests --test closed_form_tests --test declaration_runtime_tests --test density_capsule_tests --test dependent_type_tests --test descriptor_byte_tests --test directory_runtime_tests --test dns_tests --test egraph_tests --test environment_runtime_tests --test expr_capsule_tests --test fat_ptr_schema_tests --test float_schema_tests --test fp_boundary_tests --test fp_contract_tests --test fp_oracle_tests --test full_array_reduction_tests --test futex_v1_verify --test futex_v2_verify --test futex_v3_progress_policy --test futex_v3_source_api --test generic_cache_tests --test gvn_scalar_tests --test heap_std_tests --test host_bulk_tests --test host_runtime_tests > gate-logs/full-c1.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c1::compile rc=$crc"
+          : > gate-logs/full-c1.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c1.rc; grep -E "^error" gate-logs/full-c1.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c1-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in aarch64_lea_subset_tests aggregate_effect_order_tests allocator_policy_tests allocator_runtime_tests argkind_hardening_tests artifact_runtime_tests cfg_block_merge_tests cfg_branch_temp_tests cfg_load_hoist_tests clock_runtime_tests closed_form_tests declaration_runtime_tests density_capsule_tests dependent_type_tests descriptor_byte_tests directory_runtime_tests dns_tests egraph_tests environment_runtime_tests expr_capsule_tests fat_ptr_schema_tests float_schema_tests fp_boundary_tests fp_contract_tests fp_oracle_tests full_array_reduction_tests futex_v1_verify futex_v2_verify futex_v3_progress_policy futex_v3_source_api generic_cache_tests gvn_scalar_tests heap_std_tests host_bulk_tests host_runtime_tests parallel_marker_protocol_tests; do
+            echo "::notice title=RUNNING::full-c1 $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c1.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c1.targets
+            cat gate-logs/full-c1.$t.log >> gate-logs/full-c1.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c1 $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c1.rc
+          cat gate-logs/full-c1.rc
+      - name: full-c1 diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c1.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c1::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c1.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c1-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c1.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c1-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c2-rest-a
+        id: full_c2_rest_a
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c2-rest-a::compile start (19 targets)"
+          cargo test --no-fail-fast --no-run --test evaluator_semantics_tests --test len_rematerialization_tests --test hosts_resolution_tests --test indirect_byte_mask_tests --test indirect_loan_tests --test inline_expansion_tests --test input_budget_tests --test int_cast_bitint_tests --test interprocedural_byte_contract_tests --test interprocedural_owner_field_tests --test ip_address_parse_tests --test kernighan_popcnt_tests --test lazy_scalar_tests --test lea_identity_property_tests --test lea_identity_tests --test lexer_tests --test licm_facility_tests --test lifetime_tests --test linear_struct_field_tests > gate-logs/full-c2-rest-a.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c2-rest-a::compile rc=$crc"
+          : > gate-logs/full-c2-rest-a.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest-a.rc; grep -E "^error" gate-logs/full-c2-rest-a.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-a-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in evaluator_semantics_tests len_rematerialization_tests hosts_resolution_tests indirect_byte_mask_tests indirect_loan_tests inline_expansion_tests input_budget_tests int_cast_bitint_tests interprocedural_byte_contract_tests interprocedural_owner_field_tests ip_address_parse_tests kernighan_popcnt_tests lazy_scalar_tests lea_identity_property_tests lea_identity_tests lexer_tests licm_facility_tests lifetime_tests linear_struct_field_tests; do
+            echo "::notice title=RUNNING::full-c2-rest-a $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest-a.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c2-rest-a.targets
+            cat gate-logs/full-c2-rest-a.$t.log >> gate-logs/full-c2-rest-a.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest-a $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c2-rest-a.rc
+          cat gate-logs/full-c2-rest-a.rc
+      - name: full-c2-rest-a diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c2-rest-a.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-rest-a::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest-a.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-rest-a-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest-a.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-a-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c2-rest-b1
+        id: full_c2_rest_b1
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c2-rest-b1::compile start (9 targets)"
+          cargo test --no-fail-fast --no-run --test linux_alloc_time_stage10_tests --test linux_cwd_uname_tests --test linux_epoll_timerfd_tests --test linux_fd_io_tests --test linux_file_stage4_tests --test linux_getrandom_tests --test linux_identity_tests --test linux_inotify_stage8_tests --test linux_inventory_tests > gate-logs/full-c2-rest-b1.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c2-rest-b1::compile rc=$crc"
+          : > gate-logs/full-c2-rest-b1.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest-b1.rc; grep -E "^error" gate-logs/full-c2-rest-b1.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-b1-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in linux_alloc_time_stage10_tests linux_cwd_uname_tests linux_epoll_timerfd_tests linux_fd_io_tests linux_file_stage4_tests linux_getrandom_tests linux_identity_tests linux_inotify_stage8_tests linux_inventory_tests; do
+            echo "::notice title=RUNNING::full-c2-rest-b1 $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest-b1.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c2-rest-b1.targets
+            cat gate-logs/full-c2-rest-b1.$t.log >> gate-logs/full-c2-rest-b1.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest-b1 $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c2-rest-b1.rc
+          cat gate-logs/full-c2-rest-b1.rc
+      - name: full-c2-rest-b1 diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c2-rest-b1.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-rest-b1::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest-b1.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-rest-b1-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest-b1.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-b1-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c2-rest-b2
+        id: full_c2_rest_b2
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c2-rest-b2::compile start (9 targets)"
+          cargo test --no-fail-fast --no-run --test linux_ipv6_tests --test linux_links_tests --test linux_multicast_tests --test linux_network_stage7_tests --test linux_paths_meta_tests --test linux_process_stage5_tests --test linux_safe_wrapper_tests --test linux_signal_wait_sched_tests --test a6_frontend_lowering_tests > gate-logs/full-c2-rest-b2.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c2-rest-b2::compile rc=$crc"
+          : > gate-logs/full-c2-rest-b2.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-rest-b2.rc; grep -E "^error" gate-logs/full-c2-rest-b2.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-rest-b2-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in linux_ipv6_tests linux_links_tests linux_multicast_tests linux_network_stage7_tests linux_paths_meta_tests linux_process_stage5_tests linux_safe_wrapper_tests linux_signal_wait_sched_tests a6_frontend_lowering_tests; do
+            echo "::notice title=RUNNING::full-c2-rest-b2 $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-rest-b2.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c2-rest-b2.targets
+            cat gate-logs/full-c2-rest-b2.$t.log >> gate-logs/full-c2-rest-b2.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-rest-b2 $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c2-rest-b2.rc
+          cat gate-logs/full-c2-rest-b2.rc
+      - name: full-c2-rest-b2 diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c2-rest-b2.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-rest-b2::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-rest-b2.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-rest-b2-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-rest-b2.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-rest-b2-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c2-isolated
+        id: full_c2_isolated
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c2-isolated::compile start (1 targets)"
+          cargo test --no-fail-fast --no-run --test linux_process_time_stage14_tests > gate-logs/full-c2-isolated.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c2-isolated::compile rc=$crc"
+          : > gate-logs/full-c2-isolated.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c2-isolated.rc; grep -E "^error" gate-logs/full-c2-isolated.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c2-isolated-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in linux_process_time_stage14_tests; do
+            echo "::notice title=RUNNING::full-c2-isolated $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c2-isolated.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c2-isolated.targets
+            cat gate-logs/full-c2-isolated.$t.log >> gate-logs/full-c2-isolated.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c2-isolated $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c2-isolated.rc
+          cat gate-logs/full-c2-isolated.rc
+      - name: full-c2-isolated diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c2-isolated.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c2-isolated::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c2-isolated.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c2-isolated-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c2-isolated.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c2-isolated-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c3
+        id: full_c3
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c3::compile start (35 targets)"
+          cargo test --no-fail-fast --no-run --test linux_socket_address_tests --test linux_socket_nonblocking_tests --test linux_specialized_stage8_tests --test linux_sysinfo_sched_tests --test linux_time_stage6_tests --test linux_udp_addressed_tests --test linux_vector_io_stage13_tests --test linux_xattr_msg_tests --test linux_xattr_stage8_tests --test loop_stack_cleanup_tests --test magic_division_property_tests --test magic_triple_verifier_tests --test memory_effect_tests --test memory_oracle_tests --test metadata_runtime_tests --test optimizer_differential_tests --test oracle_vm_tests --test p4_verify_tests --test p5_incremental_corpus_tests --test p6_corpus_differential_tests --test p6_observation_expansion_tests --test p6_oracle_coverage_tests --test p6_prepared_reuse_tests --test p7_integration_tests --test p7_witness_expansion_tests --test p7_witness_tests --test p9_page_mapping_elf_tests --test packed_init_tests --test page_mapping_runtime_tests --test phase3_budget_tests --test physical_abi_contract_tests --test process_runtime_tests --test project_diagnostic_runtime_tests --test project_driver_runtime_tests --test project_heap_runtime_tests > gate-logs/full-c3.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c3::compile rc=$crc"
+          : > gate-logs/full-c3.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c3.rc; grep -E "^error" gate-logs/full-c3.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c3-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in linux_socket_address_tests linux_socket_nonblocking_tests linux_specialized_stage8_tests linux_sysinfo_sched_tests linux_time_stage6_tests linux_udp_addressed_tests linux_vector_io_stage13_tests linux_xattr_msg_tests linux_xattr_stage8_tests loop_stack_cleanup_tests magic_division_property_tests magic_triple_verifier_tests memory_effect_tests memory_oracle_tests metadata_runtime_tests optimizer_differential_tests oracle_vm_tests p4_verify_tests p5_incremental_corpus_tests p6_corpus_differential_tests p6_observation_expansion_tests p6_oracle_coverage_tests p6_prepared_reuse_tests p7_integration_tests p7_witness_expansion_tests p7_witness_tests p9_page_mapping_elf_tests packed_init_tests page_mapping_runtime_tests phase3_budget_tests physical_abi_contract_tests process_runtime_tests project_diagnostic_runtime_tests project_driver_runtime_tests project_heap_runtime_tests; do
+            echo "::notice title=RUNNING::full-c3 $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c3.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c3.targets
+            cat gate-logs/full-c3.$t.log >> gate-logs/full-c3.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c3 $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c3.rc
+          cat gate-logs/full-c3.rc
+      - name: full-c3 diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c3.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c3::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c3.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c3-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c3.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c3-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-c4
+        id: full_c4
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=full-c4::compile start (41 targets)"
+          cargo test --no-fail-fast --no-run --test inline_policy_gate_tests --test p2_call_edges_tests --test p2_handoff_tests --test p2_scan_count_tests --test p2_seal_tests --test program_clone_tests --test verifier_budget_tests --test p5_unwind_state_tests --test backend_evaluation_order_tests --test project_loader_runtime_tests --test project_source_map_tests --test publication_runtime_tests --test r19_r20_frontend_tests --test random_io_runtime_tests --test range_contract_tests --test recoverable_allocator_tests --test region_ticket_provenance_tests --test revision_tests --test riscv64_lea_subset_tests --test safety_tests --test scheduler_runtime_regression_tests --test shared_reference_tests --test simd_contract_tests --test single_use_forward_tests --test slice_call_alias_tests --test source_io_runtime_tests --test sret_ref_schema_tests --test std_os_linux_tests --test storage_contract_tests --test str_slice_array_schema_tests --test typed_ids_tests --test typed_sret_contract_tests --test verifier_mutation_p1_tests --test windows_context_tests --test windows_directory_tests --test windows_file_tests --test windows_memory_tests --test windows_metadata_tests --test windows_path_tests --test windows_process_tests --test zz_stage14_debug > gate-logs/full-c4.compile.log 2>&1
+          crc=$?
+          echo "::notice title=full-c4::compile rc=$crc"
+          : > gate-logs/full-c4.targets
+          if [ $crc -ne 0 ]; then echo $crc > gate-logs/full-c4.rc; grep -E "^error" gate-logs/full-c4.compile.log | head -10 | while IFS= read -r l; do echo "::error title=full-c4-compile::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done; exit 0; fi
+          rc_all=0
+          for t in p5_unwind_state_tests backend_evaluation_order_tests project_loader_runtime_tests project_source_map_tests publication_runtime_tests r19_r20_frontend_tests random_io_runtime_tests range_contract_tests recoverable_allocator_tests region_ticket_provenance_tests revision_tests riscv64_lea_subset_tests safety_tests scheduler_runtime_regression_tests shared_reference_tests simd_contract_tests single_use_forward_tests slice_call_alias_tests source_io_runtime_tests sret_ref_schema_tests std_os_linux_tests storage_contract_tests str_slice_array_schema_tests typed_ids_tests typed_sret_contract_tests verifier_mutation_p1_tests windows_context_tests windows_directory_tests windows_file_tests windows_memory_tests windows_metadata_tests windows_path_tests windows_process_tests zz_stage14_debug inline_policy_gate_tests p2_call_edges_tests p2_handoff_tests p2_scan_count_tests p2_seal_tests program_clone_tests verifier_budget_tests; do
+            echo "::notice title=RUNNING::full-c4 $t"
+            cargo test --no-fail-fast --test "$t" > gate-logs/full-c4.$t.log 2>&1
+            r=$?
+            echo "$t=$r" >> gate-logs/full-c4.targets
+            cat gate-logs/full-c4.$t.log >> gate-logs/full-c4.log
+            if [ $r -ne 0 ]; then rc_all=1; echo "::error title=FAILED-TARGET::full-c4 $t rc=$r"; fi
+          done
+          echo $rc_all > gate-logs/full-c4.rc
+          cat gate-logs/full-c4.rc
+      - name: full-c4 diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          rc=$(cat gate-logs/full-c4.rc 2>/dev/null || echo missing)
+          echo "::notice title=full-c4::RC=$rc"
+          summary=$(tr '\n' ' ' < gate-logs/full-c4.targets 2>/dev/null | cut -c1-1500)
+          echo "::notice title=full-c4-targets::$summary"
+          grep -E "FAILED$|panicked at" gate-logs/full-c4.log 2>/dev/null | head -20 | while IFS= read -r l; do echo "::error title=full-c4-fail::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          exit 0
+      - name: full-bins-examples
+        id: full_bins_examples
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=RUNNING::full-bins-examples"
+          cargo test --no-fail-fast --bins --examples > gate-logs/full-bins-examples.log 2>&1
+          echo $? > gate-logs/full-bins-examples.rc
+          cat gate-logs/full-bins-examples.rc
+      - name: full-bins-examples diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=full-bins-examples::RC=$(cat gate-logs/full-bins-examples.rc 2>/dev/null || echo missing)"
+          exit 0
+      - name: full-doc
+        id: full_doc
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          echo "::notice title=RUNNING::full-doc"
+          cargo test --no-fail-fast --doc > gate-logs/full-doc.log 2>&1
+          echo $? > gate-logs/full-doc.rc
+          cat gate-logs/full-doc.rc
+      - name: full-doc diagnostics
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=full-doc::RC=$(cat gate-logs/full-doc.rc 2>/dev/null || echo missing)"
+          exit 0
+      - name: Verdict (all gate parts)
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          fail=0
+          rc=$(cat gate-logs/lib.rc 2>/dev/null || echo missing); echo "lib=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing); echo "focused=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/compiler_tests.rc 2>/dev/null || echo missing); echo "compiler_tests=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-c1.rc 2>/dev/null || echo missing); echo "full-c1=$rc"; [ "$rc" = "0" ] || fail=1
+          for x in full-c2-rest-a full-c2-rest-b1 full-c2-rest-b2; do rc=$(cat gate-logs/$x.rc 2>/dev/null || echo missing); echo "$x=$rc"; [ "$rc" = "0" ] || fail=1; done
+          rc=$(cat gate-logs/full-c2-isolated.rc 2>/dev/null || echo missing); echo "full-c2-isolated=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-c3.rc 2>/dev/null || echo missing); echo "full-c3=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-c4.rc 2>/dev/null || echo missing); echo "full-c4=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-bins-examples.rc 2>/dev/null || echo missing); echo "full-bins-examples=$rc"; [ "$rc" = "0" ] || fail=1
+          rc=$(cat gate-logs/full-doc.rc 2>/dev/null || echo missing); echo "full-doc=$rc"; [ "$rc" = "0" ] || fail=1
+          exit $fail
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs
+          path: gate-logs
