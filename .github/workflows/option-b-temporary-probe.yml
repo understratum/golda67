@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: write
 jobs:
   option-b-focused:
     runs-on: ubuntu-latest
@@ -35,6 +36,20 @@ jobs:
           name: option-b-focused-logs
           path: option-b-lib.log
           if-no-files-found: warn
+      - name: Report focused library failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          {
+            echo 'Option B full-library failure excerpt'
+            echo '```text'
+            grep -E -A 16 -B 4 'FAILED|panicked|failures:' option-b-lib.log | head -350 || true
+            echo '```'
+          } > option-b-failure.md
+          gh pr comment "$PR_NUMBER" --body-file option-b-failure.md
       - name: Revision verifier and clone tests
         run: cargo test --test revision_tests --test verifier_budget_tests --test program_clone_tests -- --nocapture
       - name: Capsule integration tests
