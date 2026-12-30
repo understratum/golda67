@@ -160,6 +160,24 @@ fn side_effect_free_predicate_excludes_trapping_forms() {
         then_val: Box::new(i(1)),
         else_val: Box::new(div(i(10), v(0))),
     }), "Select with trapping arm");
+    // Interval-proven Div/Rem have droppable provenance: divisor
+    // range excludes 0 and the MIN/-1 pair is impossible.
+    let proven = SirExpr::Binary {
+        op: BinOp::Div,
+        lhs: Box::new(i(10)),
+        rhs: Box::new(v(0)),
+        lhs_iv: iv(),
+        rhs_iv: Interval { lo: 1, hi: 100, non_zero: true },
+    };
+    assert!(sef(&proven), "Div with proven-nonzero divisor");
+    let overflow_pair = SirExpr::Binary {
+        op: BinOp::Div,
+        lhs: Box::new(v(0)),
+        rhs: Box::new(v(1)),
+        lhs_iv: Interval { lo: i64::MIN as i128, hi: 0, non_zero: false },
+        rhs_iv: Interval { lo: -1, hi: 100, non_zero: false },
+    };
+    assert!(!sef(&overflow_pair), "Div with possible MIN/-1 pair");
     // Total forms stay eligible (slice-2 droppable alignment):
     // SafeDiv is total; plain arithmetic on pure operands is fine.
     assert!(sef(&bin(BinOp::SafeDiv, i(10), v(0))), "SafeDiv total");
