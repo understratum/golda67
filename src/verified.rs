@@ -75,7 +75,23 @@ pub struct FuncId { revision:VerifiedRevision, index:usize }
 /// ```
 #[derive(Clone)]
 pub struct LocalId { function:FuncId, index:usize }
-pub struct EditTransaction { baseline:VerifiedRevision, candidate:Option<CompiledProgram> }
+/// An isolated edit of one baseline revision. Committing consumes it, so a committed
+/// transaction cannot be edited again; the committed revision has no mutable API.
+/// ```compile_fail
+/// use golda::{ast::OptTier,verified::VerifiedRevision};
+/// let raw=golda::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
+/// let base=VerifiedRevision::new(raw).unwrap();
+/// let tx=base.edit();
+/// let _next=tx.commit().unwrap();
+/// let _ = tx.baseline();
+/// ```
+/// ```compile_fail
+/// use golda::{ast::OptTier,verified::VerifiedRevision};
+/// let raw=golda::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
+/// let next=VerifiedRevision::new(raw).unwrap().edit().commit().unwrap();
+/// next.program_mut();
+/// ```
+pub struct EditTransaction { baseline:VerifiedRevision, candidate:Option<CompiledProgram>, touched:Vec<usize> }
 
 impl VerifiedRevision {
     pub fn new(program:CompiledProgram)->Result<Self,Diagnostic> {
@@ -96,7 +112,7 @@ impl VerifiedRevision {
     pub fn borrowed(&self)->VerifiedProgram<'_> {
         VerifiedProgram {program:self.program(),stats:self.inner.stats}
     }
-    pub fn edit(&self)->EditTransaction { EditTransaction {baseline:self.clone(),candidate:None} }
+    pub fn edit(&self)->EditTransaction { EditTransaction {baseline:self.clone(),candidate:None,touched:Vec::new()} }
     pub fn function_id(&self,name:&str)->Option<FuncId> {
         let index=self.program().funcs.iter().position(|f|f.name==name)?;
         Some(FuncId {revision:self.clone(),index})
@@ -127,8 +143,22 @@ impl VerifiedRevision {
 }
 impl EditTransaction {
     pub fn baseline(&self)->&VerifiedRevision { &self.baseline }
-    /// Legacy arbitrary &mut access conservatively invalidates the WHOLE
-    /// environment. There is deliberately no caller-controlled changed flag.
+    /// Function-scoped edit (P2 S4). The handle must belong to this transaction's
+    /// baseline (E0901 otherwise), and the touched function index is recorded.
+    pub fn function_mut(&mut self,id:&FuncId)->Result<&mut crate::ast::SirFunc,Diagnostic> {
+        if !self.baseline.same_revision(&id.revision) { return Err(revision_error("foreign or stale function handle")); }
+        let index=id.index;
+        if index>=self.baseline.program().funcs.len() { return Err(revision_error("invalid function handle")); }
+        if !self.touched.contains(&index) { self.touched.push(index); }
+        let candidate=self.candidate.get_or_insert_with(||self.baseline.program().clone());
+        Ok(&mut candidate.funcs[index])
+    }
+    /// Indices of the functions this transaction edited through `function_mut`.
+    pub fn touched_functions(&self)->&[usize] { &self.touched }
+    /// Legacy whole-program escape hatch, kept for the optimizer (`tiers.rs`) and
+    /// existing whole-program tests. It conservatively invalidates the WHOLE
+    /// environment and records no touched function; prefer `function_mut`.
+    /// There is deliberately no caller-controlled changed flag.
     pub fn program_mut(&mut self)->&mut CompiledProgram {
         self.candidate.get_or_insert_with(||self.baseline.program().clone())
     }
