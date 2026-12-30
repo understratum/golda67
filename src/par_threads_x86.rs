@@ -26,6 +26,20 @@
 //! Byte sequences below are plain data; the encodings were cross-checked against
 //! `objdump -D -b binary -m i386:x86-64`.
 
+/// Maximum number of recorded children in one compiler-emitted parallel scope.
+/// The PID table is private to the parent and has exactly this many qwords.
+pub(crate) const PAR_MAX_WORKERS: usize = 64;
+/// Byte stride of one shared parallel record. Worker `i` owns the payload at
+/// `base + i * 16` and its validity qword at `base + i * 16 + 8`. Both paths
+/// (`par_reduce` and `par_for`) use this same layout and publication protocol.
+pub(crate) const PAR_RECORD_STRIDE: usize = 16;
+pub(crate) const PAR_VALID_OFFSET: usize = 8;
+/// The only accepted validity value. The parent explicitly zeroes both qwords
+/// of every record before the first fork; a child stores the complete payload
+/// first and then publishes this single aligned qword. A value other than zero
+/// or this constant is not a successful publication.
+pub(crate) const PAR_VALID_QWORD: u64 = 1;
+
 /// Emits the raw x86-64 bytes for a Phase-6 runtime helper.
 pub(crate) fn helper(name: &str) -> Vec<u8> {
     match name {
@@ -77,16 +91,17 @@ fn sched_workers() -> Vec<u8> {
     emit![0x4D, 0x31, 0xC9];                  // xor r9, r9          (total = 0)
     emit![0x48, 0x31, 0xF6];                  // xor rsi, rsi        (byte index = 0)
     lab!("count_loop");
-    emit![0x48, 0x39, 0xF0];                  // cmp rax, rsi
-    jcc![0x7D, "done"];                       // jge done
+    emit![0x48, 0x39, 0xC6];                  // cmp rsi, rax (byte index - bytes)
+    jcc![0x7D, "done"];                       // jge done (byte index >= bytes)
     emit![0x48, 0x0F, 0xB6, 0x14, 0x34];     // movzx rdx, byte [rsp+rsi]
-    emit![0x4D, 0x31, 0xC0];                  // xor r8, r8          (per-byte count = 0)
+    // Clear only at the byte boundary; the backedge must preserve the count.
+    emit![0x31, 0xC9];                         // xor ecx, ecx  (per-byte count)
     lab!("byte_loop");
     emit![0x48, 0x85, 0xD2];                  // test rdx, rdx
     jcc![0x74, "next_byte"];                  // jz next_byte
     emit![0x49, 0x89, 0xD0];                  // mov r8, rdx         (n)
     emit![0x49, 0x83, 0xE8, 0x01];            // sub r8, 1           (n-1)
-    emit![0x4C, 0x23, 0xC2];                  // and rdx, r8         (n &= n-1)
+    emit![0x4C, 0x21, 0xC2];                  // and rdx, r8         (n &= n-1)
     emit![0x48, 0xFF, 0xC1];                  // inc rcx             (count++)
     jmp![0xEB, "byte_loop"];
     lab!("next_byte");
@@ -103,7 +118,7 @@ fn sched_workers() -> Vec<u8> {
     emit![0x4C, 0x89, 0xC8];                  // mov rax, r9
     emit![0xC3];                              // ret
     lab!("fallback");
-    emit![0xB8, 0x01, 0, 0, 0];               // mov eax, 1
+    emit![0x49, 0xC7, 0xC1, 0x01, 0, 0, 0];   // mov r9, 1 (ret reads r9)
     jmp![0xEB, "ret"];
 
     for (pos, label) in fwd {
@@ -143,6 +158,9 @@ const FORK: &[u8] = &[
 ];
 
 // ---- __rt_sched_wait: () -> rax = reaped pid | -1 (none/error) -----------
+// Compatibility remainder: public StdFn::SchedWait still uses this any-child
+// helper. Compiler-emitted par_reduce/par_for do not call it; they use
+// __rt_scope_wait_exact with the exact PID recorded before each fork.
 // wait4(-1, NULL, 0, NULL): reap any child. The raw syscall is wait4 (61);
 // `waitpid` is a libc wrapper over it. Syscall ABI args: rdi=pid, rsi=status,
 // rdx=options, r10=rusage (rcx is clobbered by `syscall`). The parent calls

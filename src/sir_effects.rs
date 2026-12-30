@@ -2,7 +2,7 @@
 //! plans. Neither is a purity/termination or byte-validity proof.
 //! No frontend `is_pure` bit or cross-revision cache is trusted.
 use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
-use std::collections::{HashMap,VecDeque};
+use std::collections::{HashMap,HashSet,VecDeque};
 use crate::sir_param_contracts::Contract;
 pub(crate) struct Summary { pub may_write:bool,pub may_allocate:bool, pub contract:Option<Contract> }
 #[derive(Default)]
@@ -108,6 +108,603 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
     let functions=p.funcs.iter().zip(writes).zip(allocations).map(|((f,may_write),may_allocate)|(f.name.as_str(),Summary {may_write,may_allocate,contract:contracts.remove(f.name.as_str())})).collect();
     let memory=crate::sir_memory_contracts::Contracts::analyze_with_readonly(p,max_work,readonly)?;
     Ok(Summaries {functions,memory})
+}
+
+
+// Final-SIR admission for compiler-lowered parallel workers. This is separate
+// from `StdFn::is_pure` and from the frontend's source-level checks: raw SIR
+// can be supplied by an embedding application without those checks. The
+// allowlist is deliberately explicit; new intrinsics fail closed.
+fn intrinsic_restricted_pure(func: StdFn) -> bool {
+    use StdFn::*;
+    matches!(func,
+        Abs | Min | Max | Clamp | Pow | Isqrt | Gcd | Lcm | DivOr | ModOr |
+        DivCeil | ModPow | Fib | Factorial | Binom | IsPrime | SinFixed |
+        CosFixed | Lerp | WrappingAdd | WrappingMul | SaturatingAdd |
+        SaturatingSub | Popcnt | Clz | Ctz | Bswap | Rotl | Rotr | BitGet |
+        BitSet | BitClear | BitToggle | ReverseBits | Parity | IsPowerOfTwo |
+        NextPow2 | PackU32 | UnpackLo | UnpackHi | Len | GetOr | ArraySum |
+        ArrayMin | ArrayMax | DotProduct | ArrayContains | ArrayCount |
+        BinarySearch | BufRead | BufLen | StrLen | StrEq | StrStartsWith |
+        StrEndsWith | StrContains | StrFind | StrByteAt | StrParseInt |
+        StrCountByte | StrIsAscii | Fnv1a64 | Wyhash64 | Splitmix64 |
+        SiphashRound | Crc32Int | Crc32c | ChaChaQuarter | ConstantTimeEq |
+        XorCipher64 | HexNibble | Base64EncodedLen | Fma | Fsqrt |
+        RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt |
+        SwissMatchMask | EytzingerSearch | Utf8IsValid | StrParseFloat |
+        SliceFromArray | SliceLen | SliceGet { .. } | SliceSum { .. } |
+        Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign |
+        BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 |
+        FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } |
+        MulHi64 | UMulHi64
+    )
+}
+
+fn collect_declared_slots(statements: &[SirStmt], slots: &mut HashSet<usize>) {
+    let mut pending: Vec<&SirStmt> = statements.iter().collect();
+    while let Some(statement) = pending.pop() {
+        match statement {
+            SirStmt::Let { slot, .. } => { slots.insert(*slot); }
+            SirStmt::If { then_body, else_body, .. } => {
+                pending.extend(else_body);
+                pending.extend(then_body);
+            }
+            SirStmt::While { body, .. } => pending.extend(body),
+            SirStmt::ForRange { iter_slot, body, .. } => {
+                slots.insert(*iter_slot);
+                pending.extend(body);
+            }
+            SirStmt::Switch { cases, default_body, .. } => {
+                pending.extend(default_body);
+                for (_, body) in cases { pending.extend(body); }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks { pending.extend(&block.stmts); }
+            }
+            SirStmt::Assign { .. } | SirStmt::IndexAssign { .. } |
+            SirStmt::FieldAssign { .. } | SirStmt::Expr(_) | SirStmt::Return(_) |
+            SirStmt::Break | SirStmt::Continue | SirStmt::TailCallSelf { .. } |
+            SirStmt::SimdVecLoop { .. } | SirStmt::Prefetch { .. } => {}
+        }
+    }
+}
+
+struct ParallelAnalysis<'a> {
+    program: &'a CompiledProgram,
+    directory: HashMap<&'a str, usize>,
+    effects: Vec<bool>,
+    callers: Vec<Vec<usize>>,
+    let_slots: Vec<HashSet<usize>>,
+    parameter_slots: Vec<HashSet<usize>>,
+    structs: HashMap<&'a str, &'a StructDef>,
+    enums: HashSet<&'a str>,
+    fuel: usize,
+}
+
+impl<'a> ParallelAnalysis<'a> {
+    fn new(program: &'a CompiledProgram, effects: Vec<bool>, fuel: usize) -> Self {
+        let directory = program.funcs.iter().enumerate()
+            .map(|(index, function)| (function.name.as_str(), index)).collect();
+        let callers = vec![Vec::new(); program.funcs.len()];
+        let let_slots = program.funcs.iter().map(|function| {
+            let mut slots = HashSet::new();
+            collect_declared_slots(&function.body, &mut slots);
+            slots
+        }).collect();
+        let parameter_slots = program.funcs.iter().map(|function| {
+            function.params.iter().map(|(_, _, slot)| *slot).collect()
+        }).collect();
+        let structs = program.structs.iter().map(|definition| (definition.name.as_str(), definition)).collect();
+        let enums = program.enums.iter().map(|definition| definition.name.as_str()).collect();
+        Self { program, directory, effects, callers, let_slots, parameter_slots, structs, enums, fuel }
+    }
+
+    fn plain_type(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 64 { return false; }
+        match ty {
+            Type::Int(_) | Type::BitInt { .. } | Type::Float(_) | Type::F32 |
+            Type::Bool | Type::I64x4 | Type::F64x4 | Type::Str => true,
+            Type::Array(element, _) => self.plain_type(element, depth + 1),
+            Type::Struct(name) => {
+                let Some(definition) = self.structs.get(name.as_str()) else { return false; };
+                for (_, field) in &definition.fields {
+                    if !self.plain_type(field, depth + 1) { return false; }
+                }
+                true
+            }
+            Type::Enum(name) => self.enums.contains(name.as_str()),
+            _ => false,
+        }
+    }
+
+    fn plain_scalar_type(&self, ty: &Type, depth: usize) -> bool {
+        self.plain_type(ty, depth) && !matches!(ty, Type::Array(..) | Type::Struct(_))
+    }
+
+    // A called function has a private stack frame. Scalar parameter writes and
+    // writes to aggregates declared by that function are private; writes via
+    // parameters, references, slices, or resource owners are not admitted.
+    fn private_assignment(&self, function: usize, slot: usize) -> bool {
+        let Some(local) = self.program.funcs[function].locals.get(slot) else { return false; };
+        if matches!(local.ty, Type::Sret(_)) { return false; }
+        if self.parameter_slots[function].contains(&slot) {
+            self.plain_scalar_type(&local.ty, 0)
+        } else {
+            self.let_slots[function].contains(&slot) && self.plain_type(&local.ty, 0)
+        }
+    }
+
+    fn private_aggregate(&self, function: usize, slot: usize) -> bool {
+        let Some(local) = self.program.funcs[function].locals.get(slot) else { return false; };
+        !self.parameter_slots[function].contains(&slot)
+            && self.let_slots[function].contains(&slot)
+            && self.plain_type(&local.ty, 0)
+    }
+
+    fn worker_private_aggregate(&self, function: usize, slot: usize, locals: &HashSet<usize>) -> bool {
+        locals.contains(&slot) && self.private_aggregate(function, slot)
+    }
+
+    fn type_may_escape(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 64 { return true; }
+        match ty {
+            Type::Int(_) | Type::BitInt { .. } | Type::Float(_) | Type::F32 |
+            Type::Bool | Type::I64x4 | Type::F64x4 | Type::Str | Type::Void => false,
+            Type::Array(element, _) => self.type_may_escape(element, depth + 1),
+            Type::Slice { elem, mutable } => *mutable || self.type_may_escape(elem, depth + 1),
+            Type::Ref(inner) => self.type_may_escape(inner, depth + 1),
+            Type::Struct(name) => {
+                let Some(definition) = self.structs.get(name.as_str()) else { return true; };
+                definition.fields.iter().any(|(_, field)| self.type_may_escape(field, depth + 1))
+            }
+            Type::Enum(name) => !self.enums.contains(name.as_str()),
+            // Linear owners, futures, channels, internal addresses, and
+            // hardware capabilities can have cleanup or external effects.
+            _ => true,
+        }
+    }
+
+    fn signature_may_escape(&self, function: usize) -> bool {
+        let function = &self.program.funcs[function];
+        function.params.iter().any(|(_, ty, _)| self.type_may_escape(ty, 0))
+            || self.type_may_escape(&function.ret_ty, 0)
+    }
+}
+
+fn parallel_error(span: crate::span::Span, message: &str) -> Diagnostic {
+    Diagnostic::error(
+        "E0902",
+        format!("final-SIR parallel admission: {message}"),
+        span,
+        "parallel worker body is not restricted-pure",
+    ).with_fix(
+        "move I/O, mutation of captured state, mutable aliases, external-state operations, or nested parallel execution outside the worker body"
+    )
+}
+
+fn parallel_tick(analysis: &mut ParallelAnalysis<'_>, span: crate::span::Span, depth: usize) -> Result<(), Diagnostic> {
+    if depth > 256 || analysis.fuel == 0 {
+        return Err(parallel_error(span, "purity analysis work/depth limit exceeded"));
+    }
+    analysis.fuel -= 1;
+    Ok(())
+}
+
+// Summary construction must not short-circuit: even after finding an effect,
+// later expressions can contain calls needed for transitive propagation.
+fn summary_expr(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    expression: &SirExpr,
+    depth: usize,
+) -> Result<bool, Diagnostic> {
+    parallel_tick(analysis, funcs[function_index].span, depth)?;
+    let mut effect = false;
+    match expression {
+        SirExpr::Call { func_name, args } => {
+            let Some(&callee) = analysis.directory.get(func_name.as_str()) else {
+                effect = true;
+                for argument in args {
+                    effect |= summary_expr(funcs, analysis, function_index, argument, depth + 1)?;
+                }
+                return Ok(effect);
+            };
+            analysis.callers[callee].push(function_index);
+            for argument in args {
+                effect |= summary_expr(funcs, analysis, function_index, argument, depth + 1)?;
+            }
+        }
+        SirExpr::StdCall { func, args } => {
+            effect |= !intrinsic_restricted_pure(*func);
+            for argument in args {
+                effect |= summary_expr(funcs, analysis, function_index, argument, depth + 1)?;
+            }
+        }
+        SirExpr::ParReduce { .. } | SirExpr::Await { .. } => {
+            effect = true;
+            for child in expr_children(expression) {
+                effect |= summary_expr(funcs, analysis, function_index, child, depth + 1)?;
+            }
+        }
+        SirExpr::ArrayLit { slot, .. } | SirExpr::ArrayRepeat { slot, .. } |
+        SirExpr::StructLit { slot, .. } => {
+            effect |= !analysis.private_aggregate(function_index, *slot);
+            for child in expr_children(expression) {
+                effect |= summary_expr(funcs, analysis, function_index, child, depth + 1)?;
+            }
+        }
+        _ => {
+            for child in expr_children(expression) {
+                effect |= summary_expr(funcs, analysis, function_index, child, depth + 1)?;
+            }
+        }
+    }
+    Ok(effect)
+}
+
+fn summary_stmts(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    statements: &[SirStmt],
+    depth: usize,
+) -> Result<bool, Diagnostic> {
+    let mut effect = analysis.signature_may_escape(function_index);
+    for statement in statements {
+        parallel_tick(analysis, funcs[function_index].span, depth)?;
+        match statement {
+            SirStmt::Let { slot, init } => {
+                effect |= !analysis.private_assignment(function_index, *slot);
+                effect |= summary_expr(funcs, analysis, function_index, init, depth + 1)?;
+            }
+            SirStmt::Assign { slot, val } => {
+                effect |= !analysis.private_assignment(function_index, *slot);
+                effect |= summary_expr(funcs, analysis, function_index, val, depth + 1)?;
+            }
+            SirStmt::IndexAssign { base_slot, idx, val, .. } => {
+                effect |= !analysis.private_aggregate(function_index, *base_slot);
+                effect |= summary_expr(funcs, analysis, function_index, idx, depth + 1)?;
+                effect |= summary_expr(funcs, analysis, function_index, val, depth + 1)?;
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                effect |= !analysis.private_aggregate(function_index, *base_slot);
+                effect |= summary_expr(funcs, analysis, function_index, val, depth + 1)?;
+            }
+            SirStmt::Expr(expression) | SirStmt::Return(Some(expression)) => {
+                effect |= summary_expr(funcs, analysis, function_index, expression, depth + 1)?;
+            }
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
+            SirStmt::If { cond, then_body, else_body } => {
+                effect |= summary_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                effect |= summary_stmts(funcs, analysis, function_index, then_body, depth + 1)?;
+                effect |= summary_stmts(funcs, analysis, function_index, else_body, depth + 1)?;
+            }
+            SirStmt::While { cond, body } => {
+                effect |= summary_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                effect |= summary_stmts(funcs, analysis, function_index, body, depth + 1)?;
+            }
+            SirStmt::ForRange { start, end, body, is_parallel, .. } => {
+                effect |= *is_parallel;
+                effect |= summary_expr(funcs, analysis, function_index, start, depth + 1)?;
+                effect |= summary_expr(funcs, analysis, function_index, end, depth + 1)?;
+                effect |= summary_stmts(funcs, analysis, function_index, body, depth + 1)?;
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                effect |= summary_expr(funcs, analysis, function_index, scrut, depth + 1)?;
+                for (_, body) in cases {
+                    effect |= summary_stmts(funcs, analysis, function_index, body, depth + 1)?;
+                }
+                effect |= summary_stmts(funcs, analysis, function_index, default_body, depth + 1)?;
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks {
+                    effect |= summary_stmts(funcs, analysis, function_index, &block.stmts, depth + 1)?;
+                    match &block.term {
+                        SirCfgTerm::Branch { cond, .. } | SirCfgTerm::Return(Some(cond)) => {
+                            effect |= summary_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                        }
+                        SirCfgTerm::Jump(_) | SirCfgTerm::Return(None) | SirCfgTerm::ExitCfg => {}
+                    }
+                }
+            }
+            SirStmt::TailCallSelf { args } => {
+                for argument in args {
+                    effect |= summary_expr(funcs, analysis, function_index, argument, depth + 1)?;
+                }
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                effect |= !analysis.private_aggregate(function_index, *dst_slot);
+            }
+            SirStmt::Prefetch { idx, .. } => {
+                effect |= summary_expr(funcs, analysis, function_index, idx, depth + 1)?;
+            }
+        }
+    }
+    Ok(effect)
+}
+
+fn compute_parallel_effects(program: &CompiledProgram, max_work: usize) -> Result<Vec<bool>, Diagnostic> {
+    let funcs = &program.funcs;
+    let mut analysis = ParallelAnalysis::new(program, vec![false; funcs.len()], max_work);
+    for function_index in 0..funcs.len() {
+        let effect = summary_stmts(funcs, &mut analysis, function_index, &funcs[function_index].body, 0)?;
+        analysis.effects[function_index] = effect;
+    }
+    let callers = std::mem::take(&mut analysis.callers);
+    if propagate(&mut analysis.effects, &callers, max_work).is_err() {
+        return Err(parallel_error(crate::span::Span::new(0, 0), "effect summary work limit exceeded"));
+    }
+    Ok(analysis.effects)
+}
+
+// Check one expression in a worker region. Bounds of an outer parallel
+// construct are not passed here; they execute in the parent and may be
+// effectful. Nested parallel constructs are rejected in the worker itself.
+fn check_worker_expr(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    expression: &SirExpr,
+    locals: &HashSet<usize>,
+    depth: usize,
+) -> Result<(), Diagnostic> {
+    let span = funcs[function_index].span;
+    parallel_tick(analysis, span, depth)?;
+    match expression {
+        SirExpr::Call { func_name, args } => {
+            let Some(&callee) = analysis.directory.get(func_name.as_str()) else {
+                return Err(parallel_error(span, "unknown callee in worker body"));
+            };
+            if analysis.effects[callee] {
+                return Err(parallel_error(span, "effectful user callee in worker body"));
+            }
+            for argument in args {
+                check_worker_expr(funcs, analysis, function_index, argument, locals, depth + 1)?;
+            }
+        }
+        SirExpr::StdCall { func, args } => {
+            if !intrinsic_restricted_pure(*func) {
+                return Err(parallel_error(span, "effectful intrinsic in worker body"));
+            }
+            for argument in args {
+                check_worker_expr(funcs, analysis, function_index, argument, locals, depth + 1)?;
+            }
+        }
+        SirExpr::ParReduce { .. } => {
+            return Err(parallel_error(span, "nested par_reduce in worker body"));
+        }
+        SirExpr::Await { .. } => {
+            return Err(parallel_error(span, "await in worker body"));
+        }
+        SirExpr::ArrayLit { slot, .. } | SirExpr::ArrayRepeat { slot, .. } |
+        SirExpr::StructLit { slot, .. } => {
+            if !analysis.worker_private_aggregate(function_index, *slot, locals) {
+                return Err(parallel_error(span, "aggregate materialization is not worker-local"));
+            }
+            for child in expr_children(expression) {
+                check_worker_expr(funcs, analysis, function_index, child, locals, depth + 1)?;
+            }
+        }
+        _ => {
+            for child in expr_children(expression) {
+                check_worker_expr(funcs, analysis, function_index, child, locals, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_worker_stmts(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    statements: &[SirStmt],
+    locals: &HashSet<usize>,
+    depth: usize,
+) -> Result<(), Diagnostic> {
+    let span = funcs[function_index].span;
+    for statement in statements {
+        parallel_tick(analysis, span, depth)?;
+        match statement {
+            SirStmt::Let { slot, init } => {
+                if analysis.parameter_slots[function_index].contains(slot) {
+                    return Err(parallel_error(span, "worker initialization overwrites a parameter"));
+                }
+                check_worker_expr(funcs, analysis, function_index, init, locals, depth + 1)?;
+            }
+            SirStmt::Assign { slot, val } => {
+                if !locals.contains(slot) || !analysis.private_assignment(function_index, *slot) {
+                    return Err(parallel_error(span, "mutation of captured or non-plain storage"));
+                }
+                check_worker_expr(funcs, analysis, function_index, val, locals, depth + 1)?;
+            }
+            SirStmt::IndexAssign { base_slot, idx, val, .. } => {
+                if !analysis.worker_private_aggregate(function_index, *base_slot, locals) {
+                    return Err(parallel_error(span, "mutation through captured or aliased storage"));
+                }
+                check_worker_expr(funcs, analysis, function_index, idx, locals, depth + 1)?;
+                check_worker_expr(funcs, analysis, function_index, val, locals, depth + 1)?;
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                if !analysis.worker_private_aggregate(function_index, *base_slot, locals) {
+                    return Err(parallel_error(span, "mutation through captured or aliased storage"));
+                }
+                check_worker_expr(funcs, analysis, function_index, val, locals, depth + 1)?;
+            }
+            SirStmt::Expr(expression) => {
+                check_worker_expr(funcs, analysis, function_index, expression, locals, depth + 1)?;
+            }
+            SirStmt::Return(_) => {
+                return Err(parallel_error(span, "return escapes worker body"));
+            }
+            SirStmt::If { cond, then_body, else_body } => {
+                check_worker_expr(funcs, analysis, function_index, cond, locals, depth + 1)?;
+                check_worker_stmts(funcs, analysis, function_index, then_body, locals, depth + 1)?;
+                check_worker_stmts(funcs, analysis, function_index, else_body, locals, depth + 1)?;
+            }
+            SirStmt::While { cond, body } => {
+                check_worker_expr(funcs, analysis, function_index, cond, locals, depth + 1)?;
+                check_worker_stmts(funcs, analysis, function_index, body, locals, depth + 1)?;
+            }
+            SirStmt::ForRange { start, end, body, is_parallel, .. } => {
+                if *is_parallel {
+                    return Err(parallel_error(span, "nested par_for in worker body"));
+                }
+                check_worker_expr(funcs, analysis, function_index, start, locals, depth + 1)?;
+                check_worker_expr(funcs, analysis, function_index, end, locals, depth + 1)?;
+                check_worker_stmts(funcs, analysis, function_index, body, locals, depth + 1)?;
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                check_worker_expr(funcs, analysis, function_index, scrut, locals, depth + 1)?;
+                for (_, body) in cases {
+                    check_worker_stmts(funcs, analysis, function_index, body, locals, depth + 1)?;
+                }
+                check_worker_stmts(funcs, analysis, function_index, default_body, locals, depth + 1)?;
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks {
+                    check_worker_stmts(funcs, analysis, function_index, &block.stmts, locals, depth + 1)?;
+                    match &block.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            check_worker_expr(funcs, analysis, function_index, cond, locals, depth + 1)?;
+                        }
+                        SirCfgTerm::Return(_) => {
+                            return Err(parallel_error(span, "CFG return escapes worker body"));
+                        }
+                        SirCfgTerm::Jump(_) | SirCfgTerm::ExitCfg => {}
+                    }
+                }
+            }
+            SirStmt::TailCallSelf { .. } => {
+                return Err(parallel_error(span, "tail call escapes worker body"));
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                if !analysis.worker_private_aggregate(function_index, *dst_slot, locals) {
+                    return Err(parallel_error(span, "SIMD write is not worker-local"));
+                }
+            }
+            SirStmt::Prefetch { idx, .. } => {
+                check_worker_expr(funcs, analysis, function_index, idx, locals, depth + 1)?;
+            }
+            SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+    Ok(())
+}
+
+// Find parallel constructs anywhere in the final SIR. At this outer level,
+// ordinary expressions and bounds are allowed to be effectful. Only the
+// worker region selected by a parallel node is subjected to check_worker_*.
+fn check_parallel_expr(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    expression: &SirExpr,
+    depth: usize,
+) -> Result<(), Diagnostic> {
+    let span = funcs[function_index].span;
+    parallel_tick(analysis, span, depth)?;
+    if let SirExpr::ParReduce { start, end, init, body_expr, .. } = expression {
+        let locals = HashSet::new();
+        check_worker_expr(funcs, analysis, function_index, body_expr, &locals, depth + 1)?;
+        // These operands execute before the worker fork, not in its body.
+        check_parallel_expr(funcs, analysis, function_index, start, depth + 1)?;
+        check_parallel_expr(funcs, analysis, function_index, end, depth + 1)?;
+        check_parallel_expr(funcs, analysis, function_index, init, depth + 1)?;
+        return Ok(());
+    }
+    for child in expr_children(expression) {
+        check_parallel_expr(funcs, analysis, function_index, child, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn check_parallel_stmts(
+    funcs: &[SirFunc],
+    analysis: &mut ParallelAnalysis<'_>,
+    function_index: usize,
+    statements: &[SirStmt],
+    depth: usize,
+) -> Result<(), Diagnostic> {
+    let span = funcs[function_index].span;
+    for statement in statements {
+        parallel_tick(analysis, span, depth)?;
+        match statement {
+            SirStmt::ForRange { start, end, body, is_parallel: true, .. } => {
+                let mut locals = HashSet::new();
+                collect_declared_slots(body, &mut locals);
+                check_worker_stmts(funcs, analysis, function_index, body, &locals, depth + 1)?;
+                check_parallel_expr(funcs, analysis, function_index, start, depth + 1)?;
+                check_parallel_expr(funcs, analysis, function_index, end, depth + 1)?;
+            }
+            SirStmt::ForRange { start, end, body, .. } => {
+                check_parallel_expr(funcs, analysis, function_index, start, depth + 1)?;
+                check_parallel_expr(funcs, analysis, function_index, end, depth + 1)?;
+                check_parallel_stmts(funcs, analysis, function_index, body, depth + 1)?;
+            }
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } |
+            SirStmt::Expr(init) | SirStmt::Return(Some(init)) => {
+                check_parallel_expr(funcs, analysis, function_index, init, depth + 1)?;
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                check_parallel_expr(funcs, analysis, function_index, idx, depth + 1)?;
+                check_parallel_expr(funcs, analysis, function_index, val, depth + 1)?;
+            }
+            SirStmt::FieldAssign { val, .. } => {
+                check_parallel_expr(funcs, analysis, function_index, val, depth + 1)?;
+            }
+            SirStmt::If { cond, then_body, else_body } => {
+                check_parallel_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                check_parallel_stmts(funcs, analysis, function_index, then_body, depth + 1)?;
+                check_parallel_stmts(funcs, analysis, function_index, else_body, depth + 1)?;
+            }
+            SirStmt::While { cond, body } => {
+                check_parallel_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                check_parallel_stmts(funcs, analysis, function_index, body, depth + 1)?;
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                check_parallel_expr(funcs, analysis, function_index, scrut, depth + 1)?;
+                for (_, body) in cases {
+                    check_parallel_stmts(funcs, analysis, function_index, body, depth + 1)?;
+                }
+                check_parallel_stmts(funcs, analysis, function_index, default_body, depth + 1)?;
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks {
+                    check_parallel_stmts(funcs, analysis, function_index, &block.stmts, depth + 1)?;
+                    if let SirCfgTerm::Branch { cond, .. } | SirCfgTerm::Return(Some(cond)) = &block.term {
+                        check_parallel_expr(funcs, analysis, function_index, cond, depth + 1)?;
+                    }
+                }
+            }
+            SirStmt::TailCallSelf { args } => {
+                for argument in args {
+                    check_parallel_expr(funcs, analysis, function_index, argument, depth + 1)?;
+                }
+            }
+            SirStmt::Prefetch { idx, .. } => {
+                check_parallel_expr(funcs, analysis, function_index, idx, depth + 1)?;
+            }
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue |
+            SirStmt::SimdVecLoop { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validate restricted-pure admission on the exact final SIR snapshot.
+/// Effectful operands outside a worker are intentionally not inspected for
+/// purity; their evaluation order and exactly-once behavior are backend
+/// contracts, not worker-body effects.
+pub(crate) fn verify_parallel_purity(program: &CompiledProgram, max_work: usize) -> Result<(), Diagnostic> {
+    let effects = compute_parallel_effects(program, max_work)?;
+    let mut analysis = ParallelAnalysis::new(program, effects, max_work);
+    let funcs = &program.funcs;
+    for function_index in 0..funcs.len() {
+        check_parallel_stmts(funcs, &mut analysis, function_index, &funcs[function_index].body, 0)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -204,6 +204,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
     // appears. Reserved metadata already triggered it in layout preflight,
     // but operation-only SIR (no reserved type anywhere) must not bypass it.
     let mut scoped_confinement_checked=false;
+    let mut has_parallel=false;
     for f in &p.funcs {
         stats.functions+=1;
         if f.locals.len()>limits.max_nodes { return Err(error(f,"verification local-count limit exceeded")); }
@@ -334,6 +335,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         }
                         SirExpr::Fma {..}=>stats.exact_fma_operations+=1,
                         SirExpr::ParReduce { iter_slot,.. }=>{
+                            has_parallel=true;
                             slot(*iter_slot)?;
                             if !f.locals[*iter_slot].ty.is_int(){return Err(error(f,"reduction iterator requires integer storage, not a nominal tag"));}
                         },
@@ -434,7 +436,8 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                             if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }
                             push_stmts(&mut tasks,body,loops+1,depth+1);push_expr(&mut tasks,cond,Some(Scalar::Bool),depth+1);
                         }
-                        SirStmt::ForRange { iter_slot,start,end,body,.. }=> {
+                        SirStmt::ForRange { iter_slot,start,end,body,is_parallel }=> {
+                            has_parallel |= *is_parallel;
                             slot(*iter_slot)?;
                             if !f.locals[*iter_slot].ty.is_int(){return Err(error(f,"range iterator requires integer storage, not a nominal tag"));}
                             if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }
@@ -505,6 +508,9 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
         // expression to consume a summary. Tail-self edges use ownership rules.
         crate::sir_effects::Summaries::default()
     }else{crate::sir_effects::analyze(p,limits.max_nodes)?};
+    if has_parallel {
+        crate::sir_effects::verify_parallel_purity(p,limits.max_nodes)?;
+    }
     for f in &p.funcs {crate::sir_init::verify(f,&funcs,&effects,&layouts,&p.strings)?;}
     crate::sir_regions::verify(p,&layouts)?;
     let ranges=crate::sir_ranges::verify(p,&funcs)?;
