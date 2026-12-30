@@ -3236,3 +3236,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   публикацию» не выполнен, остаток с причиной.
   §4/B6 не тронуты. Temp-workflow удалён
   cleanup-коммитом e383a06 до мержа.
+- 2026-12-29: сектор агента 2 НЕ закрыт; выдан
+  следующий пакет (один PR, коммиты по темам).
+  РЕШЕНИЯ: (D1, S4) program_mut должен уйти:
+  function_mut — замена; инвентаризация всех
+  сайтов (tests ~15 мигрировать сразу; tiers.rs
+  посайтово — repeated function_mut, где
+  whole-program реально нужен — STOP с
+  доказательством на сайт, не с предпочтением);
+  legacy program_mut удаляется при нуле сайтов.
+  (D2, S3) направление одобрено: crate-internal
+  handoff-конструктор, питаемый ТЕМ ЖЕ
+  verify_structural прогоном (stats+edges),
+  без публичного unverified API, compile_fail
+  пины seal'а целы; аддитивный API в духе #247.
+  Реализация — ТОЛЬКО после мержа #249 (A3 R25,
+  те же файлы tiers/lib/verified); до сигнала —
+  threading-план по сайтам пустого кода. Пины
+  S1 двигать только измеренной дельтой. §4
+  остаётся blocked (per-function Arc — отдельное
+  кросс-трековое решение; incremental — за
+  гейтом P5; sealed borrow вне scope); B6 —
+  прежнее отложенное решение, не трогать;
+  FrozenEnv как тип не создавался и не задаётся
+  этим пакетом. Критерий приёмки прежний:
+  coordinator diff + CI 6/6 + focused evidence.
