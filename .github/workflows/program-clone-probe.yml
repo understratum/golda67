@@ -27,3 +27,14 @@ jobs:
             gh pr comment "$PR_NUMBER" --body-file /tmp/program-clone.log
           fi
           exit "$rc"
+      - name: Publish successful probe summary
+        if: success()
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Focused clone/revision validation for ${{ github.sha }}";
+            grep -E 'CLONE_PROBE|test result|running [0-9]+ tests' /tmp/program-clone.log || true;
+          } > /tmp/program-clone-summary.log
+          gh pr comment "$PR_NUMBER" --body-file /tmp/program-clone-summary.log
