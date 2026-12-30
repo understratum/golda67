@@ -25,6 +25,27 @@ fn corpus() -> Vec<(String, String)> {
     out
 }
 
+/// Pinned structural passes per `golda build` (measured in CI, N=5 identical runs,
+/// per-site attribution in the probe run). Sites in tiers.rs / lib.rs / trust.rs:
+///   O0 = 2: tiers.rs:483 (mandatory entry verify) + lib.rs:348 (VerifiedRevision::new).
+///   O1 = 6: O0 + four unconditional verifies after phase B (596), phase C (644),
+///           phase D (652) and the final verify after phase E (670).
+///   O2 = 6: O1 unchanged; tiers.rs:578 (after supercompile) runs only when
+///           supercompile changed the SIR, which happens for `arx` only (+1 -> 7).
+///   O3 = 8: O2 + 2 from trust::check_function_capsule (translation validation,
+///           tiers.rs:660) on every build; `arx` also has the 578 pass (-> 9).
+fn expected_passes(name: &str, tier: OptTier) -> usize {
+    let base = match tier {
+        OptTier::O0 => 2,
+        OptTier::O1 => 6,
+        OptTier::O2 => 6,
+        OptTier::O3 => 8,
+        other => panic!("no pin for tier {other:?}"),
+    };
+    let supercompile_changed = name == "arx" && matches!(tier, OptTier::O2 | OptTier::O3);
+    base + usize::from(supercompile_changed)
+}
+
 #[test]
 fn p2_structural_passes_per_build() {
     let dir: PathBuf = std::env::temp_dir().join(format!("p2_s1_{}", std::process::id()));
@@ -43,9 +64,12 @@ fn p2_structural_passes_per_build() {
                 Err(e) => format!("err {}", &e[..e.len().min(60)].replace('\n', " ")),
             };
             println!("P2SCAN program={name} tier={tier:?} passes={passes} {status}");
-            if result.is_ok() {
-                assert!(passes >= 1, "successful build must run at least one structural pass: {name} {tier:?}");
-            }
+            assert!(result.is_ok(), "P2 S1 corpus build must succeed: {name} {tier:?}: {status}");
+            assert_eq!(
+                passes,
+                expected_passes(&name, tier),
+                "P2 S1 structural-pass pin moved: {name} {tier:?}"
+            );
             rows += 1;
         }
     }
