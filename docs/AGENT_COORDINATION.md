@@ -3064,3 +3064,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (B6 отложен прежним решением, не трогать).
   Пакет агента 6 (маркер-протокол + par_for)
   уже крупный — без изменений.
+- 2026-12-29: агент 6 сдал PR #245 (маркер-
+  протокол + par_for), координатором смержен
+  после чтения diff и 6/6 (2e455ff): коммит 1 —
+  retrofit ParReduce (records payload+valid×16B,
+  zero до fork, ребёнок публикует marker=1 после
+  payload, exact-PID wait4 через существующий
+  __rt_scope_wait_exact, EINTR retry внутри,
+  combine только genuine partials в source order,
+  INIT один раз, потерянные чанки — serial на
+  кэшированных start/end/init без re-eval);
+  коммит 2 — par_for на том же протоколе
+  (start→end ровно раз cached, admission =
+  sir_effects::verify_parallel_purity с allowlist
+  интринсиков, нарушения — E0902; tracked resume).
+  Публичный std.sched.wait any-child оставлен
+  совместимым остатком, эмиттеры его не используют
+  (emission-пин). Fault-инжекшн ptrace-харнесс:
+  forkN/wait/signaled/missing+invalid marker —
+  восстановление на кэше, результат == serial.
+  Попутно: specialized 4-way путь ограничен
+  константными границами/init; sched_workers
+  фиксы кодировок. Backend-инвентарь агента 6
+  закрыт, кроме честных остатков: live stopped
+  child не моделируется харнессом (синтетический
+  статус), public sched.wait — совместимый API.
