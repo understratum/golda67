@@ -347,7 +347,11 @@ fn compile_source_with_symbols_and_budget_policy(
     let _ = optimize_program_for_invocation(
         &mut program, tier, &cpu, pgo_weights, policy, &tier_budget, budgeted,
     )?;
-    let revision=verified::VerifiedRevision::new(program)?;
+    let revision=if budgeted {
+        verified::VerifiedRevision::new_with_budget(program,&tier_budget)?
+    } else {
+        verified::VerifiedRevision::new(program)?
+    };
     let verified=revision.borrowed().for_target(target)?;
     let verification_stats=verified.stats();
 
