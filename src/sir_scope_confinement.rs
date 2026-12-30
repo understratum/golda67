@@ -447,13 +447,13 @@ pub(crate) fn verify(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Di
 /// atomic access. This does not prove the site is reachable, that a scope
 /// runs successfully, or that no optimizer later rewrites the symbol; final
 /// verification repeats this binding after every transformation.
-fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::HashSet<usize> {
+fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->Result<std::collections::HashSet<usize>,Diagnostic> {
     let mut bound=std::collections::HashSet::new();
     let mut stmts:Vec<&SirStmt>=Vec::new();
     let mut exprs:Vec<&SirExpr>=Vec::new();
     for f in &p.funcs {for s in &f.body {stmts.push(s);}}
     while let Some(s)=stmts.pop() {
-        if vb::charge_work(1,crate::span::Span::new(0,0)).is_err(){return bound;}let Some(n)=left.checked_sub(1) else{return bound;};
+        vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Ok(bound);};
         left=n;
         match s {
             SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>exprs.push(init),
@@ -474,7 +474,7 @@ fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::H
         }
     }
     while let Some(e)=exprs.pop() {
-        if vb::charge_work(1,crate::span::Span::new(0,0)).is_err(){return bound;}let Some(n)=left.checked_sub(1) else{return bound;};
+        vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Ok(bound);};
         left=n;
         if let SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker}|crate::stdlib::StdFn::ScopedRun {worker},..}=e {
             // An unresolvable symbol binds nothing here; the site check
@@ -487,7 +487,7 @@ fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::H
         }
         for child in expr_children(e) {exprs.push(child);}
     }
-    bound
+    Ok(bound)
 }
 
 fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)->Result<(),Diagnostic>{
@@ -554,7 +554,7 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         }
         for s in &f.body {add!(Task::Stmt(s));}
     }
-    let bound_workers=collect_bound_workers(p,left);
+    let bound_workers=collect_bound_workers(p,left)?;
     while let Some((task,idx))=todo.pop(){
         current=idx;
         vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;

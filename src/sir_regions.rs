@@ -15,17 +15,17 @@ enum Rule {
     Return {out:usize,input:usize,owned:bool}, Sink(usize,usize),
 }
 struct Function {locals:Vec<usize>,words:Vec<Vec<usize>>,params:Vec<usize>,ret:usize,sink:usize}
-struct Analysis {facts:Vec<Fact>,rules:Vec<Rule>,functions:Vec<Function>,parts:HashMap<usize,Vec<usize>>,sret_linear_fields:HashSet<(usize,usize,usize)>,simd_work:usize}
+struct Analysis {facts:Vec<Fact>,rules:Vec<Rule>,functions:Vec<Function>,parts:HashMap<usize,Vec<usize>>,sret_linear_fields:HashSet<(usize,usize,usize)>,simd_work:usize,span:crate::span::Span}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("regions in `{}`: {msg}",f.name),f.span,"unproved lowered-pointer lifetime/escape invariant")}
 impl Analysis {
-    fn node(&mut self)->Result<usize,Diagnostic>{vb::charge_node(crate::span::Span::new(0,0))?;let n=self.facts.len();self.facts.push(Fact::default());Ok(n)}
+    fn node(&mut self)->Result<usize,Diagnostic>{vb::charge_node(self.span)?;let n=self.facts.len();self.facts.push(Fact::default());Ok(n)}
     fn expression(&mut self,e:&SirExpr,fi:usize,directory:&HashMap<&str,usize>)->Result<usize,Diagnostic> {
         enum Task<'a>{Enter(&'a SirExpr),Exit(&'a SirExpr,usize)}
         let mut tasks=vec![Task::Enter(e)];let mut values=Vec::new();
         while let Some(t)=tasks.pop(){match t {
-            Task::Enter(e)=>{vb::charge_node(crate::span::Span::new(0,0))?;let children=expr_children(e);tasks.push(Task::Exit(e,children.len()));for c in children.rev(){tasks.push(Task::Enter(c));}},
+            Task::Enter(e)=>{vb::charge_node(self.span)?;let children=expr_children(e);tasks.push(Task::Exit(e,children.len()));for c in children.rev(){tasks.push(Task::Enter(c));}},
             Task::Exit(e,n)=>{
-                vb::charge_work(1,crate::span::Span::new(0,0))?;
+                vb::charge_work(1,self.span)?;
                 let start=values.len()-n;let inputs=values.split_off(start);let out=self.node()?;
                 use SirExpr::*;
                 match e {
@@ -154,9 +154,10 @@ impl Analysis {
         }}Ok(())
     }
     fn solve(&mut self,p:&CompiledProgram)->Result<(),Diagnostic>{
+        self.span=p.funcs.first().map(|f|f.span).unwrap_or_default();
         // Worklist dependents are indexed once, including summary dependencies.
         let mut users=vec![Vec::new();self.facts.len()];
-        for (i,r) in self.rules.iter().enumerate(){vb::charge_work(1,crate::span::Span::new(0,0))?;match r {
+        for (i,r) in self.rules.iter().enumerate(){vb::charge_work(1,self.span)?;match r {
             Rule::Copy(o,s)|Rule::Slice(o,s,_)=>{users[*s].push(i);users[*o].push(i);}
             Rule::Load(_,s)|Rule::Return {input:s,..}|Rule::Sink(_,s)=>users[*s].push(i),
             Rule::Store(a,b,_,_)=>{users[*a].push(i);users[*b].push(i);}
@@ -165,7 +166,7 @@ impl Analysis {
         }}
         let mut queue:std::collections::VecDeque<_>=(0..self.rules.len()).collect();let mut queued=vec![true;self.rules.len()];let mut fuel=20_000_000usize;
         while let Some(i)=queue.pop_front(){
-            vb::charge_work(1,crate::span::Span::new(0,0))?;
+            vb::charge_work(1,self.span)?;
             fuel=fuel.checked_sub(1).ok_or_else(||error(&p.funcs[0],"origin solver work limit exceeded"))?;queued[i]=false;
             let mut updates=Vec::with_capacity(2);
             match &self.rules[i] {
@@ -210,11 +211,12 @@ impl Analysis {
     }
 }
 pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)->Result<(),Diagnostic>{
+    let span=p.funcs.first().map(|f|f.span).unwrap_or_default();
     // Bound aggregate fact expansion before any per-word allocation. The
     // structural pass separately bounds expression/statement graph size.
     let total=p.funcs.iter().try_fold(0usize,|n,f|f.locals.iter().try_fold(n,|n,l|n.checked_add(l.qword_count)));
     if total.map_or(true,|n|n>262_144) {
-        return Err(Diagnostic::error("E0901","origin storage-fact budget exceeded",crate::span::Span::new(0,0),"region analysis resource limit"));
+        return Err(Diagnostic::error("E0901","origin storage-fact budget exceeded",span,"region analysis resource limit"));
     }
     let directory:HashMap<_,_>=p.funcs.iter().enumerate().map(|(i,f)|(f.name.as_str(),i)).collect();
     let mut sret_linear_fields=HashSet::new();
@@ -234,7 +236,7 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
         // pointers can occur as expression-only temporaries.
         let mut statements:Vec<_>=p.funcs.iter().flat_map(|f|&f.body).collect();
         let mut expressions=Vec::new();let mut memory=false;
-        while let Some(s)=statements.pop(){vb::charge_node(crate::span::Span::new(0,0))?;match s {
+        while let Some(s)=statements.pop(){vb::charge_node(span)?;match s {
             SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)=>expressions.push(init),
             SirStmt::Return(Some(e))=>expressions.push(e),
             SirStmt::If {cond,then_body,else_body}=>{expressions.push(cond);statements.extend(then_body);statements.extend(else_body);}
@@ -246,14 +248,15 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
             SirStmt::Return(None)|SirStmt::Break|SirStmt::Continue=>{},
             _=>memory=true,
         }}
-        while let Some(e)=expressions.pop(){vb::charge_node(crate::span::Span::new(0,0))?;
+        while let Some(e)=expressions.pop(){vb::charge_node(span)?;
             if matches!(e,SirExpr::StdCall {..}|SirExpr::ArrayLit {..}|SirExpr::ArrayRepeat {..}|SirExpr::StructLit {..}|SirExpr::StrId(_)|SirExpr::FieldLoad {..}|SirExpr::Index {..}|SirExpr::SafeGetOr {..}) {memory=true;break;}
             expressions.extend(expr_children(e));
         }
         if !memory{return Ok(());}
     }
-    let mut a=Analysis {facts:Vec::new(),rules:Vec::new(),functions:Vec::new(),parts:HashMap::new(),sret_linear_fields,simd_work:0};
+    let mut a=Analysis {facts:Vec::new(),rules:Vec::new(),functions:Vec::new(),parts:HashMap::new(),sret_linear_fields,simd_work:0,span};
     for f in &p.funcs {
+        a.span=f.span;
         if f.params.len()>63{return Err(error(f,"origin parameter budget exceeded (63)"));}
         let locals:Vec<_>=f.locals.iter().map(|_|a.node()).collect::<Result<Vec<_>,_>>()?;let mut words=Vec::new();let mut params=Vec::new();
         for (i,l) in f.locals.iter().enumerate(){
@@ -268,6 +271,6 @@ pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)
         for (i,(_,_,s)) in f.params.iter().enumerate(){let n=locals[*s];a.facts[n]=Fact {value:1u128<<(2*i+1),memory:1u128<<(2*i+2)};for &word in &words[*s]{if word!=n {a.rules.push(Rule::Copy(word,n));}}params.push(n);}
         let ret=a.node()?;let sink=a.node()?;a.functions.push(Function {locals,words,params,ret,sink});
     }
-    for (i,f) in p.funcs.iter().enumerate(){a.body(f,i,&directory)?;}
+    for (i,f) in p.funcs.iter().enumerate(){a.span=f.span;a.body(f,i,&directory)?;}
     a.solve(p)
 }
