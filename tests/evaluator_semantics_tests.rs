@@ -622,3 +622,51 @@ fn divor_lazy_fallback_effect_order() {
     let out2 = golda::trust::eval_sir_program(&p2, 1_000_000);
     assert_eq!((out2.return_code, out2.error), (-1, Some(EvalError::Type)), "trust zone: same Type limit (precedes DivOr)");
 }
+
+/// Residuals package T3 (audit finding 5 residual): overflow
+/// intrinsics parity. The runtime lowering was rewritten after
+/// the audit (operands snapshotted exactly once; mul branched
+/// around b==0 and MIN/-1). Measured parity across all four
+/// engines on the runtime path (helper params, no comptime
+/// fold), plus the constant path via the a6 native matrix.
+/// Pins lock it; no divergence found, no code change.
+#[test]
+fn overflow_intrinsic_parity() {
+    use golda::ast::OptTier;
+    let helpers = "fn om(a: int, b: int) -> int { if @overflow_mul(a, b) { return 1 } return 0 }\nfn oa(a: int, b: int) -> int { if @overflow_add(a, b) { return 1 } return 0 }\nfn os(a: int, b: int) -> int { if @overflow_sub(a, b) { return 1 } return 0 }\n";
+    let cases: Vec<(&str, i64)> = vec![
+        ("om(5, 0)", 0),
+        ("om(MAX_I64, 2)", 1),
+        ("om(MIN_I64, -1)", 1),
+        ("om(-3, 4)", 0),
+        ("om(MIN_I64, 1)", 0),
+        ("om(MAX_I64, 1)", 0),
+        ("oa(MAX_I64, 1)", 1),
+        ("oa(5, 3)", 0),
+        ("oa(MIN_I64, -1)", 1),
+        ("oa(MIN_I64, 0)", 0),
+        ("os(MIN_I64, 1)", 1),
+        ("os(5, 3)", 0),
+        ("os(-1, MIN_I64)", 0),
+        ("os(MAX_I64, -1)", 1),
+    ];
+    for (call, want) in cases {
+        let src = format!("{helpers}fn main() -> int {{ return {call} }}");
+        let p = golda::compile_to_sir_with_tier(&src, OptTier::O0)
+            .unwrap_or_else(|e| panic!("{call}: compile failed: {e}"));
+        check_row(&format!("overflow_{call}"), &p, V(want), V(want), V(want), V(want));
+    }
+    // Effectful operands evaluate exactly once (snapshot
+    // lowering): two noisy prints, result false -> 0.
+    let src = format!(
+        "{helpers}fn noisy(x: int) -> int {{ println(x); return x }}\nfn main() -> int {{ if @overflow_mul(noisy(5), noisy(0)) {{ return 1 }} return 0 }}"
+    );
+    let p = golda::compile_to_sir_with_tier(&src, OptTier::O0).unwrap();
+    // Trust stdout observes the prints (reference zone: host
+    // println is Unsupported there -- measured; native
+    // exactly-once order is pinned in a6_frontend_lowering_tests).
+    let out = golda::trust::eval_sir_program(&p, 1_000_000);
+    assert_eq!(out.error, None, "overflow effect shape: trust error");
+    assert_eq!(out.return_code, 0, "overflow effect shape result");
+    assert_eq!(out.stdout, "5\n0\n", "operands evaluated exactly once, in order");
+}
