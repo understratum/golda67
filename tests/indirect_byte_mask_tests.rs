@@ -152,7 +152,7 @@ fn fresh_borrow_after_an_owner_move_uses_the_same_initialized_allocation(){
 #[test]
 fn rejected_edit_cannot_publish_a_stale_initialized_byte_receipt(){
     let test=p(vec![array(byte(),2)],vec![put(view(0,2),i(0)),ret(direct(0,0))]);
-    let revision=golda::verified::VerifiedRevision::new(test).unwrap();let mut edit=revision.edit();edit.program_mut().funcs[0].body.remove(0);assert!(edit.commit().is_err());good(revision.program());
+    let revision=golda::verified::VerifiedRevision::new(test).unwrap();let mut edit=revision.edit();let f0=revision.function_id(&revision.program().funcs[0].name).unwrap();edit.function_mut(&f0).unwrap().body.remove(0);assert!(edit.commit().is_err());good(revision.program());
 }
 #[test]
 fn static_direct_store_outside_the_object_is_rejected_even_when_fully_initialized(){

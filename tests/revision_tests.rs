@@ -5,8 +5,22 @@ use golda::input_budgets::{BudgetErrorKind,InvocationBudget,InvocationBudgetLimi
 fn source()->CompiledProgram {
     golda::compile_to_sir_with_tier("pure fn f(x: int) -> int { return x }\npure fn g(y: int) -> int { return y }\nfn main() -> int { return f(0) + g(0) }",OptTier::O0).unwrap()
 }
+static NEXT_REVISION_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn revision_cpu() -> golda::cpu::CpuFeatures {
+    use std::sync::atomic::Ordering;
+    let id=NEXT_REVISION_CACHE_ID.fetch_add(1,Ordering::Relaxed);
+    let mut cpu=golda::cpu::CpuFeatures::baseline();
+    // Every boundary run is cold, while the fixed-width identity keeps the
+    // retained CPU strings the same size for exact allocation comparisons.
+    let mut profile=String::with_capacity(32);
+    profile.push_str(&format!("revision-{id:016x}"));
+    cpu.profile_name=profile;
+    cpu
+}
+
 fn budgeted(base:&VerifiedRevision,tier:OptTier,budget:&InvocationBudget)->Result<(VerifiedRevision,SuperoptReport),golda::diag::Diagnostic> {
-    golda::tiers::optimize_revision_with_tier_with_budget(base,tier,&golda::cpu::CpuFeatures::baseline(),None,budget)
+    golda::tiers::optimize_revision_with_tier_with_budget(base,tier,&revision_cpu(),None,budget)
 }
 #[test]
 fn equal_content_is_not_equal_revision_and_handles_are_nominal_and_owner_bound() {
@@ -25,11 +39,13 @@ fn failed_or_abandoned_transactions_never_publish_candidate() {
     let f=base.function_id("f").unwrap();
     let before=base.function(&f).unwrap().clone();
     {
-        let mut abandoned=base.edit();abandoned.program_mut().funcs.clear();
+        // whole-program: removes every function. Invariant: an abandoned transaction never publishes.
+        let mut abandoned=base.edit();abandoned.whole_program_mut().funcs.clear();
     }
     assert_eq!(*base.function(&f).unwrap(),before);
     let mut invalid=base.edit();
-    invalid.program_mut().funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];
+    let f0=base.function_id(&base.program().funcs[0].name).unwrap();
+    invalid.function_mut(&f0).unwrap().body=vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];
     assert!(invalid.commit().is_err());
     assert_eq!(*base.function(&f).unwrap(),before);
     let unedited=base.edit().commit().unwrap();assert!(base.same_revision(&unedited));
@@ -38,7 +54,8 @@ fn failed_or_abandoned_transactions_never_publish_candidate() {
 fn arbitrary_mutation_is_whole_revision_invalidation_even_when_content_unchanged() {
     let base=VerifiedRevision::new(source()).unwrap();
     let old_f=base.function_id("f").unwrap();let old_x=base.local_id(&old_f,0).unwrap();
-    let mut tx=base.edit();let _=tx.program_mut();
+    // pin: whole-program access invalidates the whole revision even with no content change (contrast: function_mut touched set)
+    let mut tx=base.edit();let _=tx.whole_program_mut();
     let next=tx.commit().unwrap();
     assert!(!base.same_revision(&next));assert!(next.function(&old_f).is_err());
     let new_f=next.function_id("f").unwrap();assert!(next.local(&new_f,&old_x).is_err());
@@ -48,8 +65,9 @@ fn arbitrary_mutation_is_whole_revision_invalidation_even_when_content_unchanged
 fn reordering_functions_and_callee_edits_do_not_reuse_old_environment_facts() {
     let base=VerifiedRevision::new(source()).unwrap();let id=base.function_id("f").unwrap();
     let mut tx=base.edit();
-    tx.program_mut().funcs.reverse();
-    let f=tx.program_mut().funcs.iter_mut().find(|f|f.name=="f").unwrap();
+    // whole-program: reordering changes function indices, so FuncId handles from the baseline would be stale
+    tx.whole_program_mut().funcs.reverse();
+    let f=tx.whole_program_mut().funcs.iter_mut().find(|f|f.name=="f").unwrap();
     f.body=vec![SirStmt::Return(Some(SirExpr::Int(99)))];
     let next=tx.commit().unwrap();assert!(next.function(&id).is_err());
     let new_id=next.function_id("f").unwrap();

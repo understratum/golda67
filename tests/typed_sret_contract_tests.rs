@@ -207,7 +207,8 @@ fn revision_edits_cannot_reuse_a_guarded_output_origin_or_storage_schema_receipt
     let mut main=fun("main",vec![Type::OwnedBuf,Type::OwnedBuf,st(),Type::Bool],0,vec![bind(0,c(StdFn::AllocBuf,vec![i(2)])),bind(1,c(StdFn::AllocBuf,vec![i(2)])),e(call("work",vec![view(0),view(1),v(3),borrow(2)])),e(c(StdFn::FreeBuf,vec![v(0)])),e(c(StdFn::SliceGet {elem_size:8,signed:true,bits:64,is_f32:false},vec![c(StdFn::FatPtrMake,vec![field(2,0),field(2,1)]),i(0)])),e(c(StdFn::FreeBuf,vec![v(1)])),ret(i(0))],2);main.params=vec![("flag".into(),Type::Bool,3)];
     let base=VerifiedRevision::new(program(lanes(ro),vec![main,work])).unwrap();
     for schema_edit in [false,true]{
-        let mut tx=base.edit();let candidate=tx.program_mut();
+        // whole-program: the schema_edit arm changes structs[0] (outside any single function)
+        let mut tx=base.edit();let candidate=tx.whole_program_mut();
         if schema_edit{candidate.structs[0].fields=lanes(Type::Str).into_iter().enumerate().map(|(i,t)|(format!("f{i}"),t)).collect();}
         else{let SirStmt::If {then_body,..}=&mut candidate.funcs[1].body[0]else{unreachable!()};*then_body=vec![store(3,0,ptr(v(0))),store(3,1,len(v(0)))];}
         bad(candidate);
