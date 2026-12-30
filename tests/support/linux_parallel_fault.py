@@ -6,13 +6,17 @@ runtime dependency.
 
 Modes:
   none, mmap, fork, fork2, fork3, fork5, fork10,
-  wait_eintr, wait_echild, wait_mismatch, stopped, wide, bad_exit,
+  wait_eintr, wait_echild, wait_mismatch, wide, bad_exit,
   nonzero_exit, signaled
+
+The live stopped-child case is implemented separately in
+linux_parallel_live_stop.py; it uses a real kernel SIGSTOP, not a forged status.
 
 Fork modes also synthesize an affinity mask with exactly the requested number
 of workers. This keeps the tests independent of the host's CPU count. Wait
 modes use four workers when possible. Synthetic wait statuses model a child
-that has already been reaped; they do not model a live, stopped child.
+that has already been reaped; they do not model a live, stopped child. The
+latter is covered only by the real-kernel harness in linux_parallel_live_stop.py.
 """
 import ctypes
 import errno
@@ -52,7 +56,7 @@ mode, executable = sys.argv[1:3]
 report = sys.argv[3] if len(sys.argv) == 4 else '/tmp/golda_parallel_fault.json'
 modes = (
     'none', 'fork', 'fork2', 'fork3', 'fork5', 'fork10', 'mmap',
-    'wait_eintr', 'wait_echild', 'wait_mismatch', 'stopped', 'wide',
+    'wait_eintr', 'wait_echild', 'wait_mismatch', 'wide',
     'bad_exit', 'nonzero_exit', 'signaled',
 )
 assert mode in modes, mode
@@ -62,7 +66,7 @@ fork_fail = int(mode[4:]) if mode.startswith('fork') and mode[4:].isdigit() else
 # A forkN mode needs N fork attempts. Other fault modes use a small fixed
 # worker count so they exercise more than one exact join on any host.
 worker_override = fork_fail if mode.startswith('fork') else (0 if mode == 'none' else 4)
-status_modes = {'stopped', 'wide', 'bad_exit', 'nonzero_exit', 'signaled'}
+status_modes = {'wide', 'bad_exit', 'nonzero_exit', 'signaled'}
 # Every wait/status failure is a lost chunk and uses serial recovery.
 fail_stop_modes = set()
 
@@ -209,7 +213,6 @@ try:
                 and signed_rax == status_pid and status_pid > 0):
             assert status_ptr, 'wait4 did not provide a status pointer'
             value = {
-                'stopped': 0x137f,       # WIFSTOPPED, still live
                 'wide': 0x10000,         # outside the 16-bit wait-status ABI
                 'bad_exit': 0x180,       # exited with invalid low-byte flags
                 'nonzero_exit': 0x100,   # terminal exit code 1: recoverable
