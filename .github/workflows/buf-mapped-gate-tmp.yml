@@ -5,7 +5,7 @@ on:
     branches:
       - arena/6609a177-golda67
 permissions:
-  contents: read
+  contents: write
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -109,7 +109,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-c1::RC=$(cat gate-logs/full-c1.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-c1::TARGET $l"; done < gate-logs/full-c1.targets 2>/dev/null
           exit 0
       - name: full-c2
         id: full_c2
@@ -143,7 +142,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-c2::RC=$(cat gate-logs/full-c2.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-c2::TARGET $l"; done < gate-logs/full-c2.targets 2>/dev/null
           exit 0
       - name: full-c3
         id: full_c3
@@ -177,7 +175,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-c3::RC=$(cat gate-logs/full-c3.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-c3::TARGET $l"; done < gate-logs/full-c3.targets 2>/dev/null
           exit 0
       - name: full-c4
         id: full_c4
@@ -211,7 +208,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-c4::RC=$(cat gate-logs/full-c4.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-c4::TARGET $l"; done < gate-logs/full-c4.targets 2>/dev/null
           exit 0
       - name: full-c5
         id: full_c5
@@ -245,7 +241,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-c5::RC=$(cat gate-logs/full-c5.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-c5::TARGET $l"; done < gate-logs/full-c5.targets 2>/dev/null
           exit 0
       - name: full-iso
         id: full_iso
@@ -279,7 +274,6 @@ jobs:
         run: |
           set +e
           echo "::notice title=full-iso::RC=$(cat gate-logs/full-iso.rc 2>/dev/null || echo missing)"
-          while IFS= read -r l; do echo "::notice title=full-iso::TARGET $l"; done < gate-logs/full-iso.targets 2>/dev/null
           exit 0
       - name: full-bins-examples
         id: bins_examples
@@ -343,14 +337,42 @@ jobs:
       - name: Verdict (all gate parts)
         if: always()
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -u
           fail=0
-          for p in lib focused compiler_tests full-c1 full-c2 full-c3 full-c4 full-c5 full-iso full-bins-examples full-doc; do
+          parts="lib focused compiler_tests full-c1 full-c2 full-c3 full-c4 full-c5 full-iso full-bins-examples full-doc"
+          {
+            echo "## TEMP full gate on ${GITHUB_SHA:0:7} (run ${GITHUB_RUN_ID})"
+            echo ""
+            echo "| part | RC |"
+            echo "|---|---|"
+          } > /tmp/verdict.md
+          for p in $parts; do
             rc=$(cat gate-logs/$p.rc 2>/dev/null || echo missing)
             echo "$p=$rc"
-            if [ "$rc" != "0" ]; then fail=1; echo "::error title=Verdict::$p RC=$rc"; fi
+            echo "| $p | $rc |" >> /tmp/verdict.md
+            if [ "$rc" != "0" ]; then fail=1; fi
           done
+          {
+            echo ""
+            echo "### per-target RC (chunks)"
+            echo ""
+            echo '```'
+            for f in gate-logs/full-c*.targets gate-logs/full-iso.targets; do
+              [ -f "$f" ] && sed "s|^|$(basename $f .targets): |" "$f"
+            done
+            echo '```'
+            echo ""
+            echo "### failing lines (first 150)"
+            echo ""
+            echo '```'
+            grep -h -E "^test .* FAILED$|panicked at|test result: FAILED|^error(\[|:)" gate-logs/*.log 2>/dev/null | head -150
+            echo '```'
+          } >> /tmp/verdict.md
+          cat /tmp/verdict.md | head -c 60000
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/verdict.md > /dev/null 2>&1 || echo "::warning::comment post failed"
           exit $fail
       - name: Upload logs
         if: always()
