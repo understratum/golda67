@@ -42,20 +42,25 @@ fn revision(src: &str, tier: OptTier) -> VerifiedRevision {
     VerifiedRevision::new(prog).expect("verifies")
 }
 
+/// Calls whose arguments are runtime values (the loop counter): they survive as
+/// Call nodes in the SIR. Constant-argument calls are folded by the frontend.
+const NESTED: &str = "fn g(x:int)->int{return x+1}\nfn h(x:int)->int{return x*2}\nfn sq(x:int)->int{return x*x}\nfn main()->int{\nlet mut s=0\nlet mut i=0\nwhile i<5 {\nif g(i)>0 {s=s+h(g(i))}\ns=s+sq(i)\ni=i+1\n}\nreturn s\n}\n";
+
 fn e(a: &str, b: &str) -> (String, String) {
     (a.to_string(), b.to_string())
 }
 
 #[test]
 fn chain_edges_are_exact_at_o0() {
-    let src = "fn f2(n:int)->int{return n+2}\nfn f1(n:int)->int{return f2(n)+1}\nfn main()->int{return f1(3)}\n";
+    // Runtime arguments (loop counter): calls with constant arguments are
+    // evaluated by the frontend and leave no Call node in the SIR.
+    let src = "fn f2(n:int)->int{return n+2}\nfn f1(n:int)->int{return f2(n)+1}\nfn main()->int{let mut s=0\nlet mut i=0\nwhile i<2 {s=s+f1(i)\ni=i+1\n}\nreturn s}\n";
     assert_eq!(check_matches_sir(&revision(src, OptTier::O0)), vec![e("f1", "f2"), e("main", "f1")]);
 }
 
 #[test]
 fn nested_calls_in_conditions_loops_and_arguments_are_all_recorded() {
-    let src = "fn g(x:int)->int{return x+1}\nfn h(x:int)->int{return x*2}\nfn sq(x:int)->int{return x*x}\n\
-               fn main()->int{\nlet mut s=0\nlet mut i=0\nif g(1)>0 {s=h(g(2))}\nwhile i<5 {\ns=s+sq(i)\ni=i+1\n}\nreturn s\n}\n";
+    let src = NESTED;
     assert_eq!(
         check_matches_sir(&revision(src, OptTier::O0)),
         vec![e("main", "g"), e("main", "h"), e("main", "sq")]
@@ -75,8 +80,7 @@ fn edges_match_sir_at_o2_on_harness_and_eager_lazy_programs() {
 
 #[test]
 fn committed_edit_recomputes_edges_and_leaves_the_baseline_untouched() {
-    let src = "fn g(x:int)->int{return x+1}\nfn h(x:int)->int{return x*2}\nfn sq(x:int)->int{return x*x}\n\
-               fn main()->int{\nlet mut s=0\nlet mut i=0\nif g(1)>0 {s=h(g(2))}\nwhile i<5 {\ns=s+sq(i)\ni=i+1\n}\nreturn s\n}\n";
+    let src = NESTED;
     let base = revision(src, OptTier::O0);
     let before = base.call_edges().to_vec();
     assert!(before.iter().any(|(c, _)| c == "main"));
