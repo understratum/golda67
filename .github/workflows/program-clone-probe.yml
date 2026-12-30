@@ -27,6 +27,31 @@ jobs:
             gh pr comment "$PR_NUMBER" --body-file /tmp/program-clone.log
           fi
           exit "$rc"
+      - name: Affected suites
+        if: success()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          overall=0
+          : > /tmp/affected-suites.log
+          for target in lib compiler_tests input_budget_tests revision_tests program_clone_tests; do
+            if [ "$target" = lib ]; then
+              cargo test --lib >> /tmp/affected-suites.log 2>&1
+            else
+              cargo test --test "$target" >> /tmp/affected-suites.log 2>&1
+            fi
+            rc=$?
+            echo "SUITE $target rc=$rc" >> /tmp/affected-suites.log
+            if [ "$rc" -ne 0 ]; then overall=$rc; fi
+          done
+          tail -240 /tmp/affected-suites.log
+          if [ "$overall" -ne 0 ]; then
+            gh pr comment "$PR_NUMBER" --body-file /tmp/affected-suites.log
+          fi
+          exit "$overall"
       - name: Publish successful probe summary
         if: success()
         env:
@@ -36,5 +61,8 @@ jobs:
           {
             echo "Focused clone/revision validation for ${{ github.sha }}";
             grep -E 'CLONE_PROBE|test result|running [0-9]+ tests' /tmp/program-clone.log || true;
+            if [ -f /tmp/affected-suites.log ]; then
+              grep -E 'SUITE |test result|running [0-9]+ tests' /tmp/affected-suites.log || true;
+            fi;
           } > /tmp/program-clone-summary.log
           gh pr comment "$PR_NUMBER" --body-file /tmp/program-clone-summary.log
