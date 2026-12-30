@@ -57,7 +57,9 @@ impl<'a> TargetVerifiedProgram<'a> {
 /// ```
 #[derive(Clone)]
 pub struct VerifiedRevision { inner:std::sync::Arc<RevisionData> }
-struct RevisionData { program:CompiledProgram, stats:VerificationStats }
+/// `call_edges`: sorted, deduplicated `(caller, callee)` pairs of user calls,
+/// read off the revision's own structural pass (P2 S2). Immutable like the program.
+struct RevisionData { program:CompiledProgram, stats:VerificationStats, call_edges:Vec<(String,String)> }
 /// An opaque function handle binds its index to the exact immutable environment.
 /// Equal content in a new revision does not make an old handle current.
 #[derive(Clone)]
@@ -77,10 +79,17 @@ pub struct EditTransaction { baseline:VerifiedRevision, candidate:Option<Compile
 
 impl VerifiedRevision {
     pub fn new(program:CompiledProgram)->Result<Self,Diagnostic> {
-        let stats=sir_verify::verify_program_with_stats(&program)?;
-        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats})})
+        let mut edges=Vec::new();
+        let stats=sir_verify::verify_structural(&program,sir_verify::VerificationLimits::default(),&mut edges)?;
+        let mut call_edges:Vec<(String,String)>=edges.into_iter().map(|(caller,callee)|(caller.to_string(),callee.to_string())).collect();
+        call_edges.sort();
+        call_edges.dedup();
+        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats,call_edges})})
     }
     pub fn program(&self)->&CompiledProgram { &self.inner.program }
+    /// Dependency record of this immutable revision: sorted, unique `(caller, callee)`
+    /// user-call edges. Stale or foreign revisions cannot change it (no mutable API).
+    pub fn call_edges(&self)->&[(String,String)] { &self.inner.call_edges }
     pub fn same_revision(&self,other:&Self)->bool { std::sync::Arc::ptr_eq(&self.inner,&other.inner) }
     /// Reuses only structural facts from this exact immutable object. Target
     /// capability and later machine layout gates still run normally.

@@ -193,6 +193,12 @@ thread_local! {
 #[doc(hidden)]
 pub fn structural_pass_count()->usize { STRUCTURAL_PASSES.with(|c|c.get()) }
 pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)->Result<VerificationStats,Diagnostic> {
+    verify_structural(p,limits,&mut Vec::new())
+}
+/// Same structural pass as [`verify_program_with_limits`], additionally reporting
+/// every resolved user call edge `(caller, callee)` it visits (P2 S2). The edges
+/// are read off the single existing pass; no second traversal is made.
+pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLimits,edges:&mut Vec<(&'a str,&'a str)>)->Result<VerificationStats,Diagnostic> {
     STRUCTURAL_PASSES.with(|c|c.set(c.get()+1));
     // TEMP P2 attribution probe (removed by cleanup commit).
     if std::env::var_os("P2_TRACE").is_some() {
@@ -321,6 +327,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         SirExpr::Lea { scale,.. } if !matches!(scale,1|2|4|8)=>return Err(error(f,"invalid LEA scale")),
                         SirExpr::Call { func_name,args }=> {
                             stats.signature_lookups+=1;
+                            edges.push((f.name.as_str(),func_name.as_str()));
                             let callee=funcs.get(func_name.as_str()).ok_or_else(||error(f,format!("unknown callee `{func_name}`")))?;
                             if args.len()!=callee.params.len() { return Err(error(f,format!("ABI arity mismatch calling `{func_name}`"))); }
                         }
