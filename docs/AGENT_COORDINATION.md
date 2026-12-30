@@ -3212,3 +3212,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   68 Host ByteSlice + 117 не-Host; смена текста
   cross-отказа E0902 при сохранённом коде —
   раскрыть в body).
+- 2026-12-29: агент 2 P2 блок СМЕРЖЕН #248
+  `6780997` (head e383a06, +286/-7, 5 файлов,
+  CI 6/6; coordinator diff прочитан полностью;
+  temp-gate evidence run 52768790426 на финальном
+  дереве df77219). S1: thread-local счётчик
+  структурных проходов + пины по CI-замеру
+  (O0=2, O1=6, O2=6/arx7, O3=8/arx9) с посайтовой
+  атрибуцией (tiers 483/578/596/644/652/670,
+  trust translation validation x2 на O3,
+  lib.rs:348). S2: verify_structural собирает
+  рёбра вызовов тем же проходом, RevisionData
+  хранит sorted/dedup call_edges, оракул-тест.
+  S4 ЧАСТИЧНО: function_mut (E0901 чужим
+  дескрипторам, touched_functions) + 2
+  compile_fail doctest (commit потребляет tx;
+  у committed revision нет program_mut);
+  program_mut НЕ удалён (tiers + ~15 тестов) —
+  нужна миграция-решение. S3 НЕ сделан: лишний
+  проход только lib.rs:348, убрать можно лишь
+  создав sealed revision без верификации —
+  против seal-дизайна; критерий «1 проход на
+  публикацию» не выполнен, остаток с причиной.
+  §4/B6 не тронуты. Temp-workflow удалён
+  cleanup-коммитом e383a06 до мержа.
