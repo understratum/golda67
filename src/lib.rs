@@ -352,10 +352,11 @@ fn compile_source_with_symbols_and_budget_policy(
         )?;
         verified::VerifiedRevision::new_with_budget(program,&tier_budget)?
     } else {
-        let (_, facts) = tiers::optimize_program_with_tier_policy_facts(
+        // TEMP PROBE (measurement only, reverted in the next commit): pre-S3 behaviour.
+        let _ = tiers::optimize_program_with_tier_policy_facts(
             &mut program, tier, &cpu, pgo_weights, policy,
         )?;
-        verified::VerifiedRevision::from_verified_facts(program, facts)
+        verified::VerifiedRevision::new(program)?
     };
     let verified=revision.borrowed().for_target(target)?;
     let verification_stats=verified.stats();
