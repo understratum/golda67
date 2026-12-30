@@ -29,6 +29,7 @@ jobs:
         shell: bash
         env:
           P2_TRACE_RUN: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
         run: |
           set -o pipefail
           cargo test --release --test p2_scan_count_tests p2_trace_attribution -- --nocapture 2>&1 | tee p2_trace.log

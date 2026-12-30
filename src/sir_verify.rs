@@ -198,11 +198,14 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
     if std::env::var_os("P2_TRACE").is_some() {
         let bt=std::backtrace::Backtrace::force_capture().to_string();
         let mut frames:Vec<String>=Vec::new();
-        for l in bt.lines() {
+        let lines:Vec<&str>=bt.lines().collect();
+        for (i,l) in lines.iter().enumerate() {
             let l=l.trim();
             if let Some(rest)=l.split_once(": ").map(|x|x.1) {
                 if rest.starts_with("golda::") && !rest.starts_with("golda::sir_verify::") && !rest.starts_with("golda::verified::") && !rest.starts_with("golda::P2") {
-                    frames.push(rest.to_string());
+                    let at=lines.get(i+1).map(|x|x.trim().trim_start_matches("at ").to_string()).unwrap_or_default();
+                    let file=at.rsplit('/').next().unwrap_or("").to_string();
+                    frames.push(format!("{rest}@{file}"));
                 }
             }
         }
