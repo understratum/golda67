@@ -109,8 +109,17 @@ impl VerifiedRevision {
         program:CompiledProgram,
         budget:&crate::input_budgets::InvocationBudget,
     )->Result<Self,Diagnostic> {
-        let stats=sir_verify::verify_program_with_stats_with_budget(&program,budget)?;
-        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats})})
+        let mut edges=Vec::new();
+        let stats=sir_verify::verify_structural_with_budget(
+            &program,
+            sir_verify::VerificationLimits::default(),
+            budget,
+            &mut edges,
+        )?;
+        let mut call_edges:Vec<(String,String)>=edges.into_iter().map(|(caller,callee)|(caller.to_string(),callee.to_string())).collect();
+        call_edges.sort();
+        call_edges.dedup();
+        Ok(Self {inner:std::sync::Arc::new(RevisionData {program,stats,call_edges})})
     }
     pub fn program(&self)->&CompiledProgram { &self.inner.program }
     /// Dependency record of this immutable revision: sorted, unique `(caller, callee)`

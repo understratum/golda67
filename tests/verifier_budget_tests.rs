@@ -44,6 +44,24 @@ fn budgeted_verifier_is_differential_and_charges_both_axes() {
 }
 
 #[test]
+fn budgeted_revision_preserves_structural_call_edges() {
+    // Keep user calls as runtime operations so the edge record is non-empty.
+    let program = source();
+    let legacy = VerifiedRevision::new(program.clone()).unwrap();
+    assert!(!legacy.call_edges().is_empty());
+
+    let budget = InvocationBudget::new();
+    let budgeted = VerifiedRevision::new_with_budget(program, &budget).unwrap();
+    assert_eq!(budgeted.call_edges(), legacy.call_edges());
+
+    // Exercise the commit path as well as direct budgeted construction.
+    let mut transaction = legacy.edit();
+    transaction.program_mut_with_budget(&budget).unwrap();
+    let committed = transaction.commit_with_budget(&budget).unwrap();
+    assert_eq!(committed.call_edges(), legacy.call_edges());
+}
+
+#[test]
 fn verifier_node_and_work_boundaries_are_exact_and_sticky() {
     let program = source();
     let measured = InvocationBudget::new();

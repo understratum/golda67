@@ -580,13 +580,14 @@ pub fn verify_program_with_stats_with_budget(
     verify_program_with_limits_and_budget(p,VerificationLimits::default(),budget)
 }
 
-/// Budgeted counterpart of `verify_program_with_limits` with explicit legacy
-/// verification limits.  Resource failures are checked before returning any
+/// Run the single structural pass under the caller's budget and collect its
+/// resolved call edges. Resource failures are checked before returning any
 /// verifier result so a poisoned budget cannot be hidden by a semantic error.
-pub fn verify_program_with_limits_and_budget(
-    p:&CompiledProgram,
+pub(crate) fn verify_structural_with_budget<'a>(
+    p:&'a CompiledProgram,
     limits:VerificationLimits,
     budget:&crate::input_budgets::InvocationBudget,
+    edges:&mut Vec<(&'a str,&'a str)>,
 )->Result<VerificationStats,Diagnostic> {
     let span=p.funcs.first().map(|f|f.span).unwrap_or_default();
     if let Err(error)=budget.ensure_ok() {
@@ -594,11 +595,22 @@ pub fn verify_program_with_limits_and_budget(
     }
     let _guard=vb::Guard::new(budget);
     vb::set_pass("verifier");
-    let result=verify_program_with_limits(p,limits);
+    let result=verify_structural(p,limits,edges);
     if let Err(error)=budget.ensure_ok() {
         return Err(budget.resource_diagnostic(span,&error));
     }
     result
+}
+
+/// Budgeted counterpart of `verify_program_with_limits` with explicit legacy
+/// verification limits. Resource failures are checked before returning any
+/// verifier result so a poisoned budget cannot be hidden by a semantic error.
+pub fn verify_program_with_limits_and_budget(
+    p:&CompiledProgram,
+    limits:VerificationLimits,
+    budget:&crate::input_budgets::InvocationBudget,
+)->Result<VerificationStats,Diagnostic> {
+    verify_structural_with_budget(p,limits,budget,&mut Vec::new())
 }
 
 /// Conservative cross-target contract; unsupported expressions and statements
