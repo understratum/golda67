@@ -60,6 +60,7 @@
       "linux_process_time_stage14_tests"
     ],
     "full-c2-rest-a": [
+      "eager_select_tests",
       "evaluator_semantics_tests",
       "hosts_resolution_tests",
       "indirect_byte_mask_tests",
@@ -85,6 +86,7 @@
       "p2_scan_count_tests",
       "p2_seal_tests",
       "program_clone_tests",
+      "return_crossing_trap_tests",
       "verifier_budget_tests"
     ],
     "full-c2-rest-b1": [
