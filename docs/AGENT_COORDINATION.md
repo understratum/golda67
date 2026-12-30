@@ -3300,3 +3300,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   merge-коммита) -> новая работа поверх, обычный
   FF push. Расхождение часов в песочнице
   игнорировать, remote — истина.
+- 2026-12-29: агент 2 встал на whole-program
+  тестовых сайтах program_mut (revision_tests
+  :28 funcs.clear, :41 голый доступ как
+  инвалидация, :51 funcs.reverse;
+  typed_sret:210 правка structs+функции;
+  program_clone:216/222/229 тестируют
+  program_mut_with_budget). РЕШЕНИЕ координатора
+  (вариант «rename» со scoped-исключениями):
+  legacy program_mut переименовывается в
+  whole_program_mut — имя обязано кричать
+  whole-program; function_mut остаётся путём по
+  умолчанию. СайтЫ: clear/reverse/sret —
+  остаются на whole_program_mut с построчным
+  обоснованием (function_mut структурно не
+  выражает); :41 пин инвалидации перецеливается
+  на whole_program_mut (инвариант тот же:
+  whole-program доступ инвалидирует всё,
+  function_mut — только touched). program_clone
+  тесты НЕ трогать: program_mut_with_budget —
+  отдельный budgeted API #247, не S4 escape
+  hatch. Двухшаговость ради компилируемости:
+  в этом PR program_mut остаётся тонкой
+  legacy-обёрткой ТОЛЬКО для tiers.rs (сайты
+  там после сигнала #249), затем удаляется;
+  tiers в этом PR не трогать. Приёмка: diff +
+  CI 6/6 + gate (revision/p2_seal/p2_edges/
+  p2_scan/program_clone/typed_sret).
