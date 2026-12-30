@@ -3327,3 +3327,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   tiers в этом PR не трогать. Приёмка: diff +
   CI 6/6 + gate (revision/p2_seal/p2_edges/
   p2_scan/program_clone/typed_sret).
+- 2026-12-29: агент 4 slice 3 СМЕРЖЕН #250
+  `606e107` (head 8d6b04a, +925/-65, 4 файла,
+  CI 6/6; coordinator diff прочитан полностью;
+  merge-tree с main чист; агент локально: lib
+  268 + 121/121 не-linux). Finding 8 закрыт:
+  общий admit_with_policy (Certified fail-
+  closed, Legacy admit-with-record, deny-класс
+  записан) для normal inline_expansion (был
+  hard-deny на любой политике), CfgGraph-
+  терминаторов обоих walker'ов (были ungated,
+  события выбрасывались) и SRET (был без гейта;
+  новый checker sret_inline_expansion зеркалит
+  remap_sret_body incl. other=>clone, envelope,
+  binding freshness, allocation rank; reg=0
+  база пинится длиной кадра вызывающего —
+  probe E: retained call валил верификатор
+  O2 E0901). whole_prog.rs — узкие hunks по
+  разрешению, в body помечены. Старые baseline-
+  red пины inline_expansion мигрированы на
+  новую семантику (Legacy inl>=1+rej, Certified
+  inl=0). Аудит: все 8 findings + bounds све-
+  рены, таблица в body; остатки — сознательные
+  pinned divergences (trust arity Unsupported,
+  C14 hard-deny, x86 R-to-L, LEA-порядок,
+  ParReduce re-eval, native error-каналы,
+  StrByteAt не-literal).
