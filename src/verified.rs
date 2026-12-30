@@ -123,6 +123,23 @@ impl EditTransaction {
     pub fn program_mut(&mut self)->&mut CompiledProgram {
         self.candidate.get_or_insert_with(||self.baseline.program().clone())
     }
+    /// Budgeted counterpart of `program_mut`.  The baseline is cloned only once,
+    /// after the complete pre-clone measurement and allocation charge.  The
+    /// legacy method above is deliberately unchanged for compatibility callers.
+    pub fn program_mut_with_budget(
+        &mut self,
+        budget:&crate::input_budgets::InvocationBudget,
+    )->Result<&mut CompiledProgram,Diagnostic> {
+        if self.candidate.is_none() {
+            let candidate=self.baseline.program().clone_with_budget(budget).map_err(|error|{
+                let span=self.baseline.program().funcs.first().map(|f|f.span)
+                    .unwrap_or_else(||crate::span::Span::new(0,0));
+                budget.resource_diagnostic(span,&error)
+            })?;
+            self.candidate=Some(candidate);
+        }
+        Ok(self.candidate.as_mut().expect("budgeted candidate was initialized"))
+    }
     /// Validate candidate before publication. Failure or dropping a transaction
     /// cannot mutate the baseline. An untouched transaction shares its revision.
     pub fn commit(self)->Result<VerifiedRevision,Diagnostic> {

@@ -26,6 +26,7 @@ pub mod multiversion;
 pub mod pe64;
 pub mod pgo_branch;
 pub mod process_budget;
+mod program_clone;
 pub mod regalloc;
 pub mod scev;
 pub mod span;
