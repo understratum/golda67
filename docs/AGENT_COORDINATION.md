@@ -3559,3 +3559,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   sizes, Arc publication) — осознанно оставлены
   без измеримых событий/формул; переоткрытие —
   только отдельным решением/пакетом владельца.
+- 2026-12-29: агент 1 Host scalar СМЕРЖЕН #256
+  `2a3de2b` (head 1704581, +329/-2, 4 файла; CI
+  6/6 exact head; coordinator diff прочитан
+  полностью). 109 Host-членов Int/Str схем
+  выведены из существующих таблиц (signature/
+  sir_arity/x86_runtime_supported/is_pure);
+  единственное изменение поведения — cross
+  E0902 по имени члена (код тот же), раскрыто
+  в body и p1_schemas_host_scalar.md. Покрытие
+  91->200/385 независимо воспроизведено
+  координатором локально (p1_schema_coverage.py
+  в detached worktree; список 109 уникален,
+  MEMBERS теста = списку). Gate evidence:
+  run 52797112839 на 0d4ba5f (merged tree),
+  cleanup-diff ровно минус temp-workflow;
+  Verdict-логика прочитана координатором —
+  требует RC=0 от всех 13 частей, missing=fail;
+  b2 с linux_signal_wait_sched_tests уложился
+  в 45m. Остаток 185 = 68 Host ByteSlice +
+  117 non-Host. Не запинено (явно в body):
+  finding3 E0901 на return-арифметике над
+  mapped_* — открытый follow-up следующего
+  пакета A1; E0201/E0202 в bufcopy-пине
+  по-прежнему взаимозаменяемы (записано).
