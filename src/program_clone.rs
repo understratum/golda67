@@ -359,7 +359,7 @@ pub(crate) fn checked_allocation_size(
     program: &CompiledProgram,
     budget: &InvocationBudget,
 ) -> Result<usize, BudgetError> {
-    let result = (|| {
+    let result: Result<usize, BudgetError> = (|| {
         budget.ensure_ok()?;
         let mut walk = CloneWalk::new(budget);
         walk.program(program)?;
@@ -383,7 +383,7 @@ pub(crate) fn clone_with_budget(
     program: &CompiledProgram,
     budget: &InvocationBudget,
 ) -> Result<CompiledProgram, BudgetError> {
-    let result = (|| {
+    let result: Result<CompiledProgram, BudgetError> = (|| {
         let size = checked_allocation_size(program, budget)?;
         budget.charge_allocation_bytes(size)?;
         budget.ensure_ok()?;
