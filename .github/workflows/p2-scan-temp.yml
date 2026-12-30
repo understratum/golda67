@@ -43,9 +43,11 @@ jobs:
           set +e
           run_suite revision_tests --test revision_tests; a=$?
           run_suite p2_call_edges_tests --test p2_call_edges_tests; b=$?
+          run_suite p2_seal_tests --test p2_seal_tests; c=$?
+          run_suite verified_doctests --doc verified; d=$?
           set -e
-          echo "suite exits: revision_tests=$a p2_call_edges_tests=$b" | tee -a p2_suites.log
-          [ "$a" -eq 0 ] && [ "$b" -eq 0 ]
+          echo "suite exits: revision_tests=$a p2_call_edges_tests=$b p2_seal_tests=$c verified_doctests=$d" | tee -a p2_suites.log
+          [ "$a" -eq 0 ] && [ "$b" -eq 0 ] && [ "$c" -eq 0 ] && [ "$d" -eq 0 ]
       - name: Attribution probe (temp) - where each structural pass starts
         shell: bash
         env:
