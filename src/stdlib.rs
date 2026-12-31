@@ -449,12 +449,14 @@ pub enum StdFn {
 
     // Phase-6 deterministic multi-core (`std.sched` parallel primitives).
     // Process-based workers (fork) + a shared anonymous mapping for partial
-    // results + waitpid as the deterministic join barrier. Index-partitioned
-    // chunks + fixed-order combine => identical results regardless of worker
-    // count or kernel scheduling. See src/par_threads_x86.rs.
+    // results + exact-PID waits for compiler-emitted parallel joins.
+    // Index-partitioned chunks + fixed-order combine => identical results
+    // regardless of worker count or kernel scheduling. Public `wait` remains
+    // any-child permanent compatibility, not the parallel join mechanism.
+    // See src/par_threads_x86.rs.
     SchedMmap,      // mmap(len: int) -> int  (shared anonymous mapping ptr | -1)
     SchedFork,      // fork() -> int  (pid in parent, 0 in child)
-    SchedWait,      // wait() -> int  (reaped child pid | -1)
+    SchedWait,      // permanent compatibility: wait() -> reaped child pid | -1
     SchedLoad,      // load(ptr: int) -> int  (raw qword load from shared memory)
     SchedStore,     // store(ptr: int, val: int) -> ()  (raw qword store)
     SchedWorkers,   // workers() -> int  (online CPU count via sched_getaffinity, >= 1)

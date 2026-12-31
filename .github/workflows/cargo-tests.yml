@@ -1,0 +1,174 @@
+name: cargo-tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  partition-check:
+    name: partition-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the complete direct-test partition
+        shell: bash
+        run: python3 tests/support/cargo_test_partition.py --check
+
+  lib:
+    name: lib
+    needs: partition-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run library tests and record RC
+        shell: bash
+        run: |
+          mkdir -p gate-logs
+          rc=0
+          cargo test --no-fail-fast --lib || rc=$?
+          printf 'chunk=lib\nrc=%s\n' "$rc" > gate-logs/RCchunk
+          exit "$rc"
+      - name: Upload library RC chunk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcchunk-lib
+          path: gate-logs/RCchunk
+          if-no-files-found: error
+
+  focused:
+    name: focused
+    needs: partition-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve focused targets from the committed partition
+        id: resolve
+        shell: bash
+        run: |
+          args="$(python3 tests/support/cargo_test_partition.py --args focused)"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+      - name: Run focused tests and record RC
+        shell: bash
+        run: |
+          mkdir -p gate-logs
+          rc=0
+          cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} || rc=$?
+          printf 'chunk=focused\nrc=%s\n' "$rc" > gate-logs/RCchunk
+          exit "$rc"
+      - name: Upload focused RC chunk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcchunk-focused
+          path: gate-logs/RCchunk
+          if-no-files-found: error
+
+  compiler:
+    name: compiler
+    needs: partition-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve compiler targets from the committed partition
+        id: resolve
+        shell: bash
+        run: |
+          args="$(python3 tests/support/cargo_test_partition.py --args compiler)"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+      - name: Run compiler tests and record RC
+        shell: bash
+        run: |
+          mkdir -p gate-logs
+          rc=0
+          cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} || rc=$?
+          printf 'chunk=compiler\nrc=%s\n' "$rc" > gate-logs/RCchunk
+          exit "$rc"
+      - name: Upload compiler RC chunk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcchunk-compiler
+          path: gate-logs/RCchunk
+          if-no-files-found: error
+
+  full-chunks:
+    name: full-${{ matrix.chunk }}
+    needs: partition-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk:
+          - full-c1
+          - full-c2-rest-a
+          - full-c2-rest-b1
+          - full-c2-rest-b2
+          - full-c2-isolated
+          - full-c3
+          - full-c4
+          - full-bins-examples
+          - full-doc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve this full chunk from the committed partition
+        id: resolve
+        shell: bash
+        run: |
+          args="$(python3 tests/support/cargo_test_partition.py --args "${{ matrix.chunk }}")"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+      - name: Run this complete chunk and record RC
+        shell: bash
+        run: |
+          mkdir -p gate-logs
+          rc=0
+          cargo test --no-fail-fast ${{ steps.resolve.outputs.args }} || rc=$?
+          printf 'chunk=%s\nrc=%s\n' "${{ matrix.chunk }}" "$rc" > gate-logs/RCchunk
+          exit "$rc"
+      - name: Upload this full RC chunk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcchunk-${{ matrix.chunk }}
+          path: gate-logs/RCchunk
+          if-no-files-found: error
+
+  rc-chunks:
+    name: rc-chunks (all chunks accounted)
+    if: always()
+    needs:
+      - partition-check
+      - lib
+      - focused
+      - compiler
+      - full-chunks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download every per-chunk RC artifact
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rcchunk-*
+          path: rcchunks
+          merge-multiple: false
+      - name: Fail on missing, unexpected, malformed, or nonzero RC chunks
+        if: always()
+        shell: bash
+        run: python3 tests/support/cargo_test_partition.py --check-rc rcchunks

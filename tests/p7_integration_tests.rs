@@ -1779,17 +1779,23 @@ fn p7_pipeline_licm_let_trapping_init_denied_under_certified() {
 #[test]
 fn p7_pipeline_licm_let_index_init_denied_under_certified() {
     // C9 part (1) adversarial, Index form: `let q = values[5]` is
-    // invariant-read and side-effect-free by the site's lights,
-    // but hoisting it would trap on a zero-trip loop. droppable
-    // denies Index under Certified; Legacy hoists with record.
+    // invariant-read, but hoisting it would trap on a zero-trip
+    // loop. Was: the site predicate counted Index as
+    // side-effect-free, the droppable checker denied it under
+    // Certified and Legacy hoisted with record. Now (residuals
+    // T1): an Index load has no droppable provenance in the SIR
+    // expr (base length is not carried), so the site predicate
+    // excludes it outright -- LICM never attempts the hoist at
+    // either policy and no deny is recorded. Certified outcome
+    // (no hoist) is unchanged; Legacy no longer hoists.
     let src = "fn f(n: int) -> int { let mut values: [int; 64] = [0; 64]\nfor i in 0..64 { values[i] = i + n }\nlet mut total = 0\nfor i in 0..n { let q = values[5]\ntotal = total + q }\nreturn total }\nfn main() -> int { return f(3) }";
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
     assert_eq!(cert.report.licm_hoists, 0, "index let NOT hoisted under Certified");
-    assert!(cert.report.p7_rejected_operand_type >= 1, "droppable deny recorded (OperandType)");
+    assert_eq!(cert.report.p7_rejected_operand_type, 0, "no attempt, no deny recorded");
 
     let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
-    assert_eq!(legacy.report.licm_hoists, 1, "Legacy keeps the pre-C9 hoist");
-    assert!(legacy.report.p7_rejected_operand_type >= 1, "deny recorded under Legacy");
+    assert_eq!(legacy.report.licm_hoists, 0, "Legacy no longer hoists Index lets (T1 site exclusion)");
+    assert_eq!(legacy.report.p7_rejected_operand_type, 0, "no attempt, no deny recorded");
 }
 
 #[test]

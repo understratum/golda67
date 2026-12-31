@@ -289,12 +289,15 @@ emitted runtime, each case pinned by a native test:
   signal status: the join fails visibly the same way. Because the
   worker is dead, no participant can remain live, so the process does
   not fail-stop.
-* A stopped (SIGSTOP) worker never reaches a terminal state: `wait4`
-  does not report merely-stopped children, so the join blocks
-  indefinitely — no internal timeout and no premature return. This is
-  the no-cancellation boundary of the current design: a hung worker
-  hangs the scope, and an external kill of a hung worker unblocks the
-  join with the visible failure above.
+* A stopped (SIGSTOP) worker never reaches a terminal state. With the
+  ordinary scoped `wait4(pid, ..., 0)` and no traced-child stop reporting,
+  the join blocks indefinitely — no internal timeout and no premature
+  return. If a tracer makes a stop status visible, that status is still
+  nonterminal: it must be classified as lost, never as a successful join,
+  and the worker must still be cleaned up. This is the no-cancellation
+  boundary of the current design: a hung worker hangs the scope, and an
+  external kill of a hung worker unblocks the join with the visible failure
+  above.
 * When a join returns while a recorded PID is still unresolved (wait
   failure paths), the emitted scan fail-stops the process with exit 103
   rather than return to code that could destroy or reuse a possibly
@@ -333,14 +336,16 @@ semantics. A worker blocked indefinitely in a wait can make join block forever;
 the API must not claim cancellation or progress. Worker termination and errors
 need a documented policy rather than silently implying successful work.
 
-The existing parallel runtime is **not yet that join primitive**:
-`__rt_sched_wait` calls `wait4(-1, ...)`, and `emit_fork_par_for` counts each
-wait call without checking its result. Consequently an unrelated child or an
-interrupted wait could be counted instead of a specific worker; fork errors
-are also not recorded as successful PIDs. These observations prevent reusing
-that barrier as proof that futex participants have terminated. A new scoped
-implementation must not rely on this behavior, and changing the existing
-scheduler itself would require separate regression and compatibility work.
+The legacy public `__rt_sched_wait` helper calls `wait4(-1, ...)` and remains
+only as permanent `StdFn::SchedWait` compatibility. The compiler’s
+`par_reduce` and `par_for` worker/join lowering does not use it for its joins:
+they record successful child PIDs and join those exact PIDs with
+`__rt_scope_wait_exact`, retrying EINTR and treating stopped/nonterminal
+results as lost chunks. Explicit source calls to `std.sched.wait`, including
+in cached parallel bounds, retain their public behavior. Thus the any-child
+helper is not a join primitive for scoped workers, and a new scoped
+implementation must not rely on it. Changing the existing scheduler itself
+would require separate regression and compatibility work.
 
 The shared mapping must use an actual `MAP_SHARED` anonymous allocation before
 fork; the page-aligned mapping provides the initial alignment, but the compiler
