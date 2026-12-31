@@ -3716,3 +3716,36 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   мертва (окружение). Пакет A1 закрыт; агент 1
   свободен, остаток 117 non-Host — следующий
   пакет по решению владельца.
+- 2026-12-29: ВОЛНА P8 ЗАПУЩЕНА владельцем.
+  База main ef4f81f. Семантические решения
+  координатора (fail-closed, в рамках SPEC:
+  total safety, линейный OwnedBuf): D1 grow/
+  resize потребляет владельца, старые loans
+  инвалидны; D2 free/remove инвалидирует;
+  D3 escape (return/aggregate/heap store/
+  удержание callee) запрещён E0901, известные
+  forwarding wrappers валидны; D4 alias:
+  shared coexist, мутабельный перекрывающийся
+  живой alias запрещён, доказанно disjoint
+  диапазоны ок, unknown fail-closed; D5 cleanup/
+  early-return: free ровно один раз на всех
+  путях, borrow после cleanup запрещён, leak
+  на exit запрещён; D6 unknown => E0901, новых
+  frontend reference-типов нет (aggregate/
+  resource refs остаются E0114); D7 диагностика
+  E0901 lifetime/escape, новых кодов нет.
+  Распределение без пересечений файлов:
+  A2 sir_lifetime.rs+lifetime_tests (SIR-ядро);
+  A3 frontend.rs+slice_call_alias_tests
+  (source-level); A4 reference_eval/oracle_vm/
+  trust+evaluator_semantics (оракулы);
+  A6 host_runtime_x86/runtime+allocator_runtime
+  (native-контракты); A1 docs/SPEC.md+
+  benchmarks/p8_invalidation_fixtures.md
+  (спецификация/матрица, только документы).
+  НОВЫХ тест-файлов нет (только расширение
+  существующих сьют) — partition не трогаем.
+  Порядок мержа: A2 -> A3 -> A4 -> A6 -> A1;
+  self-merge запрещён. Закрытие P8: после
+  всех мержей — статусная строка + permanent
+  checks; остаток A1 non-Host 117 не входит.
