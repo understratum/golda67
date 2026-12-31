@@ -277,15 +277,19 @@ impl Model<'_,'_> {
             // intentionally alias slice arguments; see slice_call_alias_tests). They
             // are not user bindings, so they are not D4 loans. Call-argument aliasing
             // stays N/A for D4 (source-level, A3).
-            if self.f.locals[id].name=="__operand_snapshot"{continue}
+            // Inlined callee parameters/locals (`__inl_*`) are call-argument bindings: they
+            // are live only inside the inlined body, which finishes before the caller
+            // continues, and the callee cannot reach caller storage except through
+            // arguments (call-argument aliasing, N/A for D4, A3).
+            if self.f.locals[id].name=="__operand_snapshot"||self.f.locals[id].name.starts_with("__inl_"){continue}
             let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
-            live.push((id,d,*mutable));
+            live.push((d,*mutable));
         }
         for i in 0..live.len(){for j in i+1..live.len(){
-            let ((ia,a,ma),(ib,b,mb))=(live[i],live[j]);
+            let ((a,ma),(b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
             if !(ma||mb){continue}
-            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8NAMES {}#{ia}:{} {}#{ib}:{}",self.f.locals[ia].name,ma,self.f.locals[ib].name,mb)));}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared views of one object are live together or not proven disjoint"));}
         }}
         Ok(())
     }
