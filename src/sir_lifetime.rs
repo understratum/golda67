@@ -274,13 +274,13 @@ impl Model<'_,'_> {
             if derived==Some(id)||!bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
             let Some(d)=v.descriptor else {continue};
             let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
-            live.push((id,d,*mutable));
+            live.push((d,*mutable));
         }
         for i in 0..live.len(){for j in i+1..live.len(){
-            let ((ia,a,ma),(ib,b,mb))=(live[i],live[j]);
+            let ((a,ma),(b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
             if !(ma||mb){continue}
-            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8DBG {ia},{ib} a={:?},{:?},{:?},{:?} b={:?},{:?},{:?},{:?}",a.offset,a.len,a.stride,a.object,b.offset,b.len,b.stride,b.object)));}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared views of one object are live together or not proven disjoint"));}
         }}
         Ok(())
     }

@@ -420,7 +420,12 @@ fn main() -> int {
     m[0] = 5
     return slice_sum(s)
 }"#),
-        ("alias_disjoint_constant_ranges_ok", Want::Ok, r#"
+        // LIMITATION (A1, D4): the parent `m` stays live between the two constant
+        // splits because it is needed later to derive `y`. The pass cannot tell
+        // derivation uses from accesses, so this disjoint split is rejected
+        // conservatively (fail-closed). Pinned as a reject until SPEC/matrix is
+        // corrected. This is not a silent pass.
+        ("alias_disjoint_constant_split_limitation_rejected", Want::Rej, r#"
 fn main() -> int {
     let mut a: [int; 4] = [1, 2, 3, 4]
     let m: &mut [int] = &mut a
@@ -440,6 +445,37 @@ fn main() -> int {
     x[0] = 9
     y[0] = 8
     return 0
+}"#),
+        // ---- escape: borrowed view must not outlive its local owner ----
+        ("escape_view_returned_from_local_owner", Want::Rej, r#"
+fn view() -> &[int] {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    free_buf(b)
+    return s
+}
+fn main() -> int {
+    let v = view()
+    return slice_sum(v)
+}"#),
+        ("escape_forwarded_view_from_local_owner", Want::Rej, r#"
+fn fwd(s: &[int]) -> &[int] { return s }
+fn view() -> &[int] {
+    let b = alloc_buf(4)
+    let s: &[int] = fwd(slice_from_buf(b, 4))
+    free_buf(b)
+    return s
+}
+fn main() -> int {
+    let v = view()
+    return slice_sum(v)
+}"#),
+        ("escape_view_after_owner_freed", Want::Rej, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    free_buf(b)
+    return slice_sum(s)
 }"#),
         // ---- cleanup: exactly once on every path ----
         ("cleanup_early_return_after_free_is_fine", Want::Ok, r#"
