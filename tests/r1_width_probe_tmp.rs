@@ -24,7 +24,7 @@ fn source(ty: &str, v: i64) -> String {
     let mut s = String::new();
     for op in OPS {
         s.push_str(&format!(
-            "fn {op}_v() -> int {{ let x: {ty} = {ty}(@black_box({v})) return @{op}(x) }}\n"
+            "fn {op}_v() -> int {{\n    let x: {ty} = {ty}(@black_box({v}))\n    return @{op}(x)\n}}\n"
         ));
     }
     s.push_str("fn main() {\n");
