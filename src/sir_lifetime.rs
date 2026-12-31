@@ -285,7 +285,7 @@ impl Model<'_,'_> {
             let ((a,ma),(b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
             if !(ma||mb){continue}
-            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared views of one object are live together or not proven disjoint"));}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8NAMES {}#{ia}:{} {}#{ib}:{}",self.f.locals[ia].name,ma,self.f.locals[ib].name,mb)));}
         }}
         Ok(())
     }

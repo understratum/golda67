@@ -20,13 +20,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          args="$(python3 tests/support/cargo_test_partition.py --args full-c4)"
+          args="--test source_io_runtime_tests caller_capacity_exact_eof"
           rc=0
           cargo test --no-fail-fast $args > c4.raw 2>&1 || rc=$?
           {
             echo "c4 diagnostic on $GITHUB_SHA rc=$rc"
             echo '```'
-            grep -E "^test .* FAILED$|^---- .* stdout ----|panicked at|test result: FAILED|error: test failed" c4.raw | cut -c1-300 | head -60
+            grep -E "P8NAMES|E0901|test result" c4.raw | cut -c1-400 | head -20
             echo '```'
           } > comment.md
           pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
