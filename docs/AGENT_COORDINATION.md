@@ -3844,3 +3844,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   __operand_snapshot/__inl_* (структурная
   provenance — будущая уборка), pool/ticket
   и heap-store N/A с обоснованием в #259.
+- 2026-12-29: A3 P8 СМЕРЖЕН #258 `43d39aa`
+  (head 91ab1e8, +154/-0, только
+  tests/slice_call_alias_tests.rs;
+  src/frontend.rs и sir_lifetime.rs без
+  изменений; coordinator diff прочитан
+  полностью; merge-tree с main 8e6e16b
+  чистый; все 20 checks pass на exact
+  head лично). Шесть source-level пинов
+  на O0-O3: resize потребляет владельца
+  и инвалидирует старый slice (E0901),
+  валидный re-slice после resize,
+  free -> nested subslice (E0901),
+  escape через aggregate/helper,
+  cleanup early-return (E0202/E0203)
+  + defer-контроль, pool_write с двумя
+  mutable alias. Некорректный region-
+  ticket пин удалён обоснованно: по
+  ALLOCATOR_REGION билет — копируемое
+  число без provenance, повторный
+  region_free = runtime -2, не compile
+  E0901. Открытых PR от ветки A3 нет;
+  агент 3 по выданным пакетам завершён
+  и СВОБОДЕН. В полёте: #260 A4,
+  #262 A6, #261 A1 (последним).
