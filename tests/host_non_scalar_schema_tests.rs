@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! P1 Host ByteSlice slice: the 68 Host members that are not in `HOST_SCALAR_FAMILIES` (list:
-//! `HOST_NON_SCALAR_FAMILIES` in intrinsic_contracts.rs). 67 have a `ByteSlice` operand; `HostIdentity`
-//! is Int -> Int and is included so that the non-scalar Host set is complete.
+//! P1 Host ByteSlice slice: the 67 Host members that are not in `HOST_SCALAR_FAMILIES` (list:
+//! `HOST_NON_SCALAR_FAMILIES` in intrinsic_contracts.rs). All 67 have a `ByteSlice` operand.
+//! `HostIdentity` (Int -> Int) belongs to the scalar slice and is pinned there.
 //!
 //! Schema: `operands` and `result` equal `signature()`; `arity` equals `sir_arity()`;
 //! `writes_operand0` is true exactly for the eight members whose operand 0 is a mutable `ByteSlice`
@@ -90,7 +90,6 @@ const MEMBERS: &[(&str, StdFn)] = &[
     ("HostXattrPathList", StdFn::HostXattrPathList),
     ("HostXattrPathSet", StdFn::HostXattrPathSet),
     ("HostXattrSet", StdFn::HostXattrSet),
-    ("HostIdentity", StdFn::HostIdentity),
 ];
 
 /// The eight writers: operand 0 is a mutable `ByteSlice` (output buffer).
@@ -236,7 +235,7 @@ fn schema_flags_follow_the_rules() {
         assert_eq!(s.operands, func.signature().arguments, "{name}: operands");
         assert_eq!(s.result, func.signature().result, "{name}: result");
     }
-    assert_eq!(MEMBERS.len(), 68);
+    assert_eq!(MEMBERS.len(), 67);
     assert_eq!(WRITERS.len(), 8);
 }
 

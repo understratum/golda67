@@ -62,6 +62,7 @@
     "full-c2-rest-a": [
       "eager_select_tests",
       "evaluator_semantics_tests",
+      "host_non_scalar_schema_tests",
       "hosts_resolution_tests",
       "indirect_byte_mask_tests",
       "indirect_loan_tests",

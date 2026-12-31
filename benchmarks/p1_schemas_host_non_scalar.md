@@ -1,25 +1,28 @@
 # P1 Host ByteSlice slice: schemas for the Host members outside the scalar slice
 
-Scope: the 68 `StdFn::Host*` members of `StdFn::ALL` that are not in `HOST_SCALAR_FAMILIES`, in `ALL`
+Scope: the 67 `StdFn::Host*` members of `StdFn::ALL` that are not in `HOST_SCALAR_FAMILIES`, in `ALL`
 order. Listed in `HOST_NON_SCALAR_FAMILIES` (src/intrinsic_contracts.rs). Coverage:
 268 of 385 (`benchmarks/p1_schema_coverage.py`), from 200.
 
-Composition: 67 members have a `ByteSlice` operand. `HostIdentity` (Int -> Int) is the 68th; it has no
-`ByteSlice` operand and was not in the scalar slice. It is included so that the non-scalar Host set is
-complete. Note: it meets the scalar slice's own criterion (Int/Str operands and result), so the scalar
-slice (#256, 109 members) was one short. Not corrected in place; recorded here.
+Composition: all 67 members have a `ByteSlice` operand.
+
+Scalar slice: `HOST_SCALAR_FAMILIES` now has 110 members. The #256 list had 109; `HostIdentity`
+(Int -> Int, `Exact(1)`) was in the non-scalar list by mistake, because it has no `ByteSlice` operand
+and meets the scalar criterion. It was moved in this PR (scalar match arm, `host_scalar_schema_tests`
+`MEMBERS` now 110, and a count test). Check: 110 + 67 = 177 = all Host members of `ALL`, with no
+duplicates (`benchmarks/p1_schema_coverage.py`, `host_non_scalar_schema_tests` asserts 67).
 
 ## Schema rules (per member; sources in brackets)
 - `operands`, `result`: equal `signature()` (lib test `group_schema_agrees_with_arity_and_signature`).
-- `arity`: equal `sir_arity()`; the operand count equals the arity for all 68.
+- `arity`: equal `sir_arity()`; the operand count equals the arity for all 67.
 - `writes_operand0`: true exactly for the eight members whose operand 0 is a mutable `ByteSlice`:
   `HostGetcpu`, `HostGetcwd`, `HostPollMany`, `HostPselect`, `HostSigpending`, `HostSysinfo`,
   `HostTimes`, `HostUname`. Source: `signature()` (operand 0 kind, mutable marker) together with
-  `intrinsic_may_write` in src/sir_effects.rs, which is true for all 68. Operand 0 of every other member
+  `intrinsic_may_write` in src/sir_effects.rs, which is true for all 67. Operand 0 of every other member
   is `Int` or `Str`, which cannot be written through; false.
-- `cross_target`: false for all 68. Source: no AArch64/RISC-V arm; a grep of src/codegen_aarch64.rs,
-  src/codegen_riscv64.rs and src/sir_verify.rs finds none of the 68 names.
-- `x86_native`: equals `x86_runtime_supported()`, which lists each of the 68 once with `=> true`.
+- `cross_target`: false for all 67. Source: no AArch64/RISC-V arm; a grep of src/codegen_aarch64.rs,
+  src/codegen_riscv64.rs and src/sir_verify.rs finds none of the 67 names.
+- `x86_native`: equals `x86_runtime_supported()`, which lists each of the 67 once with `=> true`.
 - `pure`: `!writes_operand0 && is_pure()` (source: the blocklist in src/stdlib.rs `is_pure`).
 
 ## Verifier effect

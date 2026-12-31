@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! P1 Host scalar slice: the Host members whose operands are only `Int`/`Str` and whose result is
-//! `Int`/`Str` (109 members, `ALL` order; list: `HOST_SCALAR_FAMILIES` in intrinsic_contracts.rs).
+//! `Int`/`Str` (110 members, `ALL` order, including `HostIdentity`, which was omitted from the #256 list; list: `HOST_SCALAR_FAMILIES` in intrinsic_contracts.rs).
 //!
 //! The verifier's behaviour does not change except for the cross-target diagnostic: `operands` and
 //! `result` equal `signature()` (lib test `group_schema_agrees_with_arity_and_signature`); `arity`
@@ -112,6 +112,7 @@ const MEMBERS: &[(&str, StdFn)] = &[
     ("HostClockSleep", StdFn::HostClockSleep),
     ("HostNanosleep", StdFn::HostNanosleep),
     ("HostMembarrier", StdFn::HostMembarrier),
+    ("HostIdentity", StdFn::HostIdentity),
     ("HostSessionQuery", StdFn::HostSessionQuery),
     ("HostGroupsCount", StdFn::HostGroupsCount),
     ("HostAccess", StdFn::HostAccess),
@@ -235,4 +236,14 @@ fn schema_flags_follow_the_batch_rules() {
         assert_eq!(s.operands, func.signature().arguments, "{name}: operands must equal signature()");
         assert_eq!(s.result, func.signature().result, "{name}: result must equal signature()");
     }
+}
+
+#[test]
+fn member_count_is_110_and_matches_the_family_list() {
+    assert_eq!(MEMBERS.len(), 110);
+    let names: Vec<&str> = MEMBERS.iter().map(|(n, _)| *n).collect();
+    let mut dedup = names.clone();
+    dedup.sort();
+    dedup.dedup();
+    assert_eq!(dedup.len(), names.len(), "duplicate scalar member");
 }

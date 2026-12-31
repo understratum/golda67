@@ -921,31 +921,27 @@ pub(crate) const BUF_MAPPED_FAMILIES: &[&str] = &[
 pub(crate) const HOST_SCALAR_FAMILIES: &[&str] = &[
     "HostCreateNew", "HostRenameNew", "HostEnvCount", "HostEnvAt", "HostArgCount", "HostArgAt",
     "HostOpen", "HostReadByte", "HostWriteByte", "HostClose", "HostSignal", "HostPollOne",
-    "HostSocketOpen", "HostSocketOpen6", "HostSocketError", "HostSocketDisconnect",
-    "HostSocketConnect", "HostSocketBind", "HostSocketConnect6", "HostSocketMulticast",
-    "HostSocketBind6", "HostSocketListen", "HostSocketShutdown", "HostSocketNonblocking",
-    "HostSocketAccept", "HostSocketPair", "HostXattrRemove", "HostXattrPathRemove",
-    "HostXattrLpathRemove", "HostInotifyOpen", "HostInotifyAdd", "HostInotifyRemove",
-    "HostTimerfdCreate", "HostTimerfdSettime", "HostEpollOpen", "HostEpollCtl", "HostMemfdCreate",
-    "HostFdDup3", "HostFdPipe", "HostFdDup", "HostFdSync", "HostFdDataSync", "HostMemfdGetSeals",
-    "HostMemfdAddSeal", "HostEventfdOpen", "HostPidfdOpen", "HostPidfdSendSignal",
-    "HostSocketOption", "HostSocketTimeout", "HostSocketMulticastInterface", "HostSocketIpOption",
-    "HostChmod", "HostMkdir", "HostRemove", "HostRename", "HostOpenDir", "HostSymlink",
-    "HostLinkat", "HostGetpriority", "HostIoprioGet", "HostSchedGetscheduler",
-    "HostSchedGetPriorityMin", "HostSchedGetPriorityMax", "HostSigsuspend", "HostSigtimedwait",
-    "HostSigqueue", "HostTgSigqueue", "HostSignalfd", "HostTgkill", "HostSchedYield",
-    "HostSchedSetparam", "HostSchedSetscheduler", "HostSchedSetaffinity", "HostFallocate",
-    "HostFadvise64", "HostSyncFileRange", "HostSyncfs", "HostFlock", "HostSendfile",
-    "HostCopyFileRange", "HostSplice", "HostTee", "HostSetpgid", "HostSetsid", "HostSetpriority",
-    "HostSetrlimit", "HostReadahead", "HostOpenat2", "HostPidfdGetfd", "HostUtime", "HostUtimes",
-    "HostFutimesat", "HostClockSleep", "HostNanosleep", "HostMembarrier", "HostSessionQuery",
-    "HostGroupsCount", "HostAccess", "HostFaccessat", "HostFaccessat2", "HostFchmod",
+    "HostSocketOpen", "HostSocketOpen6", "HostSocketError", "HostSocketDisconnect", "HostSocketConnect", "HostSocketBind",
+    "HostSocketConnect6", "HostSocketMulticast", "HostSocketBind6", "HostSocketListen", "HostSocketShutdown", "HostSocketNonblocking",
+    "HostSocketAccept", "HostSocketPair", "HostXattrRemove", "HostXattrPathRemove", "HostXattrLpathRemove", "HostInotifyOpen",
+    "HostInotifyAdd", "HostInotifyRemove", "HostTimerfdCreate", "HostTimerfdSettime", "HostEpollOpen", "HostEpollCtl",
+    "HostMemfdCreate", "HostFdDup3", "HostFdPipe", "HostFdDup", "HostFdSync", "HostFdDataSync",
+    "HostMemfdGetSeals", "HostMemfdAddSeal", "HostEventfdOpen", "HostPidfdOpen", "HostPidfdSendSignal", "HostSocketOption",
+    "HostSocketTimeout", "HostSocketMulticastInterface", "HostSocketIpOption", "HostChmod", "HostMkdir", "HostRemove",
+    "HostRename", "HostOpenDir", "HostSymlink", "HostLinkat", "HostGetpriority", "HostIoprioGet",
+    "HostSchedGetscheduler", "HostSchedGetPriorityMin", "HostSchedGetPriorityMax", "HostSigsuspend", "HostSigtimedwait", "HostSigqueue",
+    "HostTgSigqueue", "HostSignalfd", "HostTgkill", "HostSchedYield", "HostSchedSetparam", "HostSchedSetscheduler",
+    "HostSchedSetaffinity", "HostFallocate", "HostFadvise64", "HostSyncFileRange", "HostSyncfs", "HostFlock",
+    "HostSendfile", "HostCopyFileRange", "HostSplice", "HostTee", "HostSetpgid", "HostSetsid",
+    "HostSetpriority", "HostSetrlimit", "HostReadahead", "HostOpenat2", "HostPidfdGetfd", "HostUtime",
+    "HostUtimes", "HostFutimesat", "HostClockSleep", "HostNanosleep", "HostMembarrier", "HostIdentity",
+    "HostSessionQuery", "HostGroupsCount", "HostAccess", "HostFaccessat", "HostFaccessat2", "HostFchmod",
     "HostFchmodat", "HostFchown", "HostFchownat", "HostLchown", "HostMkdirat", "HostTruncatePath",
     "HostSeek", "HostTruncate",
 ];
 
-/// Members of the Host non-scalar slice (P1 Host ByteSlice slice): the 68 Host members that are not in
-/// `HOST_SCALAR_FAMILIES`: 67 with a `ByteSlice` operand and `HostIdentity` (Int -> Int). Read by the
+/// Members of the Host non-scalar slice (P1 Host ByteSlice slice): the 67 Host members that are not in
+/// `HOST_SCALAR_FAMILIES`: the 67 with a `ByteSlice` operand. Read by the
 /// cfg(test) coverage tests only; the schema itself is `group_schema`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HOST_NON_SCALAR_FAMILIES: &[&str] = &[
@@ -961,7 +957,7 @@ pub(crate) const HOST_NON_SCALAR_FAMILIES: &[&str] = &[
     "HostStatx", "HostSysinfo", "HostTimerfdGettime", "HostTimes", "HostUname", "HostUtimensat",
     "HostVmsplice", "HostWaitid", "HostWrite", "HostWritev2", "HostXattrGet", "HostXattrList",
     "HostXattrLpathGet", "HostXattrLpathList", "HostXattrLpathSet", "HostXattrPathGet",
-    "HostXattrPathList", "HostXattrPathSet", "HostXattrSet", "HostIdentity",
+    "HostXattrPathList", "HostXattrPathSet", "HostXattrSet",
 ];
 
 /// Members of the string/slice/array group. Every variant of this family
@@ -1090,6 +1086,7 @@ impl StdFn {
             HostCreateNew | HostMemfdCreate | HostOpenDir => mk(Arity::Exact(1), &[A::Str], R::Int, false, false),
             HostRenameNew | HostXattrPathRemove | HostXattrLpathRemove | HostRename => mk(Arity::Exact(2), &[A::Str,A::Str], R::Int, false, false),
             HostEnvCount | HostArgCount | HostSocketPair | HostSchedYield | HostSetsid | HostGroupsCount => mk(Arity::Exact(0), &[], R::Int, false, false),
+            HostIdentity => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
             HostEnvAt | HostArgAt => mk(Arity::Exact(1), &[A::Int], R::Str, false, false),
             HostOpen | HostXattrRemove | HostChmod | HostMkdir | HostRemove | HostAccess | HostTruncatePath => mk(Arity::Exact(2), &[A::Str,A::Int], R::Int, false, false),
             HostReadByte | HostClose | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostInotifyOpen | HostEpollOpen | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostPidfdOpen | HostSchedGetscheduler | HostSchedGetPriorityMin | HostSchedGetPriorityMax | HostSigsuspend | HostSyncfs | HostNanosleep | HostMembarrier => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
@@ -1104,8 +1101,8 @@ impl StdFn {
             HostUtimes | HostFchownat => mk(Arity::Exact(5), &[A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
             HostFutimesat => mk(Arity::Exact(6), &[A::Int,A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
             HostFaccessat | HostFaccessat2 | HostFchmodat => mk(Arity::Exact(4), &[A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
-            // Host members outside HOST_SCALAR_FAMILIES (P1 Host ByteSlice slice): 67 members with a
-            // ByteSlice operand plus HostIdentity (Int -> Int). operands/result = signature(); arity =
+            // Host members outside HOST_SCALAR_FAMILIES (P1 Host ByteSlice slice): the 67 members with a
+            // ByteSlice operand. HostIdentity (Int -> Int) is in the scalar slice. operands/result = signature(); arity =
             // sir_arity(); writes_operand0 = (operand 0 is a mutable ByteSlice): operand 0 of every other
             // member is Int or Str. cross_target=false: no AArch64/RISC-V arm (grep, codegen_aarch64.rs,
             // codegen_riscv64.rs, sir_verify.rs). Pinned by tests/host_non_scalar_schema_tests.rs.
@@ -1139,7 +1136,6 @@ impl StdFn {
             HostXattrLpathGet | HostXattrPathGet => mk(Arity::Exact(3), &[A::Str, A::Str, A::ByteSlice { mutable: true }], R::Int, false, false),
             HostXattrLpathSet | HostXattrPathSet => mk(Arity::Exact(4), &[A::Str, A::Str, A::ByteSlice { mutable: false }, A::Int], R::Int, false, false),
             HostXattrSet => mk(Arity::Exact(4), &[A::Str, A::ByteSlice { mutable: false }, A::Int, A::Int], R::Int, false, false),
-            HostIdentity => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
             _ => None,
         }
     }
