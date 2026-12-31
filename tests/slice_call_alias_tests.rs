@@ -8,40 +8,42 @@ fn compile(source:&str,target:TargetOs,tier:OptTier)->Result<golda::BuildArtifac
 const P8_TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 
 fn p8_expect_ok(name:&str,source:&str){
+    let mut failures=Vec::new();
     for tier in P8_TIERS{
         if let Err(e)=compile(source,TargetOs::LinuxX86_64,tier){
             eprintln!("::error title=P8 {name} {tier:?}::{} {}",e.code,e.title);
-            panic!("{name} {tier:?}: {e:?}");
+            failures.push(format!("{tier:?}: {e:?}"));
         }
     }
+    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 
 fn p8_expect_reject(name:&str,source:&str){
+    let mut failures=Vec::new();
     for tier in P8_TIERS{
-        let result=compile(source,TargetOs::LinuxX86_64,tier);
-        let error=match result{
-            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");panic!("{name} {tier:?}: invalid source lifetime accepted");},
-            Err(error)=>error,
-        };
-        if !matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"){
-            eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+        match compile(source,TargetOs::LinuxX86_64,tier){
+            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");failures.push(format!("{tier:?}: accepted"));},
+            Err(error)=>if !matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"){
+                eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+                failures.push(format!("{tier:?}: unexpected {error:?}"));
+            },
         }
-        assert!(matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"),"{name} {tier:?}: unexpected diagnostic {error:?}");
     }
+    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 
 fn p8_expect_e0901(name:&str,source:&str){
+    let mut failures=Vec::new();
     for tier in P8_TIERS{
-        let result=compile(source,TargetOs::LinuxX86_64,tier);
-        let error=match result{
-            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");panic!("{name} {tier:?}: invalid source lifetime accepted");},
-            Err(error)=>error,
-        };
-        if error.code!="E0901"{
-            eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+        match compile(source,TargetOs::LinuxX86_64,tier){
+            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");failures.push(format!("{tier:?}: accepted"));},
+            Err(error)=>if error.code!="E0901"{
+                eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+                failures.push(format!("{tier:?}: unexpected {error:?}"));
+            },
         }
-        assert_eq!(error.code,"E0901","{name} {tier:?}: {error:?}");
     }
+    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 #[test]
 fn ordinary_calls_can_intentionally_alias_slice_arguments(){
