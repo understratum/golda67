@@ -3896,3 +3896,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   агент 4 по выданным пакетам завершён
   и СВОБОДЕН. В полёте: #262 A6,
   #261 A1 (последним).
+- 2026-12-29: A6 P8 СМЕРЖЕН #262 `a973721`
+  (head 32f9a50, +151/-0, 2 файла строго
+  по зоне; coordinator diff прочитан
+  полностью; все 20 checks pass на exact
+  head лично; сервер MERGEABLE/CLEAN).
+  Ветка переиспользована после #254
+  merge-коммитом на ef4f81f, без rewrite.
+  Machine-code не изменён: гипотеза
+  null empty-owner не подтвердилась
+  (EmptyBuf — читаемый non-null zero
+  header в rodata). В host_runtime_x86
+  только D1/D2 контрактные комментарии;
+  четыре native пина: slice-written
+  data across resize/re-slice, failed
+  resize возвращает неизменённого
+  владельца и допускает retry, region
+  resize retiring старого билета +
+  свежий валиден, repeated alloc/free/
+  realloc без утечки mappings (учёт
+  /proc/pid/maps). Падение CI на первой
+  попытке — ошибка самой фикстуры
+  (писала в second, ассертила в first),
+  исправлена в 32f9a50. Открытых PR от
+  A6 нет; агент 6 по выданным пакетам
+  завершён и СВОБОДЕН. Остался только
+  #261 A1 последним (с поправкой D4).
