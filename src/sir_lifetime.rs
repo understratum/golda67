@@ -280,7 +280,7 @@ impl Model<'_,'_> {
             let ((ia,a,ma),(ib,b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
             if !(ma||mb){continue}
-            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8DBG derived={:?} slots {ia},{ib} a={:?} b={:?} ma={ma} mb={mb}",derived,a,b)));}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8DBG {ia},{ib} a={:?},{:?},{:?},{:?} b={:?},{:?},{:?},{:?}",a.offset,a.len,a.stride,a.object,b.offset,b.len,b.stride,b.object)));}
         }}
         Ok(())
     }
