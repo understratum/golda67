@@ -65,6 +65,7 @@ dependent identity : Pi[A:U0] Pi[x:A] A = lam[A:U0] lam[x:A] x
 [benchmarks/p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md) не выполнена
 (строки остаются TBD). Ограничения: lifetime-disjoint `&mut`-подсрезы отклоняются fail-closed (D4);
 remove (D2) — контракт без операции в языке, тестов нет; aggregate- и resource-ссылки — `E0114` (D6).
+P8 закрыт по gate §13 в скоупе волны с RM-исключением: remove-тест — обязательство пакета введения операции remove, не блокер P8 (решение coordinator от 2026-12-29).
 Текст раздела не обещает поведения сверх перечисленных правил.
 
 Правила:
