@@ -1,0 +1,265 @@
+import "../../runtime/host/linux_metadata.gld"
+
+// R1 C1 — driver-level path/identity binding policy for the integrated driver.
+// This layer sits ON TOP of the Linux host primitives (openat2, fstat) owned by
+// the host-runtime zone; it does not redefine or re-export them.
+//
+// It binds every recorded source of a loaded project to the identity the loader
+// observed, through a policy-conformant re-open, BEFORE any artifact is created.
+// Every rejection is a negative errno (fail closed); nothing here degrades to a
+// warning and nothing here publishes a partial artifact.
+//
+// Policy:
+//   1. One root per project: the longest common directory prefix of the recorded
+//      paths. All recorded paths are absolute, or all are relative (anchored at
+//      the cwd, whose root view is "."). Mixed styles are -18.
+//   2. Recorded path grammar must already be normalised: no NUL byte, no empty
+//      component, no "." component, no trailing slash (-22), and no ".."
+//      component (-18, an escape attempt, reported with the same errno the
+//      kernel uses for confinement violations). This grammar is the confinement
+//      AUTHORITY: RESOLVE_BENEATH alone was measured on the R1 host kernel
+//      (Linux 6.1.158+) to still open "../target", so confinement never depends
+//      on a kernel resolve bit being honoured.
+//   3. The re-open happens under the root descriptor with
+//      resolve = BENEATH|NO_MAGICLINKS|NO_SYMLINKS (7): any symlink component,
+//      including the final one, is -40, and magic links are refused. NO_XDEV is
+//      deliberately not set, because a project legitimately spanning two mounts
+//      must keep loading; the recorded identity is what pins the bytes instead.
+//   4. The re-opened descriptor must be a regular file whose (st_dev, st_ino)
+//      equal the recorded node identity and whose st_size equals the recorded
+//      source length. Any difference is -116 (ESTALE): the bundle bytes are
+//      bound to that identity, not merely to that name.
+//   5. Descriptors opened here are closed exactly once, including on the first
+//      failure. No allocation happens here, so this pass cannot shift allocator
+//      fault positions or grow the resource envelope.
+//
+// Open limits kept as explicit pins, not silent gaps: the ROOT view may itself
+// traverse symlinks (the entry path is caller-supplied and the project root is
+// caller-trusted), and a persisted GLDMAP1 map carries no live identity, so a
+// decoded map is never a substitute for this pass.
+fn project_bind_shape(text: &[u8]) -> Result[int, int] {
+    if len(text) < 1 { return Err(-22) }
+    let absolute = if text[0] == 47 { 1 } else { 0 }
+    let mut at = absolute
+    while at < len(text) {
+        let mut end = at
+        while end < len(text) {
+            if text[end] == 47 { break }
+            if text[end] == 0 { return Err(-22) }
+            end = end + 1
+        }
+        let length = end - at
+        if length == 0 { return Err(-22) }
+        if text[at] == 46 {
+            if length == 1 { return Err(-22) }
+            if length == 2 and text[at + 1] == 46 { return Err(-18) }
+        }
+        at = end + 1
+    }
+    if text[len(text) - 1] == 47 { return Err(-22) }
+    return Ok(absolute)
+}
+// Longest common directory prefix, in bytes, over every recorded path. Zero is
+// legal and means "anchor at the cwd". Non-positive results are explicit.
+fn project_bind_prefix(paths: &[u8], nodes: &[int], order: &[int]) -> Result[int, int] {
+    if len(order) < 1 or len(nodes) < 8 { return Err(-22) }
+    let anchor = order[0] * 8
+    if anchor + 8 > len(nodes) { return Err(-22) }
+    if nodes[anchor + 3] < 1 { return Err(-22) }
+    if nodes[anchor + 2] < 0 or nodes[anchor + 2] + nodes[anchor + 3] > len(paths) { return Err(-22) }
+    let style = project_bind_shape(paths.slice(nodes[anchor + 2], nodes[anchor + 2] + nodes[anchor + 3]))?
+    let mut shared = nodes[anchor + 3]
+    for i in 1..len(order) {
+        if order[i] * 8 + 8 > len(nodes) { return Err(-22) }
+        let slot = order[i] * 8
+        let begin = nodes[slot + 2]
+        let length = nodes[slot + 3]
+        if length < 1 or begin + length > len(paths) { return Err(-22) }
+        if project_bind_shape(paths.slice(begin, begin + length))? != style { return Err(-18) }
+        let mut common = 0
+        while common < shared {
+            if common >= length { break }
+            if paths[nodes[anchor + 2] + common] != paths[begin + common] { break }
+            common = common + 1
+        }
+        shared = common
+    }
+    let mut cut = 0
+    let mut at = 0
+    while at < shared {
+        if paths[nodes[anchor + 2] + at] == 47 { cut = at + 1 }
+        at = at + 1
+    }
+    return Ok(cut)
+}
+// Identity binding on the descriptor produced by the policy-conformant re-open.
+fn project_bind_identity(fd: int, want_device: int, want_inode: int, want_size: int) -> int {
+    let mut record: [u8; 144] = [u8(0); 144]
+    let used = host_fstat(fd, &mut record)
+    if used < 0 { return used }
+    if used != 144 { return -5 }
+    if host_metadata_kind(host_metadata_dword(&record, 24)) != 8 { return -22 }
+    if host_metadata_word(&record, 0) != want_device { return -116 }
+    if host_metadata_word(&record, 8) != want_inode { return -116 }
+    if host_metadata_word(&record, 48) != want_size { return -116 }
+    return 0
+}
+// Returns 0 only when every recorded path re-resolves, under one confined root,
+// to exactly the identity and length the loader recorded. Caller keeps ownership
+// of every buffer; scratch is scratch space for the root view only.
+fn project_bind_check(paths: &[u8], nodes: &[int], order: &[int], scratch: &mut [u8]) -> int {
+    if len(order) < 1 or len(nodes) < 8 or len(scratch) < 1 { return -22 }
+    if order[0] * 8 + 8 > len(nodes) { return -22 }
+    let mut prefix = 0
+    match project_bind_prefix(paths, nodes, order) {
+        Err(error) => { return error },
+        Ok(cut) => { prefix = cut },
+    }
+    let anchor = order[0] * 8
+    if nodes[anchor + 2] + prefix > len(paths) { return -22 }
+    let mut root_len = 1
+    if prefix > 0 {
+        if len(scratch) < prefix { return -36 }
+        root_len = prefix
+        for i in 0..prefix { scratch[i] = paths[nodes[anchor + 2] + i] }
+    } else {
+        scratch[0] = u8(46)
+    }
+    let root_text: &[u8] = scratch
+    let dirfd = linux_host_openat2(-100, bytes_as_str(root_text.slice(0, root_len)), 0, 0, 0)
+    if dirfd < 0 { return dirfd }
+    let mut status = 0
+    let mut index = 0
+    while index < len(order) {
+        let slot = order[index] * 8
+        let path_at = nodes[slot + 2]
+        let path_len = nodes[slot + 3]
+        let relative = path_at + prefix
+        let span = path_len - prefix
+        if span < 1 or span > 4095 { status = -36 }
+        if relative + span > len(paths) { status = -22 }
+        if status == 0 {
+            let name: &[u8] = paths
+            let fd = linux_host_openat2(dirfd, bytes_as_str(name.slice(relative, relative + span)), 0, 0, 7)
+            if fd < 0 { status = fd } else {
+                let bound = project_bind_identity(fd, nodes[slot], nodes[slot + 1], nodes[slot + 5])
+                let closed = host_close(fd)
+                if bound != 0 { status = bound } else { status = closed }
+            }
+        }
+        if status != 0 { break }
+        index = index + 1
+    }
+    let closed = host_close(dirfd)
+    if status == 0 { status = closed }
+    return status
+}
+
+// Test helpers: byte pools are written first and only then viewed, so no shared
+// view of a mutating buffer is ever held.
+fn project_bind_test_shape(text: str) -> int {
+    let mut raw: [u8; 96] = [u8(0); 96]
+    let pool: &mut [u8] = &mut raw
+    if len(text) > len(pool) { return -27 }
+    for i in 0..len(text) { pool[i] = u8(str_byte_at(text, i)) }
+    match project_bind_shape(pool.slice(0, len(text))) {
+        Err(error) => { return error },
+        Ok(style) => { return style },
+    }
+}
+fn project_bind_test_copy(pool: &mut [u8], at: int, text: str) -> int {
+    for i in 0..len(text) { pool[at + i] = u8(str_byte_at(text, i)) }
+    return at + len(text)
+}
+fn project_bind_test_pair(paths: &[u8], first_at: int, first_len: int, second_at: int, second_len: int) -> int {
+    let mut table: [int; 16] = [0; 16]
+    let nodes: &mut [int] = &mut table
+    nodes[2] = first_at
+    nodes[3] = first_len
+    nodes[10] = second_at
+    nodes[11] = second_len
+    let mut sequence: [int; 2] = [0; 2]
+    let order: &mut [int] = &mut sequence
+    order[0] = 0
+    order[1] = 1
+    match project_bind_prefix(paths, nodes, order) {
+        Err(error) => { return error },
+        Ok(cut) => { return cut },
+    }
+}
+
+test "binding policy refuses dot dot and unnormalised recorded paths" {
+    assert(project_bind_test_shape("/a/b.gld/x.g") == 1)
+    assert(project_bind_test_shape("a/b.gld") == 0)
+    assert(project_bind_test_shape("/a/b.gld/x.g/") == -22)
+    assert(project_bind_test_shape("/a/../b.gld") == -18)
+    assert(project_bind_test_shape("/a/./b.gld") == -22)
+    assert(project_bind_test_shape("/a//b.gld") == -22)
+    assert(project_bind_test_shape("/") == -22)
+    assert(project_bind_test_shape("") == -22)
+    assert(project_bind_test_shape("pl\0ain.gld") == -22)
+    assert(project_bind_test_shape("/a/...gld") == 1)
+    assert(project_bind_test_shape("x..gld") == 0)
+}
+test "binding policy keeps one project root and one path style" {
+    let mut raw: [u8; 64] = [u8(0); 64]
+    let pool: &mut [u8] = &mut raw
+    let first_end = project_bind_test_copy(pool, 0, "/a/b.gld")
+    let second_end = project_bind_test_copy(pool, first_end, "/a/deeper/c.gld")
+    let third_end = project_bind_test_copy(pool, second_end, "/a/deeper/x/e.gld")
+    let other_end = project_bind_test_copy(pool, third_end, "/b/b.gld")
+    let used = project_bind_test_copy(pool, other_end, "x.gld")
+    let paths: &[u8] = pool
+    let text = paths.slice(0, used)
+    assert(first_end == 8)
+    assert(second_end == 23)
+    assert(third_end == 40)
+    assert(other_end == 48)
+    // Longest common DIRECTORY prefix, never a partial component.
+    assert(project_bind_test_pair(text, 0, 8, 8, 15) == 3)
+    assert(project_bind_test_pair(text, 8, 15, 23, 17) == 10)
+    assert(project_bind_test_pair(text, 0, 8, 40, 8) == 1)
+    assert(project_bind_test_pair(text, 0, 8, 48, 5) == -18)
+    assert(project_bind_test_pair(text, 48, 5, 48, 5) == 0)
+    assert(project_bind_test_pair(text, 23, 17, 23, 17) == 12)
+    // Recorded extents outside the caller pool, and empty names, fail closed
+    // before any lookup happens.
+    assert(project_bind_test_pair(text, 0, 0, 8, 15) == -22)
+    assert(project_bind_test_pair(text, 48, 8, 8, 15) == -22)
+    assert(project_bind_test_pair(text, 8, 15, 48, 8) == -22)
+    assert(project_bind_test_pair(text, 51, 8, 8, 15) == -22)
+}
+// Forged node tables must be refused by buffer geometry alone: no descriptor is
+// opened, so no host lookup happens at all.
+fn project_bind_bind_probe(paths: &[u8]) -> int {
+    let mut raw: [u8; 8] = [u8(0); 8]
+    let scratch: &mut [u8] = &mut raw
+    let mut table: [int; 8] = [0; 8]
+    let nodes: &mut [int] = &mut table
+    let mut sequence: [int; 1] = [0; 1]
+    let order: &mut [int] = &mut sequence
+    order[0] = 0
+    let empty: &[int] = order
+    if project_bind_check(paths, nodes, order, scratch) != -22 { return -1 }
+    if project_bind_check(paths, nodes, empty.slice(0, 0), scratch) != -22 { return -1 }
+    nodes[2] = 0
+    nodes[3] = 4
+    nodes[5] = 4
+    if project_bind_check(paths.slice(0, 3), nodes, order, scratch) != -22 { return -1 }
+    nodes[2] = 9
+    if project_bind_check(paths, nodes, order, scratch) != -22 { return -1 }
+    nodes[2] = 0
+    nodes[3] = 4
+    if project_bind_check(paths, nodes, order, scratch.slice(0, 0)) != -22 { return -1 }
+    return -22
+}
+
+test "binding pass rejects forged geometry before any descriptor is opened" {
+    let mut raw: [u8; 16] = [u8(0); 16]
+    let pool: &mut [u8] = &mut raw
+    let used = project_bind_test_copy(pool, 0, "/a/b")
+    let paths: &[u8] = pool
+    let text = paths.slice(0, used)
+    assert(project_bind_test_pair(text, 0, 4, 0, 4) == 3)
+    assert(project_bind_bind_probe(text) == -22)
+}
