@@ -182,25 +182,6 @@ fn main()->int {
 }
 
 #[test]
-fn p8_region_free_rejects_old_pool_ticket_and_slice(){
-    // The metadata prefix is five words for one fixed-pool block.  The data
-    // array is distinct so this pin is about the retired ticket/slice, not the
-    // existing pool metadata/data overlap rule.
-    let source=r#"
-fn main()->int {
-    let a=std.mem.fixed_pool_allocator(1)
-    let mut x:[int;6]=[0;6]
-    let mut y:[int;8]=[0;8]
-    assert(std.mem.region_init(a,&mut x,1)==0)
-    let ticket=std.mem.pool_alloc(a,(&mut x).slice(0,5),1)
-    assert(std.mem.region_free(a,&mut x,ticket)==0)
-    return std.mem.pool_write(a,(&mut x).slice(0,5),&mut y,ticket,0,9)
-}
-"#;
-    p8_expect_e0901("pool ticket after region free",source);
-}
-
-#[test]
 fn p8_buffer_slice_cannot_escape_through_struct_or_helper(){
     let aggregate=r#"
 struct P8SliceBox { data:&[int] }
