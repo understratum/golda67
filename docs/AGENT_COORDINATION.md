@@ -4137,3 +4137,25 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   после sync main; A3: в main уже
   lowering-ханк dca03d1 в frontend.rs —
   sync merge перед своим graph PR.
+- 2026-12-29: A3 R1 СМЕРЖЕН #267
+  `8a86506` (head 01ad536, +1673/-0,
+  только frontend.rs appended модуль
+  source_graph + declaration тесты;
+  coordinator diff прочитан по модулю
+  и тестам; все 20 checks pass на exact
+  head лично; MERGEABLE/CLEAN на базе
+  2db018d). Мерж раньше A6/A7 по
+  решению coordinator: pure graph
+  независим (caller-supplied identity),
+  разблокирует wiring A5. Семантика:
+  дедуп по device+inode, first-discovery
+  spelling как база относительных
+  импортов, точная reachable closure
+  fail-closed, explicit declarations
+  (E0012 без прототипов сохранён),
+  declaration records lexer-only shape,
+  namespace guard только в graph-entry
+  (ordinary compile не затронут).
+  Агент 3 пакет R1 завершил, свободен.
+  Осталось: A6 delivery, #268 A7,
+  #266 A5, #263 A1 последним.
