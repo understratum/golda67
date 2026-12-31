@@ -262,20 +262,25 @@ impl Model<'_,'_> {
         }
         Ok(live)
     }
-    // D4: two loans of one object that are live at the same program point,
-    // with at least one writable and ranges not proven disjoint, are rejected.
-    // Unknown bounds stay overlapping (fail-closed). Copies of one loan share a
-    // token and count once. Invalid values are already rejected on use.
+    // D4: two view slots of one object that are live at the same program point,
+    // with at least one declared `&mut [T]` and ranges not proven disjoint, are
+    // rejected. Mutability comes from the slot's declared type, not from the
+    // descriptor (SliceFromBuf always sets writable). Owners and temporaries are
+    // not views and are skipped. Unknown bounds stay overlapping (fail-closed).
+    // Copies of one loan share a token and count once. Shared+shared coexist.
     fn check_exclusive_loans(&self,state:&State,bits:&[u64])->Result<(),Diagnostic>{
         let mut live=Vec::new();
-        for (id,v) in state.values.iter().enumerate(){
-            if bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)&&!v.invalid{if let Some(d)=v.descriptor{live.push(d);}}
+        for (id,v) in state.values.iter().enumerate().take(self.f.locals.len()){
+            if !bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
+            let Some(d)=v.descriptor else {continue};
+            let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
+            live.push((d,*mutable));
         }
         for i in 0..live.len(){for j in i+1..live.len(){
-            let (a,b)=(live[i],live[j]);
+            let ((a,ma),(b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
-            if !(a.writable||b.writable){continue}
-            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared borrows of one object are live together or not proven disjoint"));}
+            if !(ma||mb){continue}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared views of one object are live together or not proven disjoint"));}
         }}
         Ok(())
     }
