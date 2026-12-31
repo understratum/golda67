@@ -1,0 +1,61 @@
+# TEMPORARY gate for the P8 lifetime battery PR (coordinator-sanctioned, branch
+# arena/6e94078a-golda67 only). Runs lifetime_tests and --lib with exit codes and
+# posts the per-shape P8 verdict table. Remove with a cleanup commit before merge.
+name: P8 lifetime gate (temp)
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  p8-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustc --version | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo --version | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Focused suites (exit codes only)
+        shell: bash
+        run: |
+          : > p8_suites.log
+          run_suite() {
+            name="$1"; shift
+            cargo test --release "$@" > "$name.raw" 2>&1
+            rc=$?
+            {
+              echo "=== $name exit=$rc"
+              grep -E "test result|panicked|^error(\[|:)" "$name.raw" | cut -c1-240 || true
+            } | tee -a p8_suites.log
+            return $rc
+          }
+          set +e
+          fails=0
+          run_suite lifetime_tests --test lifetime_tests -- --nocapture; [ $? -eq 0 ] || fails=$((fails+1))
+          grep -E "^P8 " lifetime_tests.raw > p8_table.txt
+          run_suite lib --lib; [ $? -eq 0 ] || fails=$((fails+1))
+          echo "failing suites: $fails" | tee -a p8_suites.log
+          [ "$fails" -eq 0 ]
+      - name: Publish summary and PR comment
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "### P8 lifetime battery"; echo '```'; cat p8_suites.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number' 2>/dev/null)
+          if [ -n "$pr" ]; then
+            {
+              echo "P8 lifetime temp gate on $GITHUB_SHA (job: ${{ job.status }})"
+              echo '```'; cat p8_suites.log; echo '```'
+              echo "Per-shape verdicts:"
+              echo '```'; cat p8_table.txt 2>/dev/null || echo "(no rows)"; echo '```'
+            } > comment.md
+            gh pr comment "$pr" --body-file comment.md || true
+          fi
