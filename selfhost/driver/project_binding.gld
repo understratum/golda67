@@ -15,16 +15,48 @@ import "../../runtime/host/linux_metadata.gld"
 //      the cwd, whose root view is "."). Mixed styles are -18.
 //   2. Recorded path grammar must already be normalised: no NUL byte, no empty
 //      component, no "." component, no trailing slash (-22), and no ".."
-//      component (-18, an escape attempt, reported with the same errno the
-//      kernel uses for confinement violations). This grammar is the confinement
-//      AUTHORITY: RESOLVE_BENEATH alone was measured on the R1 host kernel
-//      (Linux 6.1.158+) to still open "../target", so confinement never depends
-//      on a kernel resolve bit being honoured.
-//   3. The re-open happens under the root descriptor with
-//      resolve = BENEATH|NO_MAGICLINKS|NO_SYMLINKS (7): any symlink component,
-//      including the final one, is -40, and magic links are refused. NO_XDEV is
-//      deliberately not set, because a project legitimately spanning two mounts
-//      must keep loading; the recorded identity is what pins the bytes instead.
+//      component (-18, an escape attempt). This grammar is the confinement
+//      AUTHORITY and does not depend on any kernel resolve bit being honoured: it
+//      decides the reported errno before a descriptor is opened, so an escape
+//      attempt is -18 whether or not the target exists and whether or not it
+//      would cross a mount. A kernel that ignored a resolve bit could only widen
+//      what the kernel accepts, never what this pass publishes. The resolve word
+//      below is the complementary belt: the kernel refuses the same shapes for its
+//      own reasons, so neither layer is the only one holding the property.
+//   3. The re-open happens under the root descriptor with resolve =
+//      RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH = 0x02|0x04|0x08
+//      = 14. <linux/openat2.h> defines these as PLAIN HEX CONSTANTS, not bit
+//      indices: NO_XDEV=0x01, NO_MAGICLINKS=0x02, NO_SYMLINKS=0x04, BENEATH=0x08,
+//      IN_ROOT=0x10, CACHED=0x20. Reading them as bit indices shifts every label
+//      by one bit; an earlier revision of this file did exactly that and therefore
+//      passed 7 (NO_XDEV|NO_MAGICLINKS|NO_SYMLINKS) and mis-reported the matrix
+//      below. Re-measured against header macros on the R1 host kernel (6.1.158+),
+//      opening below a directory fd:
+//        0x00  no policy: every shape opens
+//        0x01  NO_XDEV        in-mount "../x" still OPENS
+//        0x04  NO_SYMLINKS    every symlink -> -ELOOP; "../x" and "/abs/x" OPEN
+//        0x08  BENEATH        "../x", "/abs/x", escaping symlink -> -EXDEV;
+//                             an IN-ROOT symlink still opens
+//        0x0E  this pass      symlink -> -ELOOP, "../x" and "/abs/x" -> -EXDEV,
+//                             in-root regular file opens, cross-mount allowed
+//        0x10  IN_ROOT        escapes are silently CLAMPED (-ENOENT) instead of
+//                             refused, which would hide an escape, so unused
+//        0x18  BENEATH|IN_ROOT -> -EINVAL outright (the kernel rejects the pair)
+//      So NO_SYMLINKS and BENEATH are complementary (one stops symlink traversal,
+//      the other stops lexical traversal) and neither alone is enough: measured
+//      here, 0x01 (NO_XDEV, the bit 7 turned ON) leaves "../x" OPENING while 0x0E
+//      refuses it with -EXDEV, and both open an ordinary in-root name.
+//      NO_XDEV stays OFF on the documented semantics of that bit ("block
+//      mount-point crossings, includes bind-mounts"): a project legitimately
+//      spanning two mounts must keep loading, and the recorded identity is what
+//      pins the bytes. NOT exercised here - this host has a single mount for the
+//      temp tree, so no cross-mount fixture was available; that row is quoted from
+//      the header, not measured.
+//      What BENEATH adds ON TOP of the grammar is defence in depth against a
+//      grammar bug or a future caller that bypasses project_bind_shape; under the
+//      grammar's own invariants the kernel never sees a lexical escape, so no test
+//      here can distinguish the two belts (the deterministic one is the grammar,
+//      pinned by the tests below and by the Rust driver suite).
 //   4. The re-opened descriptor must be a regular file whose (st_dev, st_ino)
 //      equal the recorded node identity and whose st_size equals the recorded
 //      source length. Any difference is -116 (ESTALE): the bundle bytes are
@@ -35,8 +67,16 @@ import "../../runtime/host/linux_metadata.gld"
 //
 // Open limits kept as explicit pins, not silent gaps: the ROOT view may itself
 // traverse symlinks (the entry path is caller-supplied and the project root is
-// caller-trusted), and a persisted GLDMAP1 map carries no live identity, so a
-// decoded map is never a substitute for this pass.
+// caller-trusted, so it opens with resolve 0 by design), and a persisted GLDMAP1
+// map carries no live identity, so a decoded map is never a substitute for this
+// pass.
+// The policy resolve word, named and pinned by test "the policy resolve word keeps
+// BENEATH and NO_SYMLINKS and leaves NO_XDEV off" so a mislabelled constant cannot
+// silently return: 7 was measured to let BOTH "../x" and "/abs/x" open (a real fd
+// came back) under the same directory fd, while 14 refuses them with -EXDEV.
+pure fn project_bind_resolve() -> int {
+    return 14
+}
 fn project_bind_shape(text: &[u8]) -> Result[int, int] {
     if len(text) < 1 { return Err(-22) }
     let absolute = if text[0] == 47 { 1 } else { 0 }
@@ -140,7 +180,7 @@ fn project_bind_check(paths: &[u8], nodes: &[int], order: &[int], scratch: &mut 
         if relative + span > len(paths) { status = -22 }
         if status == 0 {
             let name: &[u8] = paths
-            let fd = linux_host_openat2(dirfd, bytes_as_str(name.slice(relative, relative + span)), 0, 0, 7)
+            let fd = linux_host_openat2(dirfd, bytes_as_str(name.slice(relative, relative + span)), 0, 0, project_bind_resolve())
             if fd < 0 { status = fd } else {
                 let bound = project_bind_identity(fd, nodes[slot], nodes[slot + 1], nodes[slot + 5])
                 let closed = host_close(fd)
@@ -188,6 +228,26 @@ fn project_bind_test_pair(paths: &[u8], first_at: int, first_len: int, second_at
     }
 }
 
+// Contract pin for the resolve word. A wrong word here silently reopens exactly the
+// shapes this pass exists to refuse, and it is not observable from the published
+// artifacts, so it is pinned directly against the header's documented constants.
+test "the policy resolve word keeps BENEATH and NO_SYMLINKS and leaves NO_XDEV off" {
+    let word = project_bind_resolve()
+    // <linux/openat2.h> hex constants: NO_XDEV=1, NO_MAGICLINKS=2, NO_SYMLINKS=4,
+    // BENEATH=8, IN_ROOT=16, CACHED=32.
+    assert(word == 2 | 4 | 8)
+    assert(word & 8 == 8)
+    assert(word & 4 == 4)
+    assert(word & 2 == 2)
+    assert(word & 1 == 0)
+    assert(word & 16 == 0)
+    assert(word & 32 == 0)
+    // 7 was the earlier mislabelled word: it turned ON the mount-crossing refusal
+    // and left lexical confinement OFF, and both "../x" and "/abs/x" opened.
+    assert(word != 7)
+    assert(7 & 8 == 0)
+    assert(7 & 1 == 1)
+}
 test "binding policy refuses dot dot and unnormalised recorded paths" {
     assert(project_bind_test_shape("/a/b.gld/x.g") == 1)
     assert(project_bind_test_shape("a/b.gld") == 0)
