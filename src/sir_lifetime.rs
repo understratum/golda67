@@ -474,8 +474,7 @@ impl Model<'_,'_> {
             // A slot used only as the source of a subslice in this node is a
             // derivation, not an access: its later direct uses are checked at
             // those nodes, where it is still live together with the view.
-            // A pure copy of a slot (`Eval(Var)`) is the same kind of derivation: the copy is a new handle, and conflicts surface when either handle is used.
-            let derived=match &event {Event::Eval(SirExpr::Var(s))=>Some(*s),Event::Eval(SirExpr::StdCall {func:StdFn::SliceSubslice {..},args})=>match args.first(){Some(SirExpr::Var(s))=>Some(*s),_=>None},_=>None};
+            let derived=match &event {Event::Eval(SirExpr::StdCall {func:StdFn::SliceSubslice {..},args})=>match args.first(){Some(SirExpr::Var(s))=>Some(*s),_=>None},_=>None};
             self.check_exclusive_loans(state,bits,derived)?;
         }}
         match event {
