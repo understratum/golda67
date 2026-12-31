@@ -106,3 +106,523 @@ mod native{
 
 #[path = "support/spawn.rs"]
 mod spawn;
+
+mod source_graph_tests {
+    use golda::ast::{OptTier, TargetOs};
+    use golda::cpu::CpuFeatures;
+    use golda::frontend::source_graph::{
+        SourceDeclaration, SourceModuleGraph, SourceModuleIdentity, SourceModuleInput,
+    };
+
+    fn id(device: u64, inode: u64) -> SourceModuleIdentity {
+        SourceModuleIdentity::new(device, inode)
+    }
+
+    fn input(
+        identity: SourceModuleIdentity,
+        path: impl AsRef<[u8]>,
+        source: impl Into<String>,
+    ) -> SourceModuleInput {
+        SourceModuleInput::new(identity, path, source)
+    }
+
+    fn compile_unoptimized(
+        graph: &SourceModuleGraph,
+    ) -> Result<golda::ast::CompiledProgram, golda::diag::Diagnostic> {
+        graph.compile_unoptimized(TargetOs::LinuxX86_64, CpuFeatures::baseline())
+    }
+
+    #[test]
+    fn order_and_first_spelling_are_independent_of_record_enumeration() {
+        let root = id(1, 1);
+        let left = id(2, 2);
+        let right = id(3, 3);
+        let shared = id(4, 4);
+        let shared_source = "fn shared()->int{return 7}\n";
+        let records = vec![
+            input(
+                root,
+                "root.gld",
+                "import \"left.gld\"\nimport \"right.gld\"\nimport \"z-alias.gld\"\nfn main()->int{return shared()-7}\n",
+            ),
+            input(
+                left,
+                "left.gld",
+                "import \"shared.gld\"\nfn left()->int{return shared()}\n",
+            ),
+            input(
+                right,
+                "right.gld",
+                "import \"shared.gld\"\nfn right()->int{return shared()}\n",
+            ),
+            input(shared, "shared.gld", shared_source),
+            // Same opened file, different spelling.  It must not create a
+            // second node or change the deterministic retained spelling.
+            input(shared, "z-alias.gld", shared_source),
+        ];
+        let first = SourceModuleGraph::build(records.clone(), root).unwrap();
+        let second = SourceModuleGraph::build(
+            records.into_iter().rev().collect(),
+            root,
+        )
+        .unwrap();
+        assert_eq!(first.order(), second.order());
+        assert_eq!(first.bundle(), second.bundle());
+        assert_eq!(first.order(), [shared, left, right, root].as_slice());
+        assert_eq!(first.module(shared).unwrap().path_bytes(), b"shared.gld");
+        assert_eq!(first.ordered_modules().len(), 4);
+        compile_unoptimized(&first).unwrap();
+    }
+
+    #[test]
+    fn identity_substitution_and_conflicting_source_are_rejected() {
+        let error = SourceModuleGraph::build(
+            vec![
+                input(id(1, 1), "same.gld", "fn one()->int{return 1}\n"),
+                input(id(2, 2), "same.gld", "fn two()->int{return 2}\n"),
+            ],
+            id(1, 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "E0112");
+
+        let error = SourceModuleGraph::build(
+            vec![
+                input(id(1, 1), "one.gld", "fn one()->int{return 1}\n"),
+                input(id(1, 1), "two.gld", "fn two()->int{return 2}\n"),
+            ],
+            id(1, 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "E0112");
+
+        let error = SourceModuleGraph::build(
+            vec![
+                SourceModuleInput::with_declarations(
+                    id(12, 1),
+                    "one.gld",
+                    "",
+                    vec![SourceDeclaration::new("fn value()->int;")],
+                ),
+                SourceModuleInput::with_declarations(
+                    id(12, 1),
+                    "two.gld",
+                    "",
+                    vec![SourceDeclaration::new("fn value()->bool;")],
+                ),
+            ],
+            id(12, 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "E0112");
+    }
+
+    #[test]
+    fn first_discovered_alias_controls_spelling_and_dependency_base() {
+        let root = id(16, 1);
+        let member = id(16, 2);
+        let root_dependency = id(16, 3);
+        let member_source =
+            "import \"dependency.gld\"\nfn member()->int{return dependency()}\n";
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(
+                    root,
+                    "root.gld",
+                    "import \"z-alias.gld\"\nimport \"dir/member.gld\"\nfn main()->int{return member()-1}\n",
+                ),
+                input(member, "dir/member.gld", member_source),
+                input(member, "z-alias.gld", member_source),
+                input(
+                    root_dependency,
+                    "dependency.gld",
+                    "fn dependency()->int{return 1}\n",
+                ),
+            ],
+            root,
+        )
+        .unwrap();
+        assert_eq!(graph.module(member).unwrap().path_bytes(), b"z-alias.gld");
+        assert_eq!(
+            graph.module(member).unwrap().dependencies,
+            vec![root_dependency]
+        );
+        assert_eq!(
+            graph.order(),
+            [root_dependency, member, root].as_slice()
+        );
+        compile_unoptimized(&graph).unwrap();
+    }
+
+    #[test]
+    fn aliases_do_not_move_the_relative_dependency_base() {
+        let root = id(15, 1);
+        let other = id(15, 2);
+        let source = "import \"dep.gld\"\nfn main()->int{return 0}\n";
+        let error = SourceModuleGraph::build(
+            vec![
+                input(root, "a/main.gld", source),
+                input(root, "b/main.gld", source),
+                input(other, "b/dep.gld", "fn dep()->int{return 1}\n"),
+            ],
+            root,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "E0016");
+    }
+
+    #[test]
+    fn utf8_space_and_non_utf8_spellings_remain_byte_preserving() {
+        let root = id(10, 1);
+        let dependency = id(10, 2);
+        let root_path = "проект с пробелами/main.gld";
+        let graph = SourceModuleGraph::build_from_path(
+            vec![
+                input(
+                    root,
+                    root_path,
+                    "import \"модуль один.gld\"\nfn main()->int{return payload()-11}\n",
+                ),
+                input(
+                    dependency,
+                    "проект с пробелами/модуль один.gld",
+                    "fn payload()->int{return 11}\n",
+                ),
+            ],
+            root_path,
+        )
+        .unwrap();
+        assert_eq!(graph.order(), [dependency, root].as_slice());
+        compile_unoptimized(&graph).unwrap();
+
+        let raw_path = vec![0xff, b' ', b'\n'];
+        let raw = id(11, 1);
+        let graph = SourceModuleGraph::build_from_path(
+            vec![input(raw, &raw_path, "fn main()->int{return 0}\n")],
+            &raw_path,
+        )
+        .unwrap();
+        assert_eq!(graph.module(raw).unwrap().path_bytes(), raw_path.as_slice());
+    }
+
+    #[test]
+    fn scanner_ignores_false_imports_and_preserves_standard_directives() {
+        let root = id(20, 1);
+        let dependency = id(20, 2);
+        let source = r#"// import "not-a-file.gld"
+/* nested /* import "also-not-a-file.gld" */ end */
+const text = "import \"not-a-file.gld\""
+import std.ascii;
+import "dep one.gld"; // trailing comment
+fn main()->int{return 0}
+"#;
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(root, "main.gld", source),
+                input(dependency, "dep one.gld", "fn payload()->int{return 1}\n"),
+            ],
+            root,
+        )
+        .unwrap();
+        let bundle = graph.bundle();
+        assert!(bundle.contains("import std.ascii;"));
+        assert!(bundle.contains("// import \"not-a-file.gld\""));
+        assert!(bundle.contains("nested /* import \"also-not-a-file.gld\" */"));
+        assert!(!bundle.contains("import \"dep one.gld\";"));
+        assert_eq!(graph.order(), [dependency, root].as_slice());
+    }
+
+    #[test]
+    fn explicit_prototypes_support_cross_file_mutual_recursion() {
+        let interface = id(30, 1);
+        let even = id(30, 2);
+        let odd = id(30, 3);
+        let main = id(30, 4);
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(
+                    interface,
+                    "interface.gld",
+                    "fn even(n:int)->bool;\nfn odd(n:int)->bool;\n",
+                ),
+                input(
+                    even,
+                    "even.gld",
+                    "import \"interface.gld\"\nimport \"odd.gld\"\nfn even(n:int)->bool{if n<=0{return true}\nreturn odd(n-1)}\n",
+                ),
+                input(
+                    odd,
+                    "odd.gld",
+                    "import \"interface.gld\"\nimport \"even.gld\"\nfn odd(n:int)->bool{if n<=0{return false}\nreturn even(n-1)}\n",
+                ),
+                input(
+                    main,
+                    "main.gld",
+                    "import \"even.gld\"\nimport \"odd.gld\"\nfn main()->int{if even(4){return 0}\nreturn 1}\n",
+                ),
+            ],
+            main,
+        )
+        .unwrap();
+        let program = compile_unoptimized(&graph).unwrap();
+        assert_eq!(program.funcs.iter().filter(|f| f.name == "even").count(), 1);
+        assert_eq!(program.funcs.iter().filter(|f| f.name == "odd").count(), 1);
+        let value = golda::reference_eval::evaluate(&program, "main", &[], &mut 100000).unwrap();
+        assert_eq!(value, golda::reference_eval::Value::Int(0));
+    }
+
+    #[test]
+    fn undeclared_forward_and_undeclared_mutual_calls_remain_e0012() {
+        let single = id(40, 1);
+        let graph = SourceModuleGraph::build(
+            vec![input(
+                single,
+                "single.gld",
+                "fn main()->int{return later(7)}\nfn later(x:int)->int{return x}\n",
+            )],
+            single,
+        )
+        .unwrap();
+        assert_eq!(compile_unoptimized(&graph).unwrap_err().code, "E0012");
+
+        let a = id(41, 1);
+        let b = id(41, 2);
+        let cyclic = SourceModuleGraph::build(
+            vec![
+                input(
+                    a,
+                    "a.gld",
+                    "import \"b.gld\"\nfn a()->int{return b()}\n",
+                ),
+                input(
+                    b,
+                    "b.gld",
+                    "import \"a.gld\"\nfn b()->int{return a()}\n",
+                ),
+            ],
+            a,
+        )
+        .unwrap();
+        assert_eq!(compile_unoptimized(&cyclic).unwrap_err().code, "E0012");
+    }
+
+    #[test]
+    fn duplicate_definitions_across_files_are_rejected() {
+        let root = id(50, 1);
+        let a = id(50, 2);
+        let b = id(50, 3);
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(
+                    root,
+                    "main.gld",
+                    "import \"a.gld\"\nimport \"b.gld\"\nfn main()->int{return 0}\n",
+                ),
+                input(a, "a.gld", "fn duplicate()->int{return 1}\n"),
+                input(b, "b.gld", "fn duplicate()->int{return 2}\n"),
+            ],
+            root,
+        )
+        .unwrap();
+        assert_eq!(compile_unoptimized(&graph).unwrap_err().code, "E0112");
+    }
+
+    #[test]
+    fn duplicate_non_function_definitions_are_rejected_across_files() {
+        for (left_source, right_source) in [
+            ("const value=1\n", "const value=2\n"),
+            (
+                "struct Value { x:int }\n",
+                "struct Value { x:int }\n",
+            ),
+            (
+                "const value=1\n",
+                "fn value()->int{return 2}\n",
+            ),
+        ] {
+            let root = id(55, 1);
+            let left = id(55, 2);
+            let right = id(55, 3);
+            let graph = SourceModuleGraph::build(
+                vec![
+                    input(
+                        root,
+                        "main.gld",
+                        "import \"left.gld\"\nimport \"right.gld\"\nfn main()->int{return 0}\n",
+                    ),
+                    input(left, "left.gld", left_source),
+                    input(right, "right.gld", right_source),
+                ],
+                root,
+            )
+            .unwrap();
+            assert_eq!(compile_unoptimized(&graph).unwrap_err().code, "E0112");
+        }
+    }
+
+    #[test]
+    fn missing_and_bare_local_imports_are_rejected() {
+        let root = id(60, 1);
+        for source in [
+            "import \"missing.gld\"\nfn main()->int{return 0}\n",
+            "import missing\nfn main()->int{return 0}\n",
+        ] {
+            let error = SourceModuleGraph::build(
+                vec![input(root, "main.gld", source)],
+                root,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "E0016");
+        }
+    }
+
+    #[test]
+    fn explicit_declaration_records_support_cross_file_mutual_recursion() {
+        let interface = id(80, 1);
+        let even = id(80, 2);
+        let odd = id(80, 3);
+        let main = id(80, 4);
+        let graph = SourceModuleGraph::build(
+            vec![
+                SourceModuleInput::with_declarations(
+                    interface,
+                    "interface.gld",
+                    "",
+                    vec![
+                        SourceDeclaration::new("fn even(n:int)->bool;"),
+                        SourceDeclaration::new("fn odd(n:int)->bool;"),
+                    ],
+                ),
+                input(
+                    even,
+                    "even.gld",
+                    "import \"interface.gld\"\nimport \"odd.gld\"\nfn even(n:int)->bool{if n<=0{return true}\nreturn odd(n-1)}\n",
+                ),
+                input(
+                    odd,
+                    "odd.gld",
+                    "import \"interface.gld\"\nimport \"even.gld\"\nfn odd(n:int)->bool{if n<=0{return false}\nreturn even(n-1)}\n",
+                ),
+                input(
+                    main,
+                    "main.gld",
+                    "import \"even.gld\"\nimport \"odd.gld\"\nfn main()->int{if even(4){return 0}\nreturn 1}\n",
+                ),
+            ],
+            main,
+        )
+        .unwrap();
+        assert_eq!(graph.module(interface).unwrap().declarations.len(), 2);
+        compile_unoptimized(&graph).unwrap();
+    }
+
+    #[test]
+    fn declaration_records_can_reference_types_from_other_modules() {
+        let types = id(85, 1);
+        let interface = id(85, 2);
+        let implementation = id(85, 3);
+        let main = id(85, 4);
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(types, "types.gld", "struct Pair { x:int }\n"),
+                SourceModuleInput::with_declarations(
+                    interface,
+                    "interface.gld",
+                    "import \"types.gld\"\n",
+                    vec![SourceDeclaration::new("fn make()->Pair;")],
+                ),
+                input(
+                    implementation,
+                    "impl.gld",
+                    "import \"interface.gld\"\nimport \"types.gld\"\nfn make()->Pair{return new Pair { x: 7 }}\n",
+                ),
+                input(
+                    main,
+                    "main.gld",
+                    "import \"impl.gld\"\nfn main()->int{return 0}\n",
+                ),
+            ],
+            main,
+        )
+        .unwrap();
+        compile_unoptimized(&graph).unwrap();
+    }
+
+    #[test]
+    fn declaration_records_conflicts_and_invalid_contents_fail_closed() {
+        let root = id(90, 1);
+        let left = id(90, 2);
+        let right = id(90, 3);
+        let graph = SourceModuleGraph::build(
+            vec![
+                input(
+                    root,
+                    "main.gld",
+                    "import \"left.gld\"\nimport \"right.gld\"\nfn main()->int{return 0}\n",
+                ),
+                SourceModuleInput::with_declarations(
+                    left,
+                    "left.gld",
+                    "",
+                    vec![SourceDeclaration::new("fn value()->int;")],
+                ),
+                SourceModuleInput::with_declarations(
+                    right,
+                    "right.gld",
+                    "",
+                    vec![SourceDeclaration::new("fn value()->bool;")],
+                ),
+            ],
+            root,
+        )
+        .unwrap();
+        assert_eq!(compile_unoptimized(&graph).unwrap_err().code, "E0112");
+
+        for source in [
+            "",
+            "fn value()->int{return 1}",
+            "fn value()->int; fn other()->int;",
+            "const value=1",
+        ] {
+            let error = SourceModuleGraph::build(
+                vec![SourceModuleInput::with_declarations(
+                    id(91, 1),
+                    "main.gld",
+                    "fn main()->int{return 0}",
+                    vec![SourceDeclaration::new(source)],
+                )],
+                id(91, 1),
+            )
+            .unwrap_err();
+            assert!(matches!(error.code, "E0016" | "E0112"));
+        }
+    }
+
+    #[test]
+    fn unreachable_supplied_records_are_rejected() {
+        let error = SourceModuleGraph::build(
+            vec![
+                input(id(92, 1), "main.gld", "fn main()->int{return 0}\n"),
+                input(id(92, 2), "other.gld", "fn other()->int{return 1}\n"),
+            ],
+            id(92, 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "E0016");
+    }
+
+    #[test]
+    fn optimized_frontend_entry_uses_the_same_declaration_contract() {
+        let root = id(70, 1);
+        let graph = SourceModuleGraph::build(
+            vec![input(root, "main.gld", "fn main()->int{return 0}\n")],
+            root,
+        )
+        .unwrap();
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            graph
+                .compile(TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier)
+                .unwrap();
+        }
+    }
+}
