@@ -3692,3 +3692,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   merge-коммитом на актуальный main. Остаток
   после пакета: 117 non-Host отдельными
   семействами.
+- 2026-12-29: агент 1 ByteSlice СМЕРЖЕН #257
+  `ef4f81f` (head 05ac7ca, +606/-23, 7 файлов;
+  coordinator diff прочитан полностью; все 20
+  permanent checks pass на exact head лично;
+  temp-gate evidence на c86b807 Verdict green,
+  cleanup ровно минус temp-workflow). 67 Host
+  ByteSlice-членов получили схемы из таблиц;
+  writes_operand0=true ровно у 8 writers
+  (operand0 мутабельный ByteSlice; правило
+  sir_verify "write through an immutable
+  slice", часть уже отклонялась sir_types —
+  раскрыто). HostIdentity исправлен в scalar
+  (#256-пропуск): 110 scalar + 67 non-scalar
+  = 177 без пересечений; покрытие локально
+  воспроизведено координатором: 268/385.
+  Finding3 запинен (return-арифметика над
+  mapped_* = E0901 lifetime, +2 контроля);
+  finding4 запинен новым пином (assert на
+  AArch64 = E0902); E0201/E0202 по-прежнему
+  не различены (записано). pip-rustc 1.101 у
+  агента: cargo check --tests RC=0, линковка
+  мертва (окружение). Пакет A1 закрыт; агент 1
+  свободен, остаток 117 non-Host — следующий
+  пакет по решению владельца.
