@@ -9,20 +9,37 @@ const P8_TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 
 fn p8_expect_ok(name:&str,source:&str){
     for tier in P8_TIERS{
-        compile(source,TargetOs::LinuxX86_64,tier).unwrap_or_else(|e|panic!("{name} {tier:?}: {e:?}"));
+        if let Err(e)=compile(source,TargetOs::LinuxX86_64,tier){
+            eprintln!("::error title=P8 {name} {tier:?}::{} {}",e.code,e.title);
+            panic!("{name} {tier:?}: {e:?}");
+        }
     }
 }
 
 fn p8_expect_reject(name:&str,source:&str){
     for tier in P8_TIERS{
-        let error=compile(source,TargetOs::LinuxX86_64,tier).err().expect("invalid source lifetime accepted");
+        let result=compile(source,TargetOs::LinuxX86_64,tier);
+        let error=match result{
+            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");panic!("{name} {tier:?}: invalid source lifetime accepted");},
+            Err(error)=>error,
+        };
+        if !matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"){
+            eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+        }
         assert!(matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"),"{name} {tier:?}: unexpected diagnostic {error:?}");
     }
 }
 
 fn p8_expect_e0901(name:&str,source:&str){
     for tier in P8_TIERS{
-        let error=compile(source,TargetOs::LinuxX86_64,tier).err().expect("invalid source lifetime accepted");
+        let result=compile(source,TargetOs::LinuxX86_64,tier);
+        let error=match result{
+            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");panic!("{name} {tier:?}: invalid source lifetime accepted");},
+            Err(error)=>error,
+        };
+        if error.code!="E0901"{
+            eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
+        }
         assert_eq!(error.code,"E0901","{name} {tier:?}: {error:?}");
     }
 }
