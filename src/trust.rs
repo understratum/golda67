@@ -775,10 +775,14 @@ pub(crate) fn eval_expr(
             // (b == 0, or a == i64::MIN && b == -1); on a valid
             // divisor it is never evaluated -- the generic eager
             // arg sweep below would trap/error on a fallback the
-            // lazy semantics skip. Arity != 3 falls through to the
-            // generic path (CTFE delegate Unsupported), preserving
-            // the pinned arity divergence vs reference/memory/VM.
-            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() == 3 {
+            // lazy semantics skip. Arity != 3 is Arity here too
+            // (residuals package T4; was: fell through to the CTFE
+            // delegate -> Unsupported, pinned divergence vs
+            // reference/memory/VM which return Arity).
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) && args.len() != 3 {
+                return Err(EvalError::Arity);
+            }
+            if matches!(func, StdFn::DivOr | StdFn::ModOr) {
                 let a = eval_expr(&args[0], slots, func_map, strings, stdout, steps)?;
                 let b = eval_expr(&args[1], slots, func_map, strings, stdout, steps)?;
                 if b == 0 || (a == i64::MIN && b == -1) {

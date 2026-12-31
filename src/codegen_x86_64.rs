@@ -8542,8 +8542,9 @@ impl CodegenX86_64 {
                 self.emit_call_rt("__rt_sched_io_poll");
             }
             // ---- Phase-6 deterministic multi-core parallel primitives ----
-            // fork() + shared mmap + waitpid: index-partitioned workers, fixed-order
-            // combine => deterministic regardless of worker count / scheduling.
+            // Public sched primitives retain their source-level behavior.
+            // Compiler-emitted par_reduce/par_for use exact recorded-PID waits;
+            // SchedWait below is permanent any-child compatibility only.
             StdFn::SchedMmap => {
                 // mmap(len) -> ptr | -1. rdi = len, rax = mapping pointer.
                 self.emit_expr(&args[0], func, name_to_idx); // len -> rax
@@ -8555,7 +8556,9 @@ impl CodegenX86_64 {
                 self.emit_call_rt("__rt_sched_fork");
             }
             StdFn::SchedWait => {
-                // wait() -> reaped child pid | -1. Deterministic join barrier.
+                // Permanent public compatibility: wait() -> reaped child pid
+                // | -1. Parallel emitters do not use this any-child helper;
+                // they use exact recorded-PID joins instead.
                 self.emit_call_rt("__rt_sched_wait");
             }
             StdFn::SchedLoad => {

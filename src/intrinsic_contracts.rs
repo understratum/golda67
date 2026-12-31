@@ -914,6 +914,52 @@ pub(crate) const BUF_MAPPED_FAMILIES: &[&str] = &[
     "AdvisePages", "Msync", "Mincore", "Mlock", "Munlock", "Mlock2",
 ];
 
+
+/// Members of the Host scalar slice (P1 Host slice): every Host member whose operands are only
+/// `Int`/`Str` and whose result is `Int`/`Str`, in `ALL` order. Read by the cfg(test) coverage tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const HOST_SCALAR_FAMILIES: &[&str] = &[
+    "HostCreateNew", "HostRenameNew", "HostEnvCount", "HostEnvAt", "HostArgCount", "HostArgAt",
+    "HostOpen", "HostReadByte", "HostWriteByte", "HostClose", "HostSignal", "HostPollOne",
+    "HostSocketOpen", "HostSocketOpen6", "HostSocketError", "HostSocketDisconnect", "HostSocketConnect", "HostSocketBind",
+    "HostSocketConnect6", "HostSocketMulticast", "HostSocketBind6", "HostSocketListen", "HostSocketShutdown", "HostSocketNonblocking",
+    "HostSocketAccept", "HostSocketPair", "HostXattrRemove", "HostXattrPathRemove", "HostXattrLpathRemove", "HostInotifyOpen",
+    "HostInotifyAdd", "HostInotifyRemove", "HostTimerfdCreate", "HostTimerfdSettime", "HostEpollOpen", "HostEpollCtl",
+    "HostMemfdCreate", "HostFdDup3", "HostFdPipe", "HostFdDup", "HostFdSync", "HostFdDataSync",
+    "HostMemfdGetSeals", "HostMemfdAddSeal", "HostEventfdOpen", "HostPidfdOpen", "HostPidfdSendSignal", "HostSocketOption",
+    "HostSocketTimeout", "HostSocketMulticastInterface", "HostSocketIpOption", "HostChmod", "HostMkdir", "HostRemove",
+    "HostRename", "HostOpenDir", "HostSymlink", "HostLinkat", "HostGetpriority", "HostIoprioGet",
+    "HostSchedGetscheduler", "HostSchedGetPriorityMin", "HostSchedGetPriorityMax", "HostSigsuspend", "HostSigtimedwait", "HostSigqueue",
+    "HostTgSigqueue", "HostSignalfd", "HostTgkill", "HostSchedYield", "HostSchedSetparam", "HostSchedSetscheduler",
+    "HostSchedSetaffinity", "HostFallocate", "HostFadvise64", "HostSyncFileRange", "HostSyncfs", "HostFlock",
+    "HostSendfile", "HostCopyFileRange", "HostSplice", "HostTee", "HostSetpgid", "HostSetsid",
+    "HostSetpriority", "HostSetrlimit", "HostReadahead", "HostOpenat2", "HostPidfdGetfd", "HostUtime",
+    "HostUtimes", "HostFutimesat", "HostClockSleep", "HostNanosleep", "HostMembarrier", "HostIdentity",
+    "HostSessionQuery", "HostGroupsCount", "HostAccess", "HostFaccessat", "HostFaccessat2", "HostFchmod",
+    "HostFchmodat", "HostFchown", "HostFchownat", "HostLchown", "HostMkdirat", "HostTruncatePath",
+    "HostSeek", "HostTruncate",
+];
+
+/// Members of the Host non-scalar slice (P1 Host ByteSlice slice): the 67 Host members that are not in
+/// `HOST_SCALAR_FAMILIES`: the 67 with a `ByteSlice` operand. Read by the
+/// cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const HOST_NON_SCALAR_FAMILIES: &[&str] = &[
+    "HostCapget", "HostClockRead", "HostClockRes", "HostEpollPwait", "HostEpollPwait2",
+    "HostEpollWait", "HostFstat", "HostFstatat", "HostFstatfs", "HostGetcpu", "HostGetcwd",
+    "HostGetrandom", "HostGroups", "HostLstat", "HostPollMany", "HostPread", "HostPreadv",
+    "HostPreadv2", "HostPselect", "HostPwrite", "HostPwritev", "HostPwritev2", "HostRead",
+    "HostReadDir", "HostReadlink", "HostReadv2", "HostResIds", "HostRlimit", "HostRun", "HostRunAt",
+    "HostRusage", "HostSchedGetattr", "HostSchedGetparam", "HostSchedRrGetInterval",
+    "HostSchedSetattr", "HostSigProcmask", "HostSigpending", "HostSocketLocal", "HostSocketPeer",
+    "HostSocketRecv", "HostSocketRecvFrom", "HostSocketRecvMmsg", "HostSocketRecvMsg",
+    "HostSocketSend", "HostSocketSendMmsg", "HostSocketSendMsg", "HostSocketSendTo", "HostStatfs",
+    "HostStatx", "HostSysinfo", "HostTimerfdGettime", "HostTimes", "HostUname", "HostUtimensat",
+    "HostVmsplice", "HostWaitid", "HostWrite", "HostWritev2", "HostXattrGet", "HostXattrList",
+    "HostXattrLpathGet", "HostXattrLpathList", "HostXattrLpathSet", "HostXattrPathGet",
+    "HostXattrPathList", "HostXattrPathSet", "HostXattrSet",
+];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
 /// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
@@ -1033,6 +1079,63 @@ impl StdFn {
                 false,
                 false,
             ),
+            // Host scalar slice (P1 Host slice): Int/Str operands and an Int or Str result, no mutable
+            // buffer operand. writes_operand0=false (no member mutates memory through operand 0),
+            // cross_target=false (no AArch64/RISC-V arm), x86_native from `x86_runtime_supported`
+            // (true for all 109; pinned by tests/host_scalar_schema_tests.rs).
+            HostCreateNew | HostMemfdCreate | HostOpenDir => mk(Arity::Exact(1), &[A::Str], R::Int, false, false),
+            HostRenameNew | HostXattrPathRemove | HostXattrLpathRemove | HostRename => mk(Arity::Exact(2), &[A::Str,A::Str], R::Int, false, false),
+            HostEnvCount | HostArgCount | HostSocketPair | HostSchedYield | HostSetsid | HostGroupsCount => mk(Arity::Exact(0), &[], R::Int, false, false),
+            HostIdentity => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
+            HostEnvAt | HostArgAt => mk(Arity::Exact(1), &[A::Int], R::Str, false, false),
+            HostOpen | HostXattrRemove | HostChmod | HostMkdir | HostRemove | HostAccess | HostTruncatePath => mk(Arity::Exact(2), &[A::Str,A::Int], R::Int, false, false),
+            HostReadByte | HostClose | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostInotifyOpen | HostEpollOpen | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostPidfdOpen | HostSchedGetscheduler | HostSchedGetPriorityMin | HostSchedGetPriorityMax | HostSigsuspend | HostSyncfs | HostNanosleep | HostMembarrier => mk(Arity::Exact(1), &[A::Int], R::Int, false, false),
+            HostWriteByte | HostSignal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostInotifyRemove | HostTimerfdCreate | HostFdDup3 | HostMemfdAddSeal | HostEventfdOpen | HostPidfdSendSignal | HostGetpriority | HostIoprioGet | HostSignalfd | HostSchedSetparam | HostSchedSetaffinity | HostFlock | HostSetpgid | HostPidfdGetfd | HostClockSleep | HostSessionQuery | HostFchmod | HostTruncate => mk(Arity::Exact(2), &[A::Int,A::Int], R::Int, false, false),
+            HostPollOne | HostSocketConnect | HostSocketBind | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSigtimedwait | HostSigqueue | HostTgkill | HostSchedSetscheduler | HostSetpriority | HostSetrlimit | HostReadahead | HostFchown | HostSeek => mk(Arity::Exact(3), &[A::Int,A::Int,A::Int], R::Int, false, false),
+            HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostCopyFileRange | HostSplice => mk(Arity::Exact(5), &[A::Int,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostInotifyAdd | HostUtime | HostLchown | HostMkdirat => mk(Arity::Exact(3), &[A::Str,A::Int,A::Int], R::Int, false, false),
+            HostTimerfdSettime | HostEpollCtl | HostSocketIpOption | HostTgSigqueue | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSendfile | HostTee => mk(Arity::Exact(4), &[A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostSymlink => mk(Arity::Exact(3), &[A::Str,A::Str,A::Int], R::Int, false, false),
+            HostLinkat => mk(Arity::Exact(5), &[A::Str,A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostOpenat2 => mk(Arity::Exact(5), &[A::Int,A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostUtimes | HostFchownat => mk(Arity::Exact(5), &[A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostFutimesat => mk(Arity::Exact(6), &[A::Int,A::Str,A::Int,A::Int,A::Int,A::Int], R::Int, false, false),
+            HostFaccessat | HostFaccessat2 | HostFchmodat => mk(Arity::Exact(4), &[A::Str,A::Int,A::Int,A::Int], R::Int, false, false),
+            // Host members outside HOST_SCALAR_FAMILIES (P1 Host ByteSlice slice): the 67 members with a
+            // ByteSlice operand. HostIdentity (Int -> Int) is in the scalar slice. operands/result = signature(); arity =
+            // sir_arity(); writes_operand0 = (operand 0 is a mutable ByteSlice): operand 0 of every other
+            // member is Int or Str. cross_target=false: no AArch64/RISC-V arm (grep, codegen_aarch64.rs,
+            // codegen_riscv64.rs, sir_verify.rs). Pinned by tests/host_non_scalar_schema_tests.rs.
+            HostCapget | HostClockRead | HostClockRes | HostFstat | HostFstatfs | HostGetrandom | HostGroups | HostReadDir | HostResIds | HostRlimit | HostRusage | HostSchedGetattr | HostSchedGetparam | HostSchedRrGetInterval | HostSchedSetattr | HostSocketLocal | HostSocketPeer | HostTimerfdGettime | HostXattrList => mk(Arity::Exact(2), &[A::Int, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostEpollPwait | HostEpollPwait2 => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: true }, A::Int, A::ByteSlice { mutable: false }], R::Int, false, false),
+            HostEpollWait => mk(Arity::Exact(3), &[A::Int, A::ByteSlice { mutable: true }, A::Int], R::Int, false, false),
+            HostFstatat | HostReadlink | HostXattrGet => mk(Arity::Exact(3), &[A::Str, A::ByteSlice { mutable: true }, A::Int], R::Int, false, false),
+            HostGetcpu | HostGetcwd | HostSigpending | HostSysinfo | HostTimes | HostUname => mk(Arity::Exact(1), &[A::ByteSlice { mutable: true }], R::Int, true, false),
+            HostLstat | HostStatfs | HostXattrLpathList | HostXattrPathList => mk(Arity::Exact(2), &[A::Str, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostPollMany => mk(Arity::Exact(3), &[A::ByteSlice { mutable: true }, A::Int, A::Int], R::Int, true, false),
+            HostPread => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: true }, A::Int, A::Int, A::Int], R::Int, false, false),
+            HostPreadv | HostSocketRecvMsg => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: true }, A::ByteSlice { mutable: true }, A::Int], R::Int, false, false),
+            HostPreadv2 => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: true }, A::ByteSlice { mutable: true }, A::Int, A::Int], R::Int, false, false),
+            HostPselect => mk(Arity::Exact(2), &[A::ByteSlice { mutable: true }, A::Int], R::Int, true, false),
+            HostPwrite => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: false }, A::Int, A::Int, A::Int], R::Int, false, false),
+            HostPwritev | HostSocketSendMmsg | HostSocketSendMsg => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: false }, A::ByteSlice { mutable: false }, A::Int], R::Int, false, false),
+            HostPwritev2 => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: false }, A::ByteSlice { mutable: false }, A::Int, A::Int], R::Int, false, false),
+            HostRead | HostSocketRecv => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: true }, A::Int, A::Int], R::Int, false, false),
+            HostReadv2 => mk(Arity::Exact(3), &[A::Int, A::ByteSlice { mutable: true }, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostRun => mk(Arity::Exact(5), &[A::Str, A::ByteSlice { mutable: false }, A::Int, A::Int, A::Int], R::Int, false, false),
+            HostRunAt | HostUtimensat => mk(Arity::Exact(4), &[A::Int, A::Str, A::ByteSlice { mutable: false }, A::Int], R::Int, false, false),
+            HostSigProcmask => mk(Arity::Exact(3), &[A::Int, A::Int, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostSocketRecvFrom => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: true }, A::Int, A::Int, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostSocketRecvMmsg => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: true }, A::ByteSlice { mutable: true }, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostSocketSend | HostWrite => mk(Arity::Exact(4), &[A::Int, A::ByteSlice { mutable: false }, A::Int, A::Int], R::Int, false, false),
+            HostSocketSendTo => mk(Arity::Exact(5), &[A::Int, A::ByteSlice { mutable: false }, A::Int, A::Int, A::ByteSlice { mutable: false }], R::Int, false, false),
+            HostStatx => mk(Arity::Exact(4), &[A::Str, A::ByteSlice { mutable: true }, A::Int, A::Int], R::Int, false, false),
+            HostVmsplice => mk(Arity::Exact(3), &[A::Int, A::ByteSlice { mutable: false }, A::Int], R::Int, false, false),
+            HostWaitid => mk(Arity::Exact(4), &[A::Int, A::Int, A::Int, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostWritev2 => mk(Arity::Exact(3), &[A::Int, A::ByteSlice { mutable: false }, A::ByteSlice { mutable: false }], R::Int, false, false),
+            HostXattrLpathGet | HostXattrPathGet => mk(Arity::Exact(3), &[A::Str, A::Str, A::ByteSlice { mutable: true }], R::Int, false, false),
+            HostXattrLpathSet | HostXattrPathSet => mk(Arity::Exact(4), &[A::Str, A::Str, A::ByteSlice { mutable: false }, A::Int], R::Int, false, false),
+            HostXattrSet => mk(Arity::Exact(4), &[A::Str, A::ByteSlice { mutable: false }, A::Int, A::Int], R::Int, false, false),
             _ => None,
         }
     }
@@ -1080,6 +1183,8 @@ mod str_slice_array_schema_tests {
             .chain(FAT_PTR_FAMILIES)
             .chain(FLOAT_FAMILIES)
             .chain(BUF_MAPPED_FAMILIES)
+            .chain(HOST_SCALAR_FAMILIES)
+            .chain(HOST_NON_SCALAR_FAMILIES)
         {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
@@ -1093,7 +1198,9 @@ mod str_slice_array_schema_tests {
                 || SRET_REF_FAMILIES.contains(&fam.as_str())
                 || FAT_PTR_FAMILIES.contains(&fam.as_str())
                 || FLOAT_FAMILIES.contains(&fam.as_str())
-                || BUF_MAPPED_FAMILIES.contains(&fam.as_str());
+                || BUF_MAPPED_FAMILIES.contains(&fam.as_str())
+                || HOST_SCALAR_FAMILIES.contains(&fam.as_str())
+                || HOST_NON_SCALAR_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -1110,6 +1217,8 @@ mod str_slice_array_schema_tests {
                     + FAT_PTR_FAMILIES.len()
                     + FLOAT_FAMILIES.len()
                     + BUF_MAPPED_FAMILIES.len()
+                    + HOST_SCALAR_FAMILIES.len()
+                    + HOST_NON_SCALAR_FAMILIES.len()
         );
     }
 
@@ -1132,7 +1241,11 @@ mod str_slice_array_schema_tests {
             assert_eq!(s.pure, !s.writes_operand0 && func.is_pure(), "{func:?}");
             if s.writes_operand0 {
                 assert!(
-                    matches!(func, StdFn::SliceSet { .. } | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::SretStore { .. }),
+                    matches!(func, StdFn::SliceSet { .. } | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::SretStore { .. }
+                        // Host members whose operand 0 is a mutable output buffer (P1 Host ByteSlice slice):
+                        // getcpu/getcwd/poll/pselect/sigpending/sysinfo/times/uname write it (sir_effects may_write).
+                        | StdFn::HostGetcpu | StdFn::HostGetcwd | StdFn::HostPollMany | StdFn::HostPselect
+                        | StdFn::HostSigpending | StdFn::HostSysinfo | StdFn::HostTimes | StdFn::HostUname),
                     "{func:?} writes its first operand"
                 );
                 assert!(!s.pure, "{func:?}");

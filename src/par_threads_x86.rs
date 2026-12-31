@@ -6,12 +6,14 @@
 //! `fork(2)` to spawn independent worker processes (each gets its own private
 //! copy of the address space and its own kernel-provided stack — no manual
 //! stack setup, no shared-scheduler contention), a `mmap(2)` MAP_SHARED
-//! anonymous region for partial results, and `waitpid(2)` as the deterministic
-//! join barrier. Because every worker computes a *fixed, index-partitioned*
-//! chunk and the parent combines partials in a *fixed order*, the result is
-//! identical regardless of how many workers run or how the kernel schedules
-//! them. This preserves Golda's determinism guarantee (see the E0303 parallel
-//! purity check) while gaining real multi-core wall-clock scaling.
+//! anonymous region for partial results. Compiler-emitted parallel paths join
+//! each recorded child with exact-PID `wait4`; the public any-child `sched.wait`
+//! helper is permanent compatibility, not that join primitive. Because every
+//! worker computes a *fixed, index-partitioned* chunk and the parent combines
+//! partials in a *fixed order*, the result is identical regardless of how many
+//! workers run or how the kernel schedules them. This preserves Golda's
+//! determinism guarantee (see the E0303 parallel purity check) while gaining
+//! real multi-core wall-clock scaling.
 //!
 //! Why fork and not `clone(2)` threads: `fork` children are separate
 //! processes, so each gets a fresh stack automatically and `exit_group` in a
@@ -158,13 +160,15 @@ const FORK: &[u8] = &[
 ];
 
 // ---- __rt_sched_wait: () -> rax = reaped pid | -1 (none/error) -----------
-// Compatibility remainder: public StdFn::SchedWait still uses this any-child
-// helper. Compiler-emitted par_reduce/par_for do not call it; they use
-// __rt_scope_wait_exact with the exact PID recorded before each fork.
+// Permanent compatibility remainder: public StdFn::SchedWait still uses this
+// any-child helper and its lowering is intentionally retained. Compiler-emitted
+// par_reduce/par_for do not call it; they use __rt_scope_wait_exact with the
+// exact PID recorded before each fork.
 // wait4(-1, NULL, 0, NULL): reap any child. The raw syscall is wait4 (61);
 // `waitpid` is a libc wrapper over it. Syscall ABI args: rdi=pid, rsi=status,
-// rdx=options, r10=rusage (rcx is clobbered by `syscall`). The parent calls
-// this once per spawned worker; this is the deterministic join barrier.
+// rdx=options, r10=rusage (rcx is clobbered by `syscall`). This public
+// compatibility helper deliberately does not identify or join a particular
+// worker; compiler-emitted parallel scopes use the exact-PID scope helper.
 const WAIT: &[u8] = &[
     0xB8, 0x3D, 0x00, 0x00, 0x00, // mov eax, 61           (sys_wait4)
     0x48, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF, // mov rdi, -1  (pid = -1, any child)
