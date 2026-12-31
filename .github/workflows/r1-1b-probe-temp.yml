@@ -1,0 +1,27 @@
+# TEMPORARY R1 slice-1b measurement workflow. Measurement only; removed by cleanup
+# commit before merge. Uploads probe output as an artifact.
+name: R1 1b probe (temp)
+on:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Measure shifts, rotl/rotr, bit_reverse and diagnostics
+        shell: bash
+        run: |
+          rc=0
+          cargo test --release --test r1_1b_probe_tmp -- --nocapture --test-threads=1 > r1b.raw 2>&1 || rc=$?
+          { echo "rc=$rc sha=$GITHUB_SHA"; grep "^R1P \|^R1D \|panicked\|error\[" r1b.raw | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-900; } > r1b.txt
+          tail -3 r1b.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r1b-probe
+          path: r1b.txt
