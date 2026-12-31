@@ -4011,3 +4011,39 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Дальше по решению владельца: остаток
   P1 non-Host 117 и направление
   self-host bootstrap (SIR->C).
+- 2026-12-29: ВОЛНА R1 COMPLETION
+  запущена владельцем (self-host трек;
+  база main 1e7d416). R0 завершён
+  (baseline 287/287); R1 IN_PROGRESS:
+  Linux increments в основном смержены,
+  открыты integrated driver binding
+  path/identity->open, large-input/
+  stack-probing acceptance, Windows
+  parity + actual Windows native
+  (сейчас только Unicorn shims,
+  NOT_RUN), checked low-level primitives
+  parity. Состав расширен: агент 5
+  (интегратор+разработчик, зона по
+  шапке журнала) и агент 7 (self-host:
+  независимые оракулы/Golda test driver/
+  fresh-env) — новые, промпты с полным
+  брифингом. Контракты связи (ID в PR
+  body каждого агента): C1 path/identity
+  binding fail-closed; C2 large-input/
+  stack-probing bounded; C3 Windows
+  native parity (не только shim);
+  C4 integrated Golda driver end-to-end
+  без Rust/Python/C helpers в пути;
+  C5 checked primitives (endian/shifts/
+  wide/CPU) verifier+oracle+runtime.
+  Зоны без пересечений: A2 verifier/
+  budgets; A3 frontend multi-file/
+  declarations; A4 oracles; A5
+  selfhost/driver + интеграция и
+  кросс-ревью контрактов; A6 Linux host
+  runtime; A7 Windows runtime+tests+
+  workflows windows-* + selfhost/tests;
+  A1 R1 acceptance ledger docs (мерж
+  последним). Порядок мержа: A2/A4 ->
+  A6 -> A7 -> A3 -> A5 -> A1. Новых
+  тест-файлов нет; self-merge запрещён.
