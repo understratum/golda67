@@ -441,9 +441,14 @@ def cmd_native_gate(args):
         host_windows=bool(summary) and summary.group(1) == "windows",
         zone_all=bool(summary) and summary.group(2) == "all",
         expected_case_count=bool(summary) and int(summary.group(3)) == PARITY_CASES,
-        all_passed=bool(summary) and int(summary.group(4)) == PARITY_CASES and int(summary.group(5)) == 0,
+        # Every case must be accounted for: passed + failed == corpus size, and
+        # the failed set must be exactly the registered native defects.
+        all_accounted=bool(summary) and int(summary.group(4)) + int(summary.group(5)) == PARITY_CASES,
+        passed_count=bool(summary) and int(summary.group(4)) == PARITY_CASES - len(defects),
+        summary_matches_lines=bool(summary) and int(summary.group(4)) == len(passes)
+        and int(summary.group(5)) == len(fails),
         markers=len(passes) + len(fails) == PARITY_CASES,
-        no_failures=len(observed) == len(fails),
+        no_failures=not (set(dict(passes)) & observed.keys()),
         test_result_ok=("test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout)
         or (bool(defects) and "test result: FAILED. 0 passed; 1 failed" in process.stdout),
         evidence_exists=(EVIDENCE / "windows-all.json").exists(),
@@ -508,19 +513,9 @@ def cmd_process_gate(args):
     markers = re.findall(r"\bWINDOWS_PROCESS_NATIVE_PASS (\S+)$", process.stdout, re.M)
     v1 = set(re.findall(r"^WINDOWS_PROCESS_V1 (\S+) ", process.stdout, re.M))
     v2 = set(re.findall(r"^WINDOWS_PROCESS_V2 (\S+) ", process.stdout, re.M))
-    model = json.loads(MODEL.read_text())
-    defects = model.get("expected_defects", {})
-    observed = {}
-    for name, detail in fails:
-        mask = re.search(r"mask=(-?\d+)", detail)
-        observed[name] = int(mask.group(1)) if mask else -1
     checks = dict(
-        exit_zero=process.returncode == 0 if not defects else True,
-        defect_set_exact=set(observed) == set(defects),
-        no_new_failures=set(observed) <= set(defects),
-        no_defect_regressed=not (set(defects) - set(observed)),
-        test_result_ok=("test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout)
-        or (bool(defects) and "test result: FAILED. 0 passed; 1 failed" in process.stdout),
+        exit_zero=process.returncode == 0,
+        test_result_ok="test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout,
         manifest_schema=manifest.get("schema") == "golda.windows-process.images.v1",
         native_target=manifest.get("native_windows_host") is True,
         exact_images=len(names) == IMAGE_COUNT == len(set(names)),
