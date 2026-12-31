@@ -405,6 +405,33 @@ fn parity_matrix() {
         U, E(Bounds), E(Bounds), E(Bounds),
     );
 
+    // P8: valid free-after-last-use control (the probe's c2) -- every
+    // value engine returns the stored word (trust is Shape-B
+    // Unsupported: no buffer heap model).
+    check_row(
+        "p8_free_after_last_use_ok",
+        &slice_b_prog(vec![
+            slice_set(var(1), int(0), int(42)),
+            let_stmt(2, slice_get(var(1), int(0))),
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(42), V(42), V(42),
+    );
+    // P8: use-after-free of a plain VALUE after its owner freed --
+    // the value still propagates everywhere (no heap deref), so
+    // the result is the stored word. Documents: invalidation is
+    // at heap accesses, not a provenance poison on values.
+    check_row(
+        "p8_plain_value_after_free_ok",
+        &slice_b_prog(vec![
+            slice_set(var(1), int(0), int(42)),
+            let_stmt(2, slice_get(var(1), int(0))),
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(42), V(42), V(42),
+    );
     // Item 4: StrByteAt total -1 (literal base: all engines; var base:
     // trust+memory only -- reference/VM Unsupported, distinguishable).
     check_row("strbyte_literal_ok", &strbyte_prog(1, false), V(98), V(98), V(98), V(98));
@@ -412,6 +439,36 @@ fn parity_matrix() {
     check_row("strbyte_literal_neg", &strbyte_prog(-1, false), V(-1), V(-1), V(-1), V(-1));
     check_row("strbyte_var_ok", &strbyte_prog(1, true), V(98), U, V(98), U);
     check_row("strbyte_var_oob", &strbyte_prog(9, true), V(-1), U, V(-1), U);
+}
+
+/// P8: prologue where the owner is freed BEFORE the tail runs
+/// (use-after-free matrix); the tail dereferences/sub-slices the
+/// dangling view or misuses the heap handle.
+fn slice_b_freed_prog(tail: Vec<SirStmt>) -> CompiledProgram {
+    let mut body = vec![
+        let_stmt(0, SirExpr::StdCall { func: StdFn::AllocBuf, args: vec![int(3)] }),
+        let_stmt(
+            1,
+            SirExpr::StdCall { func: StdFn::SliceFromBuf, args: vec![var(0), int(3)] },
+        ),
+        slice_set(var(1), int(0), int(42)),
+        SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+    ];
+    body.extend(tail);
+    prog(
+        vec![func(
+            "main",
+            vec![
+                LocalSlot { name: "b".to_string(), ty: Type::OwnedBuf, qword_count: 1 },
+                local_slice("s"),
+                local_int("r"),
+                local_int("q"),
+                local_int("z"),
+            ],
+            body,
+        )],
+        Vec::new(),
+    )
 }
 
 /// Item 3: ForRange `end` is evaluated exactly once (after start,
@@ -669,4 +726,157 @@ fn overflow_intrinsic_parity() {
     assert_eq!(out.error, None, "overflow effect shape: trust error");
     assert_eq!(out.return_code, 0, "overflow effect shape result");
     assert_eq!(out.stdout, "5\n0\n", "operands evaluated exactly once, in order");
+}
+
+/// P8 defense-in-depth matrix: raw SIR with an invalidated heap
+/// view (owner freed / double-free / wrong-kind free / use after
+/// free of the owner itself) must produce an explicit error in
+/// every engine -- no panic, no silent success carrying a stale
+/// value, no UB read. Was (pre-P8 probe): SliceSubslice on a
+/// freed view returned Ok(sub-view) in reference/VM (fabricated
+/// from a dead owner) -- now Type in both, matching memory's
+/// retired-generation rejection. SliceLen on a freed view stays
+/// Ok(3) in reference/VM/memory (metadata read, no deref --
+/// reference arm matches Value::Slice len without a heap check;
+/// was->now unchanged, pinned as actual). TryResizeBuf stays
+/// Unsupported in all value engines (memory names it
+/// "intrinsic TryResizeBuf" -- class asserted here,
+/// exact text pinned in memory_oracle_tests).
+#[test]
+fn p8_use_after_free_stays_explicit() {
+    // Every row: trust is Shape-B Unsupported (no buffer model);
+    // memory Invalid is the E arm (class assertion; exact texts
+    // pinned in memory_oracle_tests); reference/VM raise Type on
+    // the dead heap entry. check_row runs each engine once; a
+    // panic in any engine would fail the test (no catch_unwind
+    // needed -- the row simply does not complete).
+    let ty = || E(EvalError::Type);
+    let subslice = |slot: usize| {
+        let_stmt(
+            slot,
+            SirExpr::StdCall {
+                func: StdFn::SliceSubslice { elem_size: 8 },
+                args: vec![var(1), int(1), int(3)],
+            },
+        )
+    };
+    // SliceGet on freed owner.
+    check_row(
+        "p8_uaf_slice_get",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, slice_get(var(1), int(0))),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceSet on freed owner.
+    check_row(
+        "p8_uaf_slice_set",
+        &slice_b_freed_prog(vec![
+            slice_set(var(1), int(0), int(43)),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Subslice then deref at a valid relative index.
+    check_row(
+        "p8_uaf_subslice_get",
+        &slice_b_freed_prog(vec![
+            subslice(5),
+            let_stmt(2, slice_get(var(5), int(0))),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Subslice ONLY (no deref) -- THE P8 FIX SHAPE: pre-fix this
+    // returned Ok(Int(0)) silently in reference/VM.
+    check_row(
+        "p8_uaf_subslice_only",
+        &slice_b_freed_prog(vec![
+            subslice(3),
+            ret_stmt(var(3)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceFromBuf on the freed owner (no deref).
+    check_row(
+        "p8_uaf_frombuf",
+        &slice_b_freed_prog(vec![
+            let_stmt(3, SirExpr::StdCall { func: StdFn::SliceFromBuf, args: vec![var(0), int(3)] }),
+            ret_stmt(var(3)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Double-free of the owner.
+    check_row(
+        "p8_double_free",
+        &slice_b_freed_prog(vec![
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(int(0)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufRead after free: the fallback (77) must NOT be returned --
+    // invalidation precedes the bounds fallback (memory: retired
+    // generation; ref/vm: Type on the dead entry -- read_word
+    // checks liveness before the OOB arm).
+    check_row(
+        "p8_uaf_buf_read",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufRead, args: vec![var(0), int(0), int(77)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufWrite after free.
+    check_row(
+        "p8_uaf_buf_write",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufWrite, args: vec![var(0), int(0), int(43)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufLen after free.
+    check_row(
+        "p8_uaf_buf_len",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufLen, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Wrong-kind free of the (already freed) owner slot: explicit
+    // error everywhere (DmaFree on a Buffer-kind entry).
+    check_row(
+        "p8_wrong_kind_free",
+        &slice_b_freed_prog(vec![
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::DmaFree, args: vec![var(0)] }),
+            ret_stmt(int(0)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceLen on a freed view: metadata only, no deref -- stays
+    // Ok(3) in all value engines (was->now: unchanged by the P8
+    // subslice fix; pinned as actual; memory agrees).
+    check_row(
+        "p8_uaf_slice_len_metadata",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::SliceLen, args: vec![var(1)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(3), V(3), V(3),
+    );
+    // TryResizeBuf: Unsupported in all four engines (memory names
+    // it "intrinsic TryResizeBuf" -- class asserted
+    // here; exact text pinned in memory_oracle_tests). No engine
+    // fabricates a resized buffer or silently keeps the old view.
+    check_row(
+        "p8_resize_unsupported_everywhere",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::TryResizeBuf, args: vec![var(0), int(6)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, U, U, U,
+    );
 }
