@@ -217,7 +217,7 @@ fn main() -> int {
         let first=alloc_buf(black_box(8192))
         let second=alloc_buf(black_box(8192))
         buf_write(first,0,round+1)
-        buf_write(second,8191,round+2)
+        buf_write(first,8191,round+2)
         let grown=owned_resize(first,black_box(16384))
         assert(buf_read(grown,0,-1)==round+1)
         assert(buf_read(grown,8191,-1)==round+2)
