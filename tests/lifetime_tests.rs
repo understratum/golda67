@@ -302,3 +302,214 @@ fn single_pass_matches_cfg_fixed_point_and_reference_generations(){
         assert_eq!(fixed.is_ok(),valid,"CFG trace {encoded}: {fixed:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// P8 adversarial battery (source level, O0). Every shape carries an expected
+// verdict. REJ means: rejected with code E0901 and a lifetime message.
+// OK means: accepted. Controls (forwarding wrapper, disjoint ranges) are OK.
+// ---------------------------------------------------------------------------
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum Want { Ok, Rej }
+
+fn src_verdict(src:&str)->Result<(),String> {
+    golda::compile_to_sir_with_tier(src,OptTier::O0).map(|_|())
+}
+
+fn p8_cases() -> Vec<(&'static str, Want, &'static str)> {
+    vec![
+    // P8 scope: shapes below were removed because an earlier pass (linearity
+    // E0201/E0202/E0203, return-of-local E0704, struct-literal grammar E0015)
+    // rejects them before the lifetime pass, so they cannot pin an E0901 verdict:
+    // grow_resize_then_use_consumed_owner, double_free, resize_then_free_old_owner, free_then_rebind_then_old_view_rejected, escape_return_view_of_local_owner, escape_struct_field_then_free_use, escape_struct_returned_from_callee, alias_consume_one_join_branch_then_use, alias_loop_carried_loan_across_reallocation, cleanup_free_on_one_branch_then_use_after_join, cleanup_leak_on_exit_branch, cleanup_join_free_after_both_branches_freed.
+        // ---- grow: resize consumes the owner; old loans die ----
+        ("grow_resize_then_use_old_slice", Want::Rej, r#"
+fn main() -> int {
+    let mut st: [int; 1] = [0]
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let n = try_resize_buf(b, 8, &mut st)
+    let r = slice_sum(s)
+    free_buf(n)
+    return r
+}"#),
+        ("grow_resize_then_reslice_new_ok", Want::Ok, r#"
+fn main() -> int {
+    let mut st: [int; 1] = [0]
+    let b = alloc_buf(4)
+    let n = try_resize_buf(b, 8, &mut st)
+    let t: &[int] = slice_from_buf(n, 8)
+    let v = slice_sum(t)
+    free_buf(n)
+    return v
+}"#),
+        ("grow_nested_subslice_after_resize_ok", Want::Ok, r#"
+fn main() -> int {
+    let mut st: [int; 1] = [0]
+    let b = alloc_buf(4)
+    let n = try_resize_buf(b, 8, &mut st)
+    let t: &[int] = slice_from_buf(n, 8)
+    let u: &[int] = t.slice(0, 4)
+    let v = slice_sum(u)
+    free_buf(n)
+    return v
+}"#),
+        ("grow_subslice_taken_before_resize_then_use", Want::Rej, r#"
+fn main() -> int {
+    let mut st: [int; 1] = [0]
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let u: &[int] = s.slice(0, 2)
+    let n = try_resize_buf(b, 8, &mut st)
+    let v = slice_sum(u)
+    free_buf(n)
+    return v
+}"#),
+        ("grow_reslice_of_old_view_after_resize", Want::Rej, r#"
+fn main() -> int {
+    let mut st: [int; 1] = [0]
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let n = try_resize_buf(b, 8, &mut st)
+    let u: &[int] = s.slice(0, 2)
+    let v = slice_sum(u)
+    free_buf(n)
+    return v
+}"#),
+        // ---- free / remove ----
+        ("free_then_use_slice", Want::Rej, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    free_buf(b)
+    return slice_sum(s)
+}"#),
+        ("free_then_use_subslice", Want::Rej, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let u: &[int] = s.slice(1, 3)
+    free_buf(b)
+    return slice_sum(u)
+}"#),
+        // ---- escape: return, aggregate field, then free/use ----
+        ("forwarding_wrapper_then_live_owner_ok", Want::Ok, r#"
+fn fwd(s: &[int]) -> &[int] { return s }
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let t: &[int] = fwd(s)
+    let v = slice_sum(t)
+    free_buf(b)
+    return v
+}"#),
+        ("forwarding_wrapper_then_free_use_rejected", Want::Rej, r#"
+fn fwd(s: &[int]) -> &[int] { return s }
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    let t: &[int] = fwd(s)
+    free_buf(b)
+    return slice_sum(t)
+}"#),
+        // ---- alias: mutable vs shared, joins, loops, disjoint ranges ----
+        ("alias_mut_then_shared_overlap_rejected", Want::Rej, r#"
+fn main() -> int {
+    let mut a: [int; 4] = [1, 2, 3, 4]
+    let m: &mut [int] = &mut a
+    let s: &[int] = &a
+    m[0] = 5
+    return slice_sum(s)
+}"#),
+        // LIMITATION (A1, D4): the parent `m` stays live between the two constant
+        // splits because it is needed later to derive `y`. The pass cannot tell
+        // derivation uses from accesses, so this disjoint split is rejected
+        // conservatively (fail-closed). Pinned as a reject until SPEC/matrix is
+        // corrected. This is not a silent pass.
+        ("alias_disjoint_constant_split_limitation_rejected", Want::Rej, r#"
+fn main() -> int {
+    let mut a: [int; 4] = [1, 2, 3, 4]
+    let m: &mut [int] = &mut a
+    let x: &mut [int] = m.slice(0, 2)
+    let y: &mut [int] = m.slice(2, 4)
+    x[0] = 9
+    y[0] = 8
+    return 0
+}"#),
+        ("alias_unknown_overlap_fail_closed", Want::Rej, r#"
+fn main() -> int {
+    let mut a: [int; 4] = [1, 2, 3, 4]
+    let k: int = @black_box(2)
+    let m: &mut [int] = &mut a
+    let x: &mut [int] = m.slice(0, k)
+    let y: &mut [int] = m.slice(k, 4)
+    x[0] = 9
+    y[0] = 8
+    return 0
+}"#),
+        // ---- escape: borrowed view must not outlive its local owner ----
+        // Returning a view of a stack-local buffer (`fn view() -> &[int]`, owner
+        // freed in the callee) is rejected by the stack-frame escape check with
+        // E0704 before the lifetime pass runs, so it cannot pin an E0901 verdict.
+        // Not claimed as a lifetime verdict; the matrix row records E0704.
+        ("escape_view_after_owner_freed", Want::Rej, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    free_buf(b)
+    return slice_sum(s)
+}"#),
+        // ---- cleanup: exactly once on every path ----
+        ("cleanup_early_return_after_free_is_fine", Want::Ok, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    if buf_len(b) == 4 {
+        free_buf(b)
+        return 0
+    }
+    free_buf(b)
+    return 1
+}"#),
+        ("cleanup_each_branch_frees_once_ok", Want::Ok, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    if buf_len(b) == 4 { free_buf(b) } else { free_buf(b) }
+    return 1
+}"#),
+        ("cleanup_borrow_used_on_early_exit_after_free", Want::Rej, r#"
+fn main() -> int {
+    let b = alloc_buf(4)
+    let s: &[int] = slice_from_buf(b, 4)
+    if buf_len(b) == 4 {
+        free_buf(b)
+        return slice_sum(s)
+    }
+    free_buf(b)
+    return 1
+}"#),
+    ]
+}
+
+#[test]
+fn p8_adversarial_battery_matches_the_semantic_matrix() {
+    let mut report = Vec::new();
+    let mut mismatches = Vec::new();
+    for (name, want, src) in p8_cases() {
+        let got = src_verdict(src);
+        let (actual, detail) = match &got {
+            Ok(()) => (Want::Ok, "accepted".to_string()),
+            Err(e) => {
+                let first = e.lines().next().unwrap_or("").chars().take(120).collect::<String>();
+                let is_lifetime = e.contains("E0901") && e.contains("lifetime");
+                (Want::Rej, format!("rejected {}: {first}", if is_lifetime {"E0901 lifetime"} else {"OTHER CODE"}))
+            }
+        };
+        report.push(format!("P8 {name}: want {want:?} got {actual:?} ({detail})"));
+        let ok = match want {
+            Want::Ok => got.is_ok(),
+            Want::Rej => got.as_ref().err().is_some_and(|e| e.contains("E0901") && e.contains("lifetime")),
+        };
+        if !ok { mismatches.push(format!("{name}: want {want:?}, got {detail}")); }
+    }
+    for line in &report { println!("{line}"); }
+    assert!(mismatches.is_empty(), "P8 verdicts wrong:\n{}", mismatches.join("\n"));
+}

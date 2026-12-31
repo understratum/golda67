@@ -262,6 +262,37 @@ impl Model<'_,'_> {
         }
         Ok(live)
     }
+    // D4: two view slots of one object that are live at the same program point,
+    // with at least one declared `&mut [T]` and ranges not proven disjoint, are
+    // rejected. Mutability comes from the slot's declared type, not from the
+    // descriptor (SliceFromBuf always sets writable). Owners and temporaries are
+    // not views and are skipped. Unknown bounds stay overlapping (fail-closed).
+    // Copies of one loan share a token and count once. Shared+shared coexist.
+    fn check_exclusive_loans(&self,state:&State,bits:&[u64],derived:Option<usize>)->Result<(),Diagnostic>{
+        let mut live=Vec::new();
+        for (id,v) in state.values.iter().enumerate().take(self.f.locals.len()){
+            if derived==Some(id)||!bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
+            let Some(d)=v.descriptor else {continue};
+            // Frontend operand snapshots sequence call arguments (ordinary calls may
+            // intentionally alias slice arguments; see slice_call_alias_tests). They
+            // are not user bindings, so they are not D4 loans. Call-argument aliasing
+            // stays N/A for D4 (source-level, A3).
+            // Inlined callee parameters/locals (`__inl_*`) are call-argument bindings: they
+            // are live only inside the inlined body, which finishes before the caller
+            // continues, and the callee cannot reach caller storage except through
+            // arguments (call-argument aliasing, N/A for D4, A3).
+            if self.f.locals[id].name=="__operand_snapshot"||self.f.locals[id].name.starts_with("__inl_"){continue}
+            let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
+            live.push((d,*mutable));
+        }
+        for i in 0..live.len(){for j in i+1..live.len(){
+            let ((a,ma),(b,mb))=(live[i],live[j]);
+            if a.token.is_some()&&a.token==b.token{continue}
+            if !(ma||mb){continue}
+            if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,"mutable and shared views of one object are live together or not proven disjoint"));}
+        }}
+        Ok(())
+    }
     fn frozen(&self,state:&State,live:Option<&[u64]>)->u128 {
         let Some(live)=live else{return 0;};let mut frozen=0;let mut places=0;
         for (word,&bits) in live.iter().enumerate(){let mut bits=bits;while bits!=0{let bit=bits.trailing_zeros() as usize;bits&=bits-1;let v=state.values[word*64+bit];frozen|=v.shared;places|=v.places;}}
@@ -448,6 +479,13 @@ impl Model<'_,'_> {
     fn transfer(&self,event:Option<Event<'_>>,state:&mut State,check:bool,plan_values:&mut Vec<Value>,live:Option<&[u64]>,work:&mut usize)->Result<(),Diagnostic>{
         let Some(event)=event else{return Ok(());};
         let frozen=if check{self.frozen(state,live)}else{0};
+        if check{if let Some(bits)=live{
+            // A slot used only as the source of a subslice in this node is a
+            // derivation, not an access: its later direct uses are checked at
+            // those nodes, where it is still live together with the view.
+            let derived=match &event {Event::Eval(SirExpr::StdCall {func:StdFn::SliceSubslice {..},args})=>match args.first(){Some(SirExpr::Var(s))=>Some(*s),_=>None},_=>None};
+            self.check_exclusive_loans(state,bits,derived)?;
+        }}
         match event {
             Event::Reenter=>{
                 state.values.fill(Value::default());state.memory.fill(Value::default());state.fields.fill(Value::default());state.pairs.fill(false);state.local_pairs.fill(false);state.pending_aggregate=None;state.heap.clear();state.heap_live=0;state.returned=false;state.live=0;
@@ -1417,7 +1455,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     let heap_budget=(64*1024*1024-bytes.unwrap())/blocks.len().max(1);
     let model=Model {allocation_pool,heap_budget,f,ids,owners,owner_fields,places,temps,cells,size,effects,layouts,strings,funcs,byte_layout,address_operands,precise_calls,stores,parts,field_count,field_types};
     let mut work=20_000_000usize;
-    let shared=nodes.iter().any(|n|matches!(n.event,Some(Event::Eval(SirExpr::StdCall {func:StdFn::SharedBorrow|StdFn::BytesAsStr,..}|SirExpr::Call {..}))))||f.locals.iter().any(|l|matches!(l.ty,Type::Ref(_)));
+    let shared=nodes.iter().any(|n|matches!(n.event,Some(Event::Eval(SirExpr::StdCall {func:StdFn::SharedBorrow|StdFn::BytesAsStr|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..},..}|SirExpr::Call {..}))))||f.locals.iter().any(|l|matches!(l.ty,Type::Ref(_)|Type::Slice {..}));
     let live=if shared {model.reference_liveness(nodes,&mut work,bytes.unwrap())?}else{Vec::new()};
     let mut initial=State {values:vec![Value::default();model.size],memory:vec![Value::default();model.cells],fields:vec![Value::default();model.field_count],pairs:vec![false;model.field_count],local_pairs:vec![false;f.locals.len()],pending_aggregate:None,returned:false,heap:HashMap::new(),heap_live:0,live:0,generations:1|model.places.iter().zip(&f.locals).filter(|(_,l)|!l.ty.is_linear()).fold(0,|all,(p,_)|all|*p),bytes:byte_initial};
     // Lowered ABI struct pointer components are Int parameters too. Caller
