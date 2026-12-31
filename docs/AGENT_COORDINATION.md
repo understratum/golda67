@@ -4067,3 +4067,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   включая comptime-fold путь; SIR-
   семантика узлов не меняется). Пины —
   по измеренной таблице probe.
+- 2026-12-29: A4 R1 СМЕРЖЕН #264
+  `2db018d` (head 3c0cd68, +347/-76,
+  5 файлов по зоне; coordinator diff
+  прочитан полностью, 801 строка; все
+  20 checks pass на exact head лично;
+  MERGEABLE/CLEAN на базе 1e7d416 —
+  мерж раньше A2, пакеты независимы,
+  таблицу A2 сверит coordinator при
+  срезе 1 A2). Три C2-фикса по probe:
+  кумулятивный total-ever кап HeapState
+  1,048,576 слов в reference/VM (был
+  только per-alloc, host OOM достижим
+  под fuel; free не возвращает, как
+  memory used_bytes); depth-гарды expr/
+  stmt 256 в trust и stmt в memory
+  (было: nesting-100k SIGABRT внутри
+  evaluate; ref/vm аборт только на Drop
+  SIR-дерева ast.rs — host-граница вне
+  зоны, записан честно); memory overflow
+  AllocBuf(i64::MAX) Invalid ->
+  ResourceLimit. C5 host-примитивы:
+  Unsupported во всех engine запинено,
+  расхождение arg-trap порядка — как
+  фактическое. Открыты #265 A2 срез 1
+  WIP и #263 A1 ledger.
