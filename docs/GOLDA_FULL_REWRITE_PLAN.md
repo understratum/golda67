@@ -342,6 +342,8 @@ Integrated project driver, связывание path/identity policy с откр
 large-input/stack-probing acceptance остаются открыты.
 Windows parity и самостоятельный Golda compiler/build driver ещё не завершены.
 
+**Статус R1: IN_PROGRESS, не done.** Acceptance ledger с матрицей exit-критериев и контрактов C1–C5: [GOLDA_R1_ACCEPTANCE.md](GOLDA_R1_ACCEPTANCE.md). Из 28 строк ни одна не закрыта полностью: 8 открыто (❌), 20 частично (◐). Actual Windows native — NOT_RUN.
+
 Это обязательный этап, а не предположение «раз язык есть, compiler уже соберётся».
 
 **Проверить и реализовать недостающее:**

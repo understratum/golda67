@@ -569,6 +569,7 @@ initialization/semantic/ABI proof. Full scans между optimizer phases пок
 | P7 Witness checker / capsules | Whole-function scalar capsules есть; witness checker и portable replay не реализованы |
 | P8 Collections / invalidation / lifetimes | Частично. Семантика D1–D7 принята ([SPEC §3.1b](SPEC.md)); source-level тесты grow/free/escape/alias/defer смержены (#258, #259, #260, #262); матрица [p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md) — построчные пины TBD. **Закрыт по gate §13 в скоупе волны с RM-исключением** (см. [матрицу](../benchmarks/p8_invalidation_fixtures.md)): remove — контракт D2 без операции в языке, remove-тест — обязательство пакета введения remove, не блокер P8 (решение coordinator от 2026-12-29). Ограничения: lifetime-disjoint fail-closed; aggregate/resource — E0114 |
 | P9 Memory/FP/machine execution coverage | Не закрыт; ARM/RV execution CI отсутствует |
+| R1 Host/runtime среда на Golda ([план](GOLDA_FULL_REWRITE_PLAN.md), [acceptance ledger](GOLDA_R1_ACCEPTANCE.md)) | IN_PROGRESS, не done: Linux increments 1–14 и этапы 1–4 реализованы; Windows native NOT_RUN; открыты C1–C5 (path/identity binding, large-input, Windows native, integrated driver, checked primitives) |
 | P10 Release/performance/coverage + migration gate | Заблокирован незавершёнными этапами выше |
 
 ## Следующий шаг по зависимостям плана
