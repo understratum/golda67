@@ -437,7 +437,14 @@ def cmd_native_gate(args):
             receipt["evidence_sha256"][name] = digest(path)
     (EVIDENCE / "native.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("R1 PARITY NATIVE", "PASS" if receipt["passed"] else "FAIL", json.dumps(checks))
-    if not receipt["passed"] and os.environ.get("GITHUB_ACTIONS") == "true":
+    if not receipt["passed"]:
+        # One annotation per broken case: the Actions log host is not always
+        # reachable from a review sandbox, but the annotations API is.
+        for item in receipt["failures"][:24]:
+            print(f"::error::R1_PARITY_CASE {item['id']}: {item['detail'][:200]}")
+        for name, value in checks.items():
+            if not value:
+                print(f"::error::R1_PARITY_CHECK {name} is false")
         print(error_annotation(process.returncode, process.stdout, process.stderr))
     return 0 if receipt["passed"] else 1
 
@@ -490,7 +497,10 @@ def cmd_process_gate(args):
     )
     (out / "native.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("WINDOWS PROCESS NATIVE", "PASS" if receipt["passed"] else "FAIL", json.dumps(checks))
-    if not receipt["passed"] and os.environ.get("GITHUB_ACTIONS") == "true":
+    if not receipt["passed"]:
+        for name, value in checks.items():
+            if not value:
+                print(f"::error::WINDOWS_PROCESS_CHECK {name} is false")
         print(error_annotation(process.returncode, process.stdout, process.stderr))
     return 0 if receipt["passed"] else 1
 

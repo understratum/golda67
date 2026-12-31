@@ -83,9 +83,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-process-native-evidence
+          # Per-case run directories are deliberately not uploaded: a case may
+          # legally create a name that the artifact uploader rejects (':' is an
+          # alternate-data-stream separator on NTFS and an ordinary byte on
+          # ext4). The observation JSON already carries the hex-encoded name and
+          # size of every file left behind, so nothing is lost.
           path: |
-            tmp_bench/windows_process/
-            tmp_bench/windows_parity/
+            tmp_bench/windows_process/*.json
+            tmp_bench/windows_process/*.log
+            tmp_bench/windows_process/images/*.exe
+            tmp_bench/windows_process/images/manifest.json
+            tmp_bench/windows_parity/*.json
+            tmp_bench/windows_parity/images/windows/*.exe
           if-no-files-found: warn
   parity-linux:
     # The Linux half of the same corpus, executed as ELF images on Linux. This
@@ -113,5 +122,6 @@ jobs:
         with:
           name: r1-parity-linux-observations
           path: |
-            tmp_bench/windows_parity/
+            tmp_bench/windows_parity/*.json
+            tmp_bench/windows_parity/images/linux/*.elf
           if-no-files-found: warn
