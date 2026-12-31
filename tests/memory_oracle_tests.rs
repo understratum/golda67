@@ -175,3 +175,98 @@ fn concrete_exit_does_not_silently_accept_leaked_linear_allocations(){
 
 #[path = "support/spawn.rs"]
 mod spawn;
+
+/// P8: TryResizeBuf reaches the concrete oracle as its named
+/// Unsupported intrinsic (no silent resize fabricating a new
+/// generation, no stale view kept alive) -- exact text subset.
+#[test]
+fn p8_try_resize_buf_unsupported_text() {
+ let q = p(vec![Type::OwnedBuf, Type::Slice { elem: Box::new(word()), mutable: true }], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(3)])),
+  bind(1, c(StdFn::SliceFromBuf, vec![v(0), i(3)])),
+  bind(0, c(StdFn::TryResizeBuf, vec![v(0), i(6)])),
+  ret(v(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::Unsupported(t)) => {
+   assert!(t.contains("TryResizeBuf"), "resize text: {t}");
+   assert!(t.contains("intrinsic TryResizeBuf"), "resize text: {t}");
+  }
+  other => panic!("expected Unsupported(TryResizeBuf), got {other:?}"),
+ }
+}
+
+/// P8: subslice-only use-after-free is Invalid(retired) in the
+/// concrete oracle -- the text counterpart of the reference/VM
+/// Type pins in evaluator_semantics (p8_uaf_subslice_only).
+#[test]
+fn p8_uaf_subslice_only_retired() {
+ let q = p(vec![Type::OwnedBuf, Type::Slice { elem: Box::new(word()), mutable: true }, Type::Slice { elem: Box::new(word()), mutable: true }], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(3)])),
+  bind(1, c(StdFn::SliceFromBuf, vec![v(0), i(3)])),
+  e(c(StdFn::FreeBuf, vec![v(0)])),
+  bind(2, c(StdFn::SliceSubslice { elem_size: 8 }, vec![v(1), i(1), i(3)])),
+  ret(v(2)),
+ ]);
+ invalid(&q, "retired");
+}
+
+/// R1/C2: alloc extent overflow is the ResourceLimit class (was
+/// Invalid("allocation extent overflow")) -- aligns with
+/// reference/VM EvalError::ResourceLimit for AllocBuf(i64::MAX).
+#[test]
+fn r1_alloc_extent_overflow_is_resource_limit() {
+ let q = p(vec![Type::OwnedBuf], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(i64::MAX)])),
+  ret(i(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}
+
+/// R1/C2: cumulative bytes are total-ever (freeing does not
+/// refund -- mirrors reference HeapState R1 cap): second 600k
+/// alloc after freeing the first still trips the 8MiB budget.
+#[test]
+fn r1_cumulative_budget_no_refund() {
+ let q = p(vec![Type::OwnedBuf, Type::OwnedBuf], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(600_000)])),
+  e(c(StdFn::FreeBuf, vec![v(0)])),
+  bind(1, c(StdFn::AllocBuf, vec![i(600_000)])),
+  ret(i(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}
+
+/// R1/C5: a host primitive the concrete oracle does not model
+/// is its named Unsupported intrinsic, never a fabricated
+/// value (spot text; full matrix in evaluator_semantics_tests).
+#[test]
+fn r1_host_getpid_unsupported_text() {
+ let q = p(vec![word()], vec![ret(c(StdFn::GetPid, vec![]))]);
+ match run(&q) {
+  Err(OracleError::Unsupported(t)) => assert!(t.contains("intrinsic GetPid"), "host text: {t}"),
+  other => panic!("expected Unsupported(GetPid), got {other:?}"),
+ }
+}
+
+/// R1/C2: deep statement nesting is ResourceLimit (was:
+/// unbounded body() recursion -- 100k-deep nesting aborted
+/// the host process with SIGABRT in the probe).
+#[test]
+fn r1_deep_block_is_resource_limit() {
+ let mut body = vec![ret(i(42))];
+ for _ in 0..300 {
+  body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: Vec::new() }];
+ }
+ let q = p(vec![word()], body);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}

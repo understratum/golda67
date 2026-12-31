@@ -174,7 +174,7 @@ fn eval_func(
             slots[*pslot] = InterpVal::Scalar(aval);
         }
 
-        match eval_stmts(&func.body, &mut slots, func_map, strings, stdout, steps) {
+        match eval_stmts(&func.body, &mut slots, func_map, strings, stdout, steps, 0) {
             Flow::Next => break Ok(0),
             Flow::Return(v) | Flow::Exit(v) => break Ok(v),
             Flow::TailSelf(next_args) => {
@@ -194,7 +194,14 @@ fn eval_stmts(
     strings: &[String],
     stdout: &mut String,
     steps: &mut usize,
+    depth: usize,
 ) -> Flow {
+    // R1/C2: statement-nesting guard. Was: unbounded recursion
+    // -- a 100k-deep nested If aborted the host process
+    // (stack overflow) instead of returning ResourceLimit.
+    if depth >= 256 {
+        return Flow::Error(EvalError::ResourceLimit);
+    }
     for st in stmts {
         if *steps == 0 {
             return Flow::Return(0);
@@ -346,7 +353,7 @@ fn eval_stmts(
             } => {
                 let c = (match eval_expr(cond, slots, func_map, strings, stdout, steps) { Ok(v) => v, Err(e) => return Flow::Error(e) });
                 let branch = if c != 0 { then_body } else { else_body };
-                let f = eval_stmts(branch, slots, func_map, strings, stdout, steps);
+                let f = eval_stmts(branch, slots, func_map, strings, stdout, steps, depth + 1);
                 if !matches!(f, Flow::Next) {
                     return f;
                 }
@@ -361,7 +368,7 @@ fn eval_stmts(
                 for (vals, cb) in cases {
                     if vals.contains(&sv) {
                         matched = true;
-                        let f = eval_stmts(cb, slots, func_map, strings, stdout, steps);
+                        let f = eval_stmts(cb, slots, func_map, strings, stdout, steps, depth + 1);
                         if !matches!(f, Flow::Next) {
                             return f;
                         }
@@ -369,7 +376,7 @@ fn eval_stmts(
                     }
                 }
                 if !matched {
-                    let f = eval_stmts(default_body, slots, func_map, strings, stdout, steps);
+                    let f = eval_stmts(default_body, slots, func_map, strings, stdout, steps, depth + 1);
                     if !matches!(f, Flow::Next) {
                         return f;
                     }
@@ -394,7 +401,7 @@ fn eval_stmts(
                         break;
                     }
                     slots[*iter_slot] = InterpVal::Scalar(cur);
-                    match eval_stmts(body, slots, func_map, strings, stdout, steps) {
+                    match eval_stmts(body, slots, func_map, strings, stdout, steps, depth + 1) {
                         Flow::Next | Flow::Continue => {}
                         Flow::Break => break,
                         other => return other,
@@ -410,7 +417,7 @@ fn eval_stmts(
                 if c == 0 {
                     break;
                 }
-                match eval_stmts(body, slots, func_map, strings, stdout, steps) {
+                match eval_stmts(body, slots, func_map, strings, stdout, steps, depth + 1) {
                     Flow::Next | Flow::Continue => {}
                     Flow::Break => break,
                     other => return other,
@@ -427,7 +434,7 @@ fn eval_stmts(
                         let Some(b) = blocks.get(cur_bb) else {
                             break;
                         };
-                        match eval_stmts(&b.stmts, slots, func_map, strings, stdout, steps) {
+                        match eval_stmts(&b.stmts, slots, func_map, strings, stdout, steps, depth) {
                             Flow::Next => {}
                             Flow::Break => break,
                             other => return other,
@@ -457,6 +464,7 @@ fn eval_stmts(
     Flow::Next
 }
 
+
 pub(crate) fn eval_expr(
     e: &SirExpr,
     slots: &mut [InterpVal],
@@ -465,6 +473,23 @@ pub(crate) fn eval_expr(
     stdout: &mut String,
     steps: &mut usize,
 ) -> Result<i64, EvalError> {
+    eval_expr_at(e, slots, func_map, strings, stdout, steps, 0)
+}
+
+pub(crate) fn eval_expr_at(
+    e: &SirExpr,
+    slots: &mut [InterpVal],
+    func_map: &HashMap<&str, &SirFunc>,
+    strings: &[String],
+    stdout: &mut String,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<i64, EvalError> {
+    // R1/C2: expression-nesting guard (was unbounded recursion:
+    // 100k-deep nesting aborted the host process).
+    if depth >= 256 {
+        return Err(EvalError::ResourceLimit);
+    }
     Ok(match e {
         SirExpr::Int(v) => *v,
         SirExpr::FloatBits(b) => *b as i64,
@@ -475,7 +500,7 @@ pub(crate) fn eval_expr(
             InterpVal::Array(a) => a.first().copied().unwrap_or(0),
         },
         SirExpr::Index { base_slot, idx, .. } => {
-            let i = eval_expr(idx, slots, func_map, strings, stdout, steps)?;
+            let i = eval_expr_at(idx, slots, func_map, strings, stdout, steps, depth + 1)?;
             match &slots[*base_slot] {
                 InterpVal::Array(a) if i >= 0 && (i as usize) < a.len() => a[i as usize],
                 InterpVal::Array(_) => return Err(EvalError::Bounds),
@@ -490,7 +515,7 @@ pub(crate) fn eval_expr(
         } => {
             // Lazy (evaluator slice 1, audit finding 2): the fallback
             // evaluates only on a miss, matching reference/memory/VM.
-            let i = eval_expr(idx, slots, func_map, strings, stdout, steps)?;
+            let i = eval_expr_at(idx, slots, func_map, strings, stdout, steps, depth + 1)?;
             let hit = match &slots[*base_slot] {
                 InterpVal::Array(a) if i >= 0 && (i as usize) < *len && (i as usize) < a.len() => {
                     Some(a[i as usize])
@@ -499,7 +524,7 @@ pub(crate) fn eval_expr(
             };
             match hit {
                 Some(v) => v,
-                None => eval_expr(fallback, slots, func_map, strings, stdout, steps)?,
+                None => eval_expr_at(fallback, slots, func_map, strings, stdout, steps, depth + 1)?,
             }
         }
         SirExpr::FieldLoad {
@@ -510,7 +535,7 @@ pub(crate) fn eval_expr(
             InterpVal::Scalar(v) => *v,
         },
         SirExpr::Unary { op, expr: a } => {
-            let v = eval_expr(a, slots, func_map, strings, stdout, steps)?;
+            let v = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
             match op {
                 UnaryOp::Neg => v.wrapping_neg(),
                 UnaryOp::Not => i64::from(v == 0),
@@ -518,55 +543,55 @@ pub(crate) fn eval_expr(
             }
         }
         SirExpr::Popcnt(a) => {
-            i64::from((eval_expr(a, slots, func_map, strings, stdout, steps)? as u64).count_ones())
+            i64::from((eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64).count_ones())
         }
         SirExpr::Tzcnt(a) => i64::from(
-            (eval_expr(a, slots, func_map, strings, stdout, steps)? as u64).trailing_zeros(),
+            (eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64).trailing_zeros(),
         ),
         SirExpr::Lzcnt(a) => {
-            i64::from((eval_expr(a, slots, func_map, strings, stdout, steps)? as u64).leading_zeros())
+            i64::from((eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64).leading_zeros())
         }
         SirExpr::Bswap(a) => {
-            (eval_expr(a, slots, func_map, strings, stdout, steps)? as u64).swap_bytes() as i64
+            (eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64).swap_bytes() as i64
         }
         SirExpr::Blsr(a) => {
-            let v = eval_expr(a, slots, func_map, strings, stdout, steps)?;
+            let v = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
             v & v.wrapping_sub(1)
         }
         SirExpr::Blsi(a) => {
-            let v = eval_expr(a, slots, func_map, strings, stdout, steps)?;
+            let v = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
             v & v.wrapping_neg()
         }
         SirExpr::AndNot(a, b) => {
-            let av = eval_expr(a, slots, func_map, strings, stdout, steps)?;
-            let bv = eval_expr(b, slots, func_map, strings, stdout, steps)?;
+            let av = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let bv = eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)?;
             (!av) & bv
         }
         SirExpr::Rotl(a, b) => {
-            let av = eval_expr(a, slots, func_map, strings, stdout, steps)? as u64;
-            let bv = eval_expr(b, slots, func_map, strings, stdout, steps)? as u32;
+            let av = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64;
+            let bv = eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)? as u32;
             av.rotate_left(bv & 63) as i64
         }
         SirExpr::Rotr(a, b) => {
-            let av = eval_expr(a, slots, func_map, strings, stdout, steps)? as u64;
-            let bv = eval_expr(b, slots, func_map, strings, stdout, steps)? as u32;
+            let av = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64;
+            let bv = eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)? as u32;
             av.rotate_right(bv & 63) as i64
         }
-        SirExpr::Abs(a) => eval_expr(a, slots, func_map, strings, stdout, steps)?.wrapping_abs(),
+        SirExpr::Abs(a) => eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?.wrapping_abs(),
         SirExpr::Min(a, b) => {
-            let av = eval_expr(a, slots, func_map, strings, stdout, steps)?;
-            let bv = eval_expr(b, slots, func_map, strings, stdout, steps)?;
+            let av = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let bv = eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)?;
             av.min(bv)
         }
         SirExpr::Max(a, b) => {
-            let av = eval_expr(a, slots, func_map, strings, stdout, steps)?;
-            let bv = eval_expr(b, slots, func_map, strings, stdout, steps)?;
+            let av = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let bv = eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)?;
             av.max(bv)
         }
         SirExpr::Clamp(x, lo, hi) => {
-            let xv = eval_expr(x, slots, func_map, strings, stdout, steps)?;
-            let lv = eval_expr(lo, slots, func_map, strings, stdout, steps)?;
-            let hv = eval_expr(hi, slots, func_map, strings, stdout, steps)?;
+            let xv = eval_expr_at(x, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let lv = eval_expr_at(lo, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let hv = eval_expr_at(hi, slots, func_map, strings, stdout, steps, depth + 1)?;
             xv.max(lv).min(hv)
         }
         SirExpr::Lea {
@@ -576,10 +601,10 @@ pub(crate) fn eval_expr(
             disp,
         } => {
             let bv = match base.as_ref() {
-                Some(b) => eval_expr(b, slots, func_map, strings, stdout, steps)?,
+                Some(b) => eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)?,
                 None => 0,
             };
-            let iv = eval_expr(index, slots, func_map, strings, stdout, steps)?;
+            let iv = eval_expr_at(index, slots, func_map, strings, stdout, steps, depth + 1)?;
             bv.wrapping_add(iv.wrapping_mul(i64::from(*scale)))
                 .wrapping_add(i64::from(*disp))
         }
@@ -590,11 +615,11 @@ pub(crate) fn eval_expr(
         } => {
             // Lazy (evaluator slice 1, audit finding 2): only the chosen
             // arm evaluates; an untaken trapping arm is not executed.
-            let c = eval_expr(cond, slots, func_map, strings, stdout, steps)?;
+            let c = eval_expr_at(cond, slots, func_map, strings, stdout, steps, depth + 1)?;
             if c != 0 {
-                eval_expr(then_val, slots, func_map, strings, stdout, steps)?
+                eval_expr_at(then_val, slots, func_map, strings, stdout, steps, depth + 1)?
             } else {
-                eval_expr(else_val, slots, func_map, strings, stdout, steps)?
+                eval_expr_at(else_val, slots, func_map, strings, stdout, steps, depth + 1)?
             }
         }
         SirExpr::ClosedFormLinearSum {
@@ -603,8 +628,8 @@ pub(crate) fn eval_expr(
             coeff_a,
             coeff_b,
         } => {
-            let s = eval_expr(start, slots, func_map, strings, stdout, steps)?;
-            let e = eval_expr(end, slots, func_map, strings, stdout, steps)?;
+            let s = eval_expr_at(start, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let e = eval_expr_at(end, slots, func_map, strings, stdout, steps, depth + 1)?;
             if e <= s {
                 0
             } else {
@@ -614,7 +639,7 @@ pub(crate) fn eval_expr(
             }
         }
         SirExpr::ClosedFormSquareSum { end } => {
-            let e = eval_expr(end, slots, func_map, strings, stdout, steps)?;
+            let e = eval_expr_at(end, slots, func_map, strings, stdout, steps, depth + 1)?;
             if e <= 1 {
                 0
             } else {
@@ -623,7 +648,7 @@ pub(crate) fn eval_expr(
             }
         }
         SirExpr::ClosedFormXorZeroToN { end } => {
-            let e = eval_expr(end, slots, func_map, strings, stdout, steps)?;
+            let e = eval_expr_at(end, slots, func_map, strings, stdout, steps, depth + 1)?;
             if e <= 0 {
                 0
             } else {
@@ -639,8 +664,8 @@ pub(crate) fn eval_expr(
         SirExpr::RuntimeDivMagic {
             dividend, divisor, ..
         } => {
-            let n = eval_expr(dividend, slots, func_map, strings, stdout, steps)?;
-            let d = eval_expr(divisor, slots, func_map, strings, stdout, steps)?;
+            let n = eval_expr_at(dividend, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let d = eval_expr_at(divisor, slots, func_map, strings, stdout, steps, depth + 1)?;
             // Deliberate totalization, mirrored by reference_eval and
             // pinned by its parity grid: RuntimeDivMagic is the proven
             // magic-encoding node, not the Div operator (slice 1 item 2
@@ -648,8 +673,8 @@ pub(crate) fn eval_expr(
             if d != 0 { n.wrapping_div(d) } else { 0 }
         }
         SirExpr::FloatBin { op, lhs, rhs, .. } => {
-            let lf = f64::from_bits(eval_expr(lhs, slots, func_map, strings, stdout, steps)? as u64);
-            let rf = f64::from_bits(eval_expr(rhs, slots, func_map, strings, stdout, steps)? as u64);
+            let lf = f64::from_bits(eval_expr_at(lhs, slots, func_map, strings, stdout, steps, depth + 1)? as u64);
+            let rf = f64::from_bits(eval_expr_at(rhs, slots, func_map, strings, stdout, steps, depth + 1)? as u64);
             match op {
                 BinOp::Add => (lf + rf).to_bits() as i64,
                 BinOp::Sub => (lf - rf).to_bits() as i64,
@@ -665,30 +690,30 @@ pub(crate) fn eval_expr(
             }
         }
         SirExpr::Fma { a, b, c } => {
-            let af = f64::from_bits(eval_expr(a, slots, func_map, strings, stdout, steps)? as u64);
-            let bf = f64::from_bits(eval_expr(b, slots, func_map, strings, stdout, steps)? as u64);
-            let cf = f64::from_bits(eval_expr(c, slots, func_map, strings, stdout, steps)? as u64);
+            let af = f64::from_bits(eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)? as u64);
+            let bf = f64::from_bits(eval_expr_at(b, slots, func_map, strings, stdout, steps, depth + 1)? as u64);
+            let cf = f64::from_bits(eval_expr_at(c, slots, func_map, strings, stdout, steps, depth + 1)? as u64);
             af.mul_add(bf, cf).to_bits() as i64
         }
         SirExpr::Binary { op, lhs, rhs, .. } => {
             if *op == BinOp::And {
-                let lv = eval_expr(lhs, slots, func_map, strings, stdout, steps)?;
+                let lv = eval_expr_at(lhs, slots, func_map, strings, stdout, steps, depth + 1)?;
                 if lv == 0 {
                     return Ok(0);
                 }
-                let rv = eval_expr(rhs, slots, func_map, strings, stdout, steps)?;
+                let rv = eval_expr_at(rhs, slots, func_map, strings, stdout, steps, depth + 1)?;
                 return Ok(i64::from(rv != 0));
             }
             if *op == BinOp::Or {
-                let lv = eval_expr(lhs, slots, func_map, strings, stdout, steps)?;
+                let lv = eval_expr_at(lhs, slots, func_map, strings, stdout, steps, depth + 1)?;
                 if lv != 0 {
                     return Ok(1);
                 }
-                let rv = eval_expr(rhs, slots, func_map, strings, stdout, steps)?;
+                let rv = eval_expr_at(rhs, slots, func_map, strings, stdout, steps, depth + 1)?;
                 return Ok(i64::from(rv != 0));
             }
-            let lv = eval_expr(lhs, slots, func_map, strings, stdout, steps)?;
-            let rv = eval_expr(rhs, slots, func_map, strings, stdout, steps)?;
+            let lv = eval_expr_at(lhs, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let rv = eval_expr_at(rhs, slots, func_map, strings, stdout, steps, depth + 1)?;
             match op {
                 BinOp::Add => lv.wrapping_add(rv),
                 BinOp::Sub => lv.wrapping_sub(rv),
@@ -729,7 +754,7 @@ pub(crate) fn eval_expr(
             let mut arg_vals = Vec::with_capacity(args.len());
             let mut sync_backs: Vec<(usize, usize)> = Vec::new();
             for a in args {
-                let v = eval_expr(a, slots, func_map, strings, stdout, steps)?;
+                let v = eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?;
                 if let SirExpr::StdCall {
                     func: StdFn::SliceFromArray | StdFn::SretBorrow,
                     args: sargs,
@@ -759,7 +784,7 @@ pub(crate) fn eval_expr(
                 if let Some(SirExpr::ArrayLit { elems, .. }) = args.first() {
                     let mut vals = Vec::with_capacity(elems.len());
                     for el in elems {
-                        vals.push(eval_expr(el, slots, func_map, strings, stdout, steps)?);
+                        vals.push(eval_expr_at(el, slots, func_map, strings, stdout, steps, depth + 1)?);
                     }
                     return Ok(alloc_interp_slice_heap(vals));
                 }
@@ -783,10 +808,10 @@ pub(crate) fn eval_expr(
                 return Err(EvalError::Arity);
             }
             if matches!(func, StdFn::DivOr | StdFn::ModOr) {
-                let a = eval_expr(&args[0], slots, func_map, strings, stdout, steps)?;
-                let b = eval_expr(&args[1], slots, func_map, strings, stdout, steps)?;
+                let a = eval_expr_at(&args[0], slots, func_map, strings, stdout, steps, depth + 1)?;
+                let b = eval_expr_at(&args[1], slots, func_map, strings, stdout, steps, depth + 1)?;
                 if b == 0 || (a == i64::MIN && b == -1) {
-                    return Ok(eval_expr(&args[2], slots, func_map, strings, stdout, steps)?);
+                    return Ok(eval_expr_at(&args[2], slots, func_map, strings, stdout, steps, depth + 1)?);
                 }
                 return Ok(if *func == StdFn::DivOr { a / b } else { a % b });
             }
@@ -803,7 +828,7 @@ pub(crate) fn eval_expr(
                         StdFn::ArrayMax => return Ok(elems.iter().copied().max().unwrap_or(0)),
                         StdFn::EytzingerSearch => {
                             let target = match args.get(1) {
-                                Some(e) => eval_expr(e, slots, func_map, strings, stdout, steps)?,
+                                Some(e) => eval_expr_at(e, slots, func_map, strings, stdout, steps, depth + 1)?,
                                 None => 0,
                             };
                             let mut k = 1usize;
@@ -823,7 +848,7 @@ pub(crate) fn eval_expr(
             }
             let mut av = Vec::with_capacity(args.len());
             for a in args {
-                av.push(eval_expr(a, slots, func_map, strings, stdout, steps)?);
+                av.push(eval_expr_at(a, slots, func_map, strings, stdout, steps, depth + 1)?);
             }
             match func {
                 StdFn::SretStore {field}=>{
@@ -1120,9 +1145,9 @@ pub(crate) fn eval_expr(
             op,
             body_expr,
         } => {
-            let s = eval_expr(start, slots, func_map, strings, stdout, steps)?;
-            let e = eval_expr(end, slots, func_map, strings, stdout, steps)?;
-            let mut acc = eval_expr(init, slots, func_map, strings, stdout, steps)?;
+            let s = eval_expr_at(start, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let e = eval_expr_at(end, slots, func_map, strings, stdout, steps, depth + 1)?;
+            let mut acc = eval_expr_at(init, slots, func_map, strings, stdout, steps, depth + 1)?;
             if e.saturating_sub(s) > 100_000 {
                 *steps = 0;
                 return Ok(acc);
@@ -1133,7 +1158,7 @@ pub(crate) fn eval_expr(
                 }
                 *steps -= 1;
                 slots[*iter_slot] = InterpVal::Scalar(iv);
-                let val = eval_expr(body_expr, slots, func_map, strings, stdout, steps)?;
+                let val = eval_expr_at(body_expr, slots, func_map, strings, stdout, steps, depth + 1)?;
                 acc = match op {
                     crate::ast::ReduceOp::Add => acc.wrapping_add(val),
                     crate::ast::ReduceOp::Mul => acc.wrapping_mul(val),

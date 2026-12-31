@@ -211,9 +211,13 @@ enum X {
     V(i64),
     E(EvalError),
     U,
+    /// R1/C2: explicit resource-limit class (reference/VM
+    /// EvalError::ResourceLimit; memory OracleError::ResourceLimit;
+    /// trust error Some(ResourceLimit)).
+    RL,
 }
 use EvalError::{Bounds, Overflow, Unsupported, ZeroDivisor};
-use X::{E, U, V};
+use X::{E, RL, U, V};
 
 fn check_row(label: &str, p: &CompiledProgram, t: X, r: X, m: X, v: X) {
     let out = golda::trust::eval_sir_program(p, 1_000_000);
@@ -224,12 +228,14 @@ fn check_row(label: &str, p: &CompiledProgram, t: X, r: X, m: X, v: X) {
         }
         E(e) => assert_eq!(out.error, Some(e), "{label}: trust error"),
         U => assert_eq!(out.error, Some(Unsupported), "{label}: trust unsupported"),
+        RL => assert_eq!(out.error, Some(EvalError::ResourceLimit), "{label}: trust resource limit"),
     }
     let rr = reference_eval::evaluate(p, "main", &[], &mut 1_000_000);
     match r {
         V(x) => assert_eq!(rr, Ok(RefValue::Int(x)), "{label}: reference"),
         E(e) => assert_eq!(rr, Err(e), "{label}: reference"),
         U => assert_eq!(rr, Err(Unsupported), "{label}: reference unsupported"),
+        RL => assert_eq!(rr, Err(EvalError::ResourceLimit), "{label}: reference resource limit"),
     }
     let mm = golda::memory_oracle::execute(p, &[], golda::memory_oracle::Limits::default());
     match m {
@@ -242,6 +248,10 @@ fn check_row(label: &str, p: &CompiledProgram, t: X, r: X, m: X, v: X) {
             matches!(mm, Err(golda::memory_oracle::OracleError::Unsupported(_))),
             "{label}: memory unsupported, got {mm:?}"
         ),
+        RL => assert!(
+            matches!(mm, Err(golda::memory_oracle::OracleError::ResourceLimit)),
+            "{label}: memory resource limit, got {mm:?}"
+        ),
     }
     let prep = PreparedProgram::new(p);
     let vv = prep.and_then(|pp| pp.execute("main", &[], &mut 1_000_000, &mut Scratch::default()));
@@ -249,6 +259,7 @@ fn check_row(label: &str, p: &CompiledProgram, t: X, r: X, m: X, v: X) {
         V(x) => assert_eq!(vv, Ok(RefValue::Int(x)), "{label}: vm"),
         E(e) => assert_eq!(vv, Err(e), "{label}: vm"),
         U => assert_eq!(vv, Err(Unsupported), "{label}: vm unsupported"),
+        RL => assert_eq!(vv, Err(EvalError::ResourceLimit), "{label}: vm resource limit"),
     }
 }
 
@@ -405,6 +416,33 @@ fn parity_matrix() {
         U, E(Bounds), E(Bounds), E(Bounds),
     );
 
+    // P8: valid free-after-last-use control (the probe's c2) -- every
+    // value engine returns the stored word (trust is Shape-B
+    // Unsupported: no buffer heap model).
+    check_row(
+        "p8_free_after_last_use_ok",
+        &slice_b_prog(vec![
+            slice_set(var(1), int(0), int(42)),
+            let_stmt(2, slice_get(var(1), int(0))),
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(42), V(42), V(42),
+    );
+    // P8: use-after-free of a plain VALUE after its owner freed --
+    // the value still propagates everywhere (no heap deref), so
+    // the result is the stored word. Documents: invalidation is
+    // at heap accesses, not a provenance poison on values.
+    check_row(
+        "p8_plain_value_after_free_ok",
+        &slice_b_prog(vec![
+            slice_set(var(1), int(0), int(42)),
+            let_stmt(2, slice_get(var(1), int(0))),
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(42), V(42), V(42),
+    );
     // Item 4: StrByteAt total -1 (literal base: all engines; var base:
     // trust+memory only -- reference/VM Unsupported, distinguishable).
     check_row("strbyte_literal_ok", &strbyte_prog(1, false), V(98), V(98), V(98), V(98));
@@ -412,6 +450,36 @@ fn parity_matrix() {
     check_row("strbyte_literal_neg", &strbyte_prog(-1, false), V(-1), V(-1), V(-1), V(-1));
     check_row("strbyte_var_ok", &strbyte_prog(1, true), V(98), U, V(98), U);
     check_row("strbyte_var_oob", &strbyte_prog(9, true), V(-1), U, V(-1), U);
+}
+
+/// P8: prologue where the owner is freed BEFORE the tail runs
+/// (use-after-free matrix); the tail dereferences/sub-slices the
+/// dangling view or misuses the heap handle.
+fn slice_b_freed_prog(tail: Vec<SirStmt>) -> CompiledProgram {
+    let mut body = vec![
+        let_stmt(0, SirExpr::StdCall { func: StdFn::AllocBuf, args: vec![int(3)] }),
+        let_stmt(
+            1,
+            SirExpr::StdCall { func: StdFn::SliceFromBuf, args: vec![var(0), int(3)] },
+        ),
+        slice_set(var(1), int(0), int(42)),
+        SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+    ];
+    body.extend(tail);
+    prog(
+        vec![func(
+            "main",
+            vec![
+                LocalSlot { name: "b".to_string(), ty: Type::OwnedBuf, qword_count: 1 },
+                local_slice("s"),
+                local_int("r"),
+                local_int("q"),
+                local_int("z"),
+            ],
+            body,
+        )],
+        Vec::new(),
+    )
 }
 
 /// Item 3: ForRange `end` is evaluated exactly once (after start,
@@ -669,4 +737,321 @@ fn overflow_intrinsic_parity() {
     assert_eq!(out.error, None, "overflow effect shape: trust error");
     assert_eq!(out.return_code, 0, "overflow effect shape result");
     assert_eq!(out.stdout, "5\n0\n", "operands evaluated exactly once, in order");
+}
+
+/// P8 defense-in-depth matrix: raw SIR with an invalidated heap
+/// view (owner freed / double-free / wrong-kind free / use after
+/// free of the owner itself) must produce an explicit error in
+/// every engine -- no panic, no silent success carrying a stale
+/// value, no UB read. Was (pre-P8 probe): SliceSubslice on a
+/// freed view returned Ok(sub-view) in reference/VM (fabricated
+/// from a dead owner) -- now Type in both, matching memory's
+/// retired-generation rejection. SliceLen on a freed view stays
+/// Ok(3) in reference/VM/memory (metadata read, no deref --
+/// reference arm matches Value::Slice len without a heap check;
+/// was->now unchanged, pinned as actual). TryResizeBuf stays
+/// Unsupported in all value engines (memory names it
+/// "intrinsic TryResizeBuf" -- class asserted here,
+/// exact text pinned in memory_oracle_tests).
+#[test]
+fn p8_use_after_free_stays_explicit() {
+    // Every row: trust is Shape-B Unsupported (no buffer model);
+    // memory Invalid is the E arm (class assertion; exact texts
+    // pinned in memory_oracle_tests); reference/VM raise Type on
+    // the dead heap entry. check_row runs each engine once; a
+    // panic in any engine would fail the test (no catch_unwind
+    // needed -- the row simply does not complete).
+    let ty = || E(EvalError::Type);
+    let subslice = |slot: usize| {
+        let_stmt(
+            slot,
+            SirExpr::StdCall {
+                func: StdFn::SliceSubslice { elem_size: 8 },
+                args: vec![var(1), int(1), int(3)],
+            },
+        )
+    };
+    // SliceGet on freed owner.
+    check_row(
+        "p8_uaf_slice_get",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, slice_get(var(1), int(0))),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceSet on freed owner.
+    check_row(
+        "p8_uaf_slice_set",
+        &slice_b_freed_prog(vec![
+            slice_set(var(1), int(0), int(43)),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Subslice then deref at a valid relative index.
+    check_row(
+        "p8_uaf_subslice_get",
+        &slice_b_freed_prog(vec![
+            subslice(5),
+            let_stmt(2, slice_get(var(5), int(0))),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Subslice ONLY (no deref) -- THE P8 FIX SHAPE: pre-fix this
+    // returned Ok(Int(0)) silently in reference/VM.
+    check_row(
+        "p8_uaf_subslice_only",
+        &slice_b_freed_prog(vec![
+            subslice(3),
+            ret_stmt(var(3)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceFromBuf on the freed owner (no deref).
+    check_row(
+        "p8_uaf_frombuf",
+        &slice_b_freed_prog(vec![
+            let_stmt(3, SirExpr::StdCall { func: StdFn::SliceFromBuf, args: vec![var(0), int(3)] }),
+            ret_stmt(var(3)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Double-free of the owner.
+    check_row(
+        "p8_double_free",
+        &slice_b_freed_prog(vec![
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+            ret_stmt(int(0)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufRead after free: the fallback (77) must NOT be returned --
+    // invalidation precedes the bounds fallback (memory: retired
+    // generation; ref/vm: Type on the dead entry -- read_word
+    // checks liveness before the OOB arm).
+    check_row(
+        "p8_uaf_buf_read",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufRead, args: vec![var(0), int(0), int(77)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufWrite after free.
+    check_row(
+        "p8_uaf_buf_write",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufWrite, args: vec![var(0), int(0), int(43)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // BufLen after free.
+    check_row(
+        "p8_uaf_buf_len",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::BufLen, args: vec![var(0)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // Wrong-kind free of the (already freed) owner slot: explicit
+    // error everywhere (DmaFree on a Buffer-kind entry).
+    check_row(
+        "p8_wrong_kind_free",
+        &slice_b_freed_prog(vec![
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::DmaFree, args: vec![var(0)] }),
+            ret_stmt(int(0)),
+        ]),
+        U, ty(), E(EvalError::Type), ty(),
+    );
+    // SliceLen on a freed view: metadata only, no deref -- stays
+    // Ok(3) in all value engines (was->now: unchanged by the P8
+    // subslice fix; pinned as actual; memory agrees).
+    check_row(
+        "p8_uaf_slice_len_metadata",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::SliceLen, args: vec![var(1)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, V(3), V(3), V(3),
+    );
+    // TryResizeBuf: Unsupported in all four engines (memory names
+    // it "intrinsic TryResizeBuf" -- class asserted
+    // here; exact text pinned in memory_oracle_tests). No engine
+    // fabricates a resized buffer or silently keeps the old view.
+    check_row(
+        "p8_resize_unsupported_everywhere",
+        &slice_b_freed_prog(vec![
+            let_stmt(2, SirExpr::StdCall { func: StdFn::TryResizeBuf, args: vec![var(0), int(6)] }),
+            ret_stmt(var(2)),
+        ]),
+        U, U, U, U,
+    );
+}
+
+/// R1 (C5 oracle side + C2 limits): host primitives and
+/// large-input/limit shapes have an explicit outcome in every
+/// engine -- value, or the A2 error class -- never a panic, a
+/// silent success, or an OOB fallback after invalidation.
+/// A2 class map (was->now where R1 changed behavior):
+/// - host prims (GetPid/FileExists/FileSize/ClockNs/Host*):
+///   Unsupported in all four engines (memory names the
+///   intrinsic). Arg traps inside an unsupported call differ
+///   by engine (pinned actual): reference/VM short-circuit to
+///   Unsupported without evaluating args; trust evaluates via
+///   its delegate (ZeroDivisor surfaces); memory evaluates
+///   args onto its stack first (Invalid surfaces).
+/// - AllocBuf negative: Type (ref/vm) / Invalid (mem) -- the
+///   established Type<->Invalid pair. Per-alloc cap 1M words
+///   (ref/vm) vs memory bytes model: the window
+///   (1M, 1Mi] words is ResourceLimit in ref/vm, Ok in memory
+///   -- pinned actual. Cumulative total-ever cap 1,048,576
+///   words (ref/vm HeapState, R1) == memory 8MiB used_bytes
+///   (freeing does not refund either side): alloc-free-alloc
+///   600k+600k is ResourceLimit everywhere (was: ref/vm Ok --
+///   unbounded cumulative growth). AllocBuf(i64::MAX) is
+///   ResourceLimit everywhere (was: memory Invalid
+///   "allocation extent overflow").
+/// - fuel: Fuel (ref/vm) / FuelExhausted (mem) / trust
+///   halted_by_fuel=true with error None (its documented
+///   inconclusive encoding; rc reads 0 -- callers must check
+///   the flag).
+/// - call depth: ResourceLimit (ref/vm/mem) vs Fuel (trust
+///   CALL_DEPTH guard) -- pinned actual.
+/// - expr/stmt nesting: ceilings differ (ref 64; mem/vm/trust
+///   256 after R1). Was: trust/mem recursed unbounded --
+///   100k-deep nesting aborted the host process (SIGABRT);
+///   now explicit ResourceLimit. Nesting 200 pins the ref
+///   ceiling divergence as actual.
+#[test]
+fn r1_host_primitives_and_limits() {
+    let zero = SirExpr::Int(0);
+    let _ = zero;
+    // ---- host primitives: Unsupported everywhere ----
+    let trap = bin(BinOp::Div, int(1), int(0));
+    check_row("r1_host_getpid0", &expr_prog(call_of(StdFn::GetPid, vec![])), U, U, U, U);
+    check_row("r1_host_getpid_arg", &expr_prog(call_of(StdFn::GetPid, vec![int(42)])), U, U, U, U);
+    // Arg-trap order divergence (pinned actual, see header).
+    check_row(
+        "r1_host_getpid_trap_arg",
+        &expr_prog(call_of(StdFn::GetPid, vec![trap])),
+        E(ZeroDivisor), U, E(EvalError::Type), U,
+    );
+    let str_arg = |f: StdFn| {
+        prog(
+            vec![func("main", Vec::new(), vec![ret_stmt(call_of(f, vec![SirExpr::StrId(0)]))])],
+            vec!["x".to_string()],
+        )
+    };
+    check_row("r1_host_fileexists", &str_arg(StdFn::FileExists), U, U, U, U);
+    check_row("r1_host_filesize", &str_arg(StdFn::FileSize), U, U, U, U);
+    check_row("r1_host_clockns", &expr_prog(call_of(StdFn::ClockNs, vec![])), U, U, U, U);
+    check_row("r1_host_socketopen", &expr_prog(call_of(StdFn::HostSocketOpen, vec![])), U, U, U, U);
+    check_row("r1_host_nanosleep0", &expr_prog(call_of(StdFn::HostNanosleep, vec![int(0)])), U, U, U, U);
+
+    // ---- alloc limits ----
+    check_row("r1_alloc_neg", &r1_alloc_prog(-1, None, false), U, E(EvalError::Type), E(EvalError::Type), E(EvalError::Type));
+    check_row("r1_alloc_zero", &r1_alloc_prog(0, None, false), U, V(0), V(0), V(0));
+    check_row("r1_alloc_1m_ok", &r1_alloc_prog(1_000_000, None, false), U, V(1_000_000), V(1_000_000), V(1_000_000));
+    // Per-alloc window (1M, 1Mi]: ref/vm ResourceLimit, memory Ok
+    // (pinned actual -- memory's budget is bytes incl. locals).
+    check_row("r1_alloc_1000001_window", &r1_alloc_prog(1_000_001, None, false), U, RL, V(1_000_001), RL);
+    check_row("r1_alloc_1048577", &r1_alloc_prog(1_048_577, None, false), U, RL, RL, RL);
+    check_row("r1_alloc_max", &r1_alloc_prog(i64::MAX, None, false), U, RL, RL, RL);
+    // Cumulative total-ever cap, no refund on free (R1 fix shape;
+    // was Ok in ref/vm).
+    check_row("r1_alloc_cumulative_no_refund", &r1_alloc_prog(600_000, Some(600_000), true), U, RL, RL, RL);
+
+    // ---- fuel (custom budgets; check_row fixes 1M) ----
+    let tiny = expr_prog(bin(BinOp::Add, int(1), int(2)));
+    assert_eq!(reference_eval::evaluate(&tiny, "main", &[], &mut 1usize), Err(EvalError::Fuel), "r1 fuel ref");
+    let prep = PreparedProgram::new(&tiny).unwrap();
+    assert_eq!(prep.execute("main", &[], &mut 1usize, &mut Scratch::default()), Err(EvalError::Fuel), "r1 fuel vm");
+    assert_eq!(
+        golda::memory_oracle::execute(&tiny, &[], golda::memory_oracle::Limits { steps: 1, bytes: 8 * 1024 * 1024, frames: 256 }),
+        Err(golda::memory_oracle::OracleError::FuelExhausted),
+        "r1 fuel mem"
+    );
+    let tout = golda::trust::eval_sir_program(&tiny, 1);
+    assert!(tout.halted_by_fuel && tout.error.is_none(), "r1 fuel trust inconclusive encoding: {tout:?}");
+    let loop_prog = prog(vec![func("main", vec![local_int("i"), local_int("s")], vec![
+        let_stmt(1, int(0)),
+        SirStmt::ForRange { iter_slot: 0, start: int(0), end: int(i64::MAX), body: vec![let_stmt(1, bin(BinOp::Add, var(1), int(1)))], is_parallel: false },
+        ret_stmt(var(1)),
+    ])], Vec::new());
+    assert_eq!(reference_eval::evaluate(&loop_prog, "main", &[], &mut 1000usize), Err(EvalError::Fuel), "r1 loop fuel ref");
+    assert_eq!(
+        golda::memory_oracle::execute(&loop_prog, &[], golda::memory_oracle::Limits { steps: 1000, bytes: 8 * 1024 * 1024, frames: 256 }),
+        Err(golda::memory_oracle::OracleError::FuelExhausted),
+        "r1 loop fuel mem"
+    );
+    let tout = golda::trust::eval_sir_program(&loop_prog, 1000);
+    assert!(tout.halted_by_fuel && tout.error.is_none(), "r1 loop fuel trust: {tout:?}");
+
+    // ---- depth shapes (1M fuel via check_row) ----
+    let rec = prog(vec![
+        func("main", Vec::new(), vec![ret_stmt(SirExpr::Call { func_name: "f".into(), args: vec![] })]),
+        func("f", Vec::new(), vec![ret_stmt(SirExpr::Call { func_name: "f".into(), args: vec![] })]),
+    ], Vec::new());
+    // trust CALL_DEPTH guard reports Fuel (pinned actual).
+    check_row("r1_call_recursion_depth", &rec, E(EvalError::Fuel), RL, RL, RL);
+    let nest = |n: usize| {
+        let mut e = int(1);
+        for _ in 0..n { e = bin(BinOp::Add, e, int(1)); }
+        expr_prog(e)
+    };
+    // Reference ceiling 64 < others 256 (pinned actual).
+    check_row("r1_nest200_ref_ceiling", &nest(200), V(201), RL, V(201), V(201));
+    // Beyond every ceiling: explicit ResourceLimit everywhere
+    // (was: trust/mem unbounded recursion -> SIGABRT at 100k).
+    check_row("r1_nest600", &nest(600), RL, RL, RL, RL);
+    let mut body = vec![ret_stmt(int(42))];
+    for _ in 0..600 {
+        body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: Vec::new() }];
+    }
+    let block_prog = prog(vec![func("main", Vec::new(), body)], Vec::new());
+    check_row("r1_block600", &block_prog, RL, RL, RL, RL);
+}
+
+fn call_of(func: StdFn, args: Vec<SirExpr>) -> SirExpr {
+    SirExpr::StdCall { func, args }
+}
+
+/// R1 alloc-limit shape: slots 0/1 OwnedBuf, 2 int. Allocates,
+/// optionally frees the first before the second allocation,
+/// reads BufLen of the last, frees everything (memory exit
+/// discipline), returns the length.
+fn r1_alloc_prog(n1: i64, n2: Option<i64>, free_between: bool) -> CompiledProgram {
+    let mut body = vec![let_stmt(0, call_of(StdFn::AllocBuf, vec![int(n1)]))];
+    let mut last = 0usize;
+    if let Some(n2) = n2 {
+        if free_between {
+            body.push(SirStmt::Expr(call_of(StdFn::FreeBuf, vec![var(0)])));
+        }
+        body.push(let_stmt(1, call_of(StdFn::AllocBuf, vec![int(n2)])));
+        last = 1;
+    }
+    body.push(let_stmt(2, call_of(StdFn::BufLen, vec![var(last)])));
+    body.push(SirStmt::Expr(call_of(StdFn::FreeBuf, vec![var(last)])));
+    if let Some(_) = n2 {
+        if !free_between {
+            body.push(SirStmt::Expr(call_of(StdFn::FreeBuf, vec![var(0)])));
+        }
+    }
+    body.push(ret_stmt(var(2)));
+    prog(
+        vec![func(
+            "main",
+            vec![
+                LocalSlot { name: "b".to_string(), ty: Type::OwnedBuf, qword_count: 1 },
+                LocalSlot { name: "c".to_string(), ty: Type::OwnedBuf, qword_count: 1 },
+                local_int("r"),
+            ],
+            body,
+        )],
+        Vec::new(),
+    )
 }

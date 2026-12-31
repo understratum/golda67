@@ -69,7 +69,7 @@ pub enum ObservedComparison {
 /// the tree/VM) are `Unsupported` there, hence inconclusive rather than
 /// falsely agreeing.
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct HeapState { entries:Vec<HeapEntry> }
+pub struct HeapState { entries:Vec<HeapEntry>, total_words:usize }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum HeapKind { Reserved, Buffer, Dma }
@@ -80,12 +80,12 @@ struct HeapEntry { words:Vec<Value>, kind:HeapKind, live:bool }
 const fn reserved_entry() -> HeapEntry { HeapEntry { words:Vec::new(), kind:HeapKind::Reserved, live:true } }
 
 impl Default for HeapState {
-    fn default() -> Self { Self { entries:Vec::new() } }
+    fn default() -> Self { Self { entries:Vec::new(), total_words:0 } }
 }
 
 impl HeapState {
     pub fn new(string_count:usize) -> Self {
-        Self { entries:(0..string_count).map(|_| reserved_entry()).collect() }
+        Self { entries:(0..string_count).map(|_| reserved_entry()).collect(), total_words:0 }
     }
     pub fn reserve(&mut self, n:usize) {
         self.entries.extend((0..n).map(|_| reserved_entry()));
@@ -93,6 +93,13 @@ impl HeapState {
     pub fn alloc(&mut self, words:usize, kind:HeapKind) -> Result<u64,EvalError> {
         if kind == HeapKind::Reserved { return Err(EvalError::Type); }
         if words > 1_000_000 { return Err(EvalError::ResourceLimit); }
+        // R1/C2 cumulative cap (mirrors memory_oracle's bytes
+        // model: 8 MiB total-ever-allocated; freeing does NOT
+        // refund, exactly like memory's used_bytes). Was: no
+        // cumulative limit -- repeated AllocBuf under fuel could
+        // grow the heap without bound (host OOM instead of an
+        // explicit ResourceLimit).
+        self.total_words=self.total_words.checked_add(words).filter(|&t|t<=1_048_576).ok_or(EvalError::ResourceLimit)?;
         let ordinal = self.entries.len() as u64;
         self.entries.push(HeapEntry { words:vec![Value::Int(0); words], kind, live:true });
         Ok(ordinal)
@@ -392,6 +399,13 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let start=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
                     let end=int(expression(&args[2],env,p,fuel,depth,obs,heap)?)?;
                     let Value::Slice { buffer, offset, len }=view else {return Err(EvalError::Type)};
+                    // P8 defense-in-depth: a view whose owner was
+                    // freed/resized is dangling even though
+                    // subslicing reads no memory -- reject like
+                    // every deref (memory oracle: retired
+                    // generation). Was: sub-view fabricated
+                    // silently from a freed buffer.
+                    heap.entry(buffer)?;
                     if start<0||end<start||(end as usize)>len{return Err(EvalError::Type);}
                     Value::Slice { buffer, offset:offset+(start as usize)*(*elem_size as usize), len:(end-start) as usize }
                 },
