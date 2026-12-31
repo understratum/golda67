@@ -1176,6 +1176,94 @@ impl SinglePassCompiler {
     }
 
     /// Wraps an integer/float `SirExpr` to match a Zig arbitrary-bitwidth `BitInt` (`i1..i64`, `u1..u64`) or `f32`.
+    /// Width-aware bit intrinsics for narrow `BitInt` operands (R1 slice 1).
+    ///
+    /// The SIR primitives `Lzcnt/Tzcnt/Popcnt/Bswap/ReverseBits` act on the full
+    /// 64-bit word. For an operand of width `n` (1..=63) the lowering masks the
+    /// operand to its `n` bits and corrects the 64-bit result:
+    /// - clz:  `lzcnt64(x & m) - (64 - n)`
+    /// - ctz:  `tzcnt64((x & m) | 2^n)` (zero maps to `n`)
+    /// - popcnt: `popcnt64(x & m)` (signed negatives count their `n`-bit pattern)
+    /// - bswap / bit_reverse: `((op64(x & m)) >> (64 - n)) & m`, sign-extended
+    ///   from bit `n-1` for signed operands.
+    /// SIR node semantics are unchanged; parity follows from the construction.
+    fn narrow_bit_intrinsic_sir(func: StdFn, operand: SirExpr, bits: u8, signed: bool) -> SirExpr {
+        let n = bits as u32;
+        let mask = ((1u64 << n) - 1) as i64;
+        let bin = |op: BinOp, lhs: SirExpr, rhs: SirExpr| SirExpr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::full_i64(),
+        };
+        let masked = bin(BinOp::BitAnd, operand, SirExpr::Int(mask));
+        match func {
+            StdFn::Clz => bin(
+                BinOp::Sub,
+                SirExpr::Lzcnt(Box::new(masked)),
+                SirExpr::Int((64 - n) as i64),
+            ),
+            StdFn::Ctz => SirExpr::Tzcnt(Box::new(bin(
+                BinOp::BitOr,
+                masked,
+                SirExpr::Int((1u64 << n) as i64),
+            ))),
+            StdFn::Popcnt => SirExpr::Popcnt(Box::new(masked)),
+            _ => {
+                let wide = match func {
+                    StdFn::Bswap => SirExpr::Bswap(Box::new(masked)),
+                    _ => SirExpr::StdCall {
+                        func: StdFn::ReverseBits,
+                        args: vec![masked],
+                    },
+                };
+                let shifted = bin(BinOp::Shr, wide, SirExpr::Int((64 - n) as i64));
+                let narrowed = bin(BinOp::BitAnd, shifted, SirExpr::Int(mask));
+                if signed {
+                    let sign = SirExpr::Int((1u64 << (n - 1)) as i64);
+                    bin(
+                        BinOp::Sub,
+                        bin(BinOp::BitXor, narrowed, sign.clone()),
+                        sign,
+                    )
+                } else {
+                    narrowed
+                }
+            }
+        }
+    }
+
+    /// Comptime counterpart of `narrow_bit_intrinsic_sir`; same width rules.
+    fn narrow_bit_intrinsic_fold(func: StdFn, value: i64, bits: u8, signed: bool) -> i64 {
+        let n = bits as u32;
+        let mask = (1u64 << n) - 1;
+        let u = (value as u64) & mask;
+        match func {
+            StdFn::Clz => (u.leading_zeros() as i64) - (64 - n as i64),
+            StdFn::Ctz => {
+                if u == 0 {
+                    n as i64
+                } else {
+                    u.trailing_zeros() as i64
+                }
+            }
+            StdFn::Popcnt => u.count_ones() as i64,
+            _ => {
+                let wide = match func {
+                    StdFn::Bswap => u.swap_bytes(),
+                    _ => u.reverse_bits(),
+                };
+                let r = (wide >> (64 - n)) & mask;
+                if signed && (r >> (n - 1)) & 1 == 1 {
+                    (r | !mask) as i64
+                } else {
+                    r as i64
+                }
+            }
+        }
+    }
+
     fn wrap_sir_to_type(expr: SirExpr, target_ty: &Type) -> SirExpr {
         match target_ty {
             Type::BitInt {
@@ -16009,13 +16097,29 @@ impl SinglePassCompiler {
                     "bit_reverse" => StdFn::ReverseBits,
                     _ => StdFn::Abs,
                 };
-                let folded = match e.comptime.as_ref() {
-                    Some(value) => self.eval_std_comptime(sfn, std::slice::from_ref(value), span)?,
-                    None => None,
+                // Narrow BitInt operands (width 1..=63) use the width-aware
+                // lowering (R1 slice 1); int and 64-bit operands are unchanged.
+                let narrow = match (&e.ty, sfn) {
+                    (Type::BitInt { signed, bits }, StdFn::Clz | StdFn::Ctz | StdFn::Popcnt | StdFn::Bswap | StdFn::ReverseBits)
+                        if *bits >= 1 && *bits < 64 =>
+                    {
+                        Some((*signed, *bits))
+                    }
+                    _ => None,
+                };
+                let folded = match (e.comptime.as_ref(), narrow) {
+                    (Some(ComptimeVal::Int(v)), Some((signed, bits))) => Some(ComptimeVal::Int(
+                        Self::narrow_bit_intrinsic_fold(sfn, *v, bits, signed),
+                    )),
+                    (Some(value), _) => self.eval_std_comptime(sfn, std::slice::from_ref(value), span)?,
+                    (None, _) => None,
                 };
                 if let Some(cv) = folded {
                     let sir = self.comptime_val_to_sir(&cv)?;
                     ExprOut::simple(sir, self.comptime_val_to_type(&cv, span)?, Some(cv))
+                } else if let Some((signed, bits)) = narrow {
+                    let sir = Self::narrow_bit_intrinsic_sir(sfn, e.sir, bits, signed);
+                    ExprOut::simple(sir, Type::int(), None)
                 } else {
                     let sir = match sfn {
                         StdFn::Clz => SirExpr::Lzcnt(Box::new(e.sir)),
