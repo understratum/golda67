@@ -158,3 +158,25 @@ fn return_arithmetic_over_mapped_result_is_e0901() {
         ),
     );
 }
+
+/// Finding 4 (recorded verdict, not a claim of correctness): a source-level `assert(..)` is accepted
+/// by the x86-64 pipeline but the AArch64 cross pipeline reports E0902 with the unsupported-operation
+/// title. Pinned so that the cross verdict is visible in the gate log.
+#[test]
+fn assert_cross_verdict_on_aarch64_is_e0902_pin() {
+    let src = "fn main() -> int {\n    assert(true)\n    return 0\n}\n";
+    expect_ok("finding 4 control: assert on x86-64", src);
+    let e = match golda::compile_source_with_options(
+        src,
+        TargetOs::LinuxAarch64,
+        CpuFeatures::baseline(),
+        OptTier::O0,
+        None,
+    ) {
+        Ok(_) => panic!("finding 4: AArch64 verdict for assert is now accepted; re-pin the verdict"),
+        Err(e) => e,
+    };
+    eprintln!("ASSERT_AARCH64_VERDICT: code={} title={}", e.code, e.title);
+    assert_eq!(e.code, "E0902", "finding 4 verdict: {} ({})", e.code, e.title);
+    assert!(e.title.contains("unsupported"), "finding 4 title: {}", e.title);
+}
