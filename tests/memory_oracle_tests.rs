@@ -175,3 +175,38 @@ fn concrete_exit_does_not_silently_accept_leaked_linear_allocations(){
 
 #[path = "support/spawn.rs"]
 mod spawn;
+
+/// P8: TryResizeBuf reaches the concrete oracle as its named
+/// Unsupported intrinsic (no silent resize fabricating a new
+/// generation, no stale view kept alive) -- exact text subset.
+#[test]
+fn p8_try_resize_buf_unsupported_text() {
+ let q = p(vec![Type::OwnedBuf, Type::Slice { elem: Box::new(word()), mutable: true }], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(3)])),
+  bind(1, c(StdFn::SliceFromBuf, vec![v(0), i(3)])),
+  bind(0, c(StdFn::TryResizeBuf, vec![v(0), i(6)])),
+  ret(v(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::Unsupported(t)) => {
+   assert!(t.contains("TryResizeBuf"), "resize text: {t}");
+   assert!(t.contains("intrinsic TryResizeBuf"), "resize text: {t}");
+  }
+  other => panic!("expected Unsupported(TryResizeBuf), got {other:?}"),
+ }
+}
+
+/// P8: subslice-only use-after-free is Invalid(retired) in the
+/// concrete oracle -- the text counterpart of the reference/VM
+/// Type pins in evaluator_semantics (p8_uaf_subslice_only).
+#[test]
+fn p8_uaf_subslice_only_retired() {
+ let q = p(vec![Type::OwnedBuf, Type::Slice { elem: Box::new(word()), mutable: true }, Type::Slice { elem: Box::new(word()), mutable: true }], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(3)])),
+  bind(1, c(StdFn::SliceFromBuf, vec![v(0), i(3)])),
+  e(c(StdFn::FreeBuf, vec![v(0)])),
+  bind(2, c(StdFn::SliceSubslice { elem_size: 8 }, vec![v(1), i(1), i(3)])),
+  ret(v(2)),
+ ]);
+ invalid(&q, "retired");
+}

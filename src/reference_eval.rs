@@ -392,6 +392,13 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let start=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
                     let end=int(expression(&args[2],env,p,fuel,depth,obs,heap)?)?;
                     let Value::Slice { buffer, offset, len }=view else {return Err(EvalError::Type)};
+                    // P8 defense-in-depth: a view whose owner was
+                    // freed/resized is dangling even though
+                    // subslicing reads no memory -- reject like
+                    // every deref (memory oracle: retired
+                    // generation). Was: sub-view fabricated
+                    // silently from a freed buffer.
+                    heap.entry(buffer)?;
                     if start<0||end<start||(end as usize)>len{return Err(EvalError::Type);}
                     Value::Slice { buffer, offset:offset+(start as usize)*(*elem_size as usize), len:(end-start) as usize }
                 },

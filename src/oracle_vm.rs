@@ -829,6 +829,11 @@ impl PreparedProgram {
                     let start = int_value(pop(&mut s.values, frame.values_base)?)?;
                     let view = pop(&mut s.values, frame.values_base)?;
                     let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
+                    // P8 defense-in-depth: subslicing a view whose
+                    // owner was freed/resized is use-after-free
+                    // even though it reads no memory -- reject
+                    // like every deref (mirrors reference_eval).
+                    s.heap.word_len(buffer)?;
                     if start < 0 || end < start || (end as usize) > len { return Err(EvalError::Type); }
                     push(&mut s.values, Value::Slice { buffer, offset: offset + (start as usize) * (*elem_size as usize), len: (end - start) as usize }, self.limits.values)?;
                 }
