@@ -16,7 +16,7 @@ fn p8_expect_ok(name:&str,source:&str){
 fn p8_expect_reject(name:&str,source:&str){
     for tier in P8_TIERS{
         let error=compile(source,TargetOs::LinuxX86_64,tier).err().expect("invalid source lifetime accepted");
-        assert!(matches!(error.code.as_str(),"E0201"|"E0202"|"E0704"|"E0901"),"{name} {tier:?}: unexpected diagnostic {error:?}");
+        assert!(matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"),"{name} {tier:?}: unexpected diagnostic {error:?}");
     }
 }
 
