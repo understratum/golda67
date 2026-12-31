@@ -567,7 +567,7 @@ initialization/semantic/ABI proof. Full scans между optimizer phases пок
 | P5 Transactional delta dependencies | Whole-program transactional fallback есть; incremental dependency domains не реализованы |
 | P6 Independent oracle engine | Tree + scalar bytecode VM работают; полный coverage и speed gate не закрыты |
 | P7 Witness checker / capsules | Whole-function scalar capsules есть; witness checker и portable replay не реализованы |
-| P8 Collections / invalidation / lifetimes | Не закрыт. Семантика D1–D7 принята ([SPEC §3.1b](SPEC.md), матрица [p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md)); реализация в процессе, пины матрицы TBD |
+| P8 Collections / invalidation / lifetimes | Частично. Семантика D1–D7 принята ([SPEC §3.1b](SPEC.md)); source-level тесты grow/free/escape/alias/defer смержены (#258, #259, #260, #262); матрица [p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md) — построчные пины TBD. **Не закрыт по gate §13**: тесты remove отсутствуют (операции нет, контракт). Ограничения: lifetime-disjoint fail-closed; aggregate/resource — E0114 |
 | P9 Memory/FP/machine execution coverage | Не закрыт; ARM/RV execution CI отсутствует |
 | P10 Release/performance/coverage + migration gate | Заблокирован незавершёнными этапами выше |
 

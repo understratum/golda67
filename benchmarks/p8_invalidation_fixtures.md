@@ -1,6 +1,13 @@
 # P8 invalidation fixtures: матрица приёмки волны
 
-Статус: **семантика принята, реализация в процессе, ни одна строка не пинена.**
+Статус: **волна смержена** — A2 #259, A3 #258, A4 #260, A6 #262 (main `a973721`).
+Семантика D1–D7 принята (SPEC §3.1b). Source-level тесты смержены для grow, free, escape, alias
+и defer. Построчная привязка пинов к строкам матрицы **не выполнена**: все строки ниже остаются
+`TBD/agent`, кроме CT-DJ-S и CT-DJ-L, где названы конкретные пины.
+Ограничения, явно: lifetime-disjoint отклоняется fail-closed (D4, строка CT-DJ-L); RM (remove) —
+контракт без операции в языке, его тестов нет; aggregate- и resource-ссылки — `E0114` (D6).
+Gate §13 по букве требует и remove-тесты, поэтому P8 по gate **не закрыт** (см. статус SPEC и
+SAFETY_IMPLEMENTATION_STATUS).
 Этот документ фиксирует *ожидаемые* вердикты по правилам D1–D7 из
 [docs/SPEC.md §3.1b](../docs/SPEC.md). Это не результаты прогонов. Другие агенты пинятся
 по этой матрице: строка считается закрытой только после того, как её пин существует и зелёный.
@@ -84,7 +91,7 @@
 |---|---|---|---|---|---|
 | CT-GR | grow | после `try_resize_buf` новый владелец даёт новый займ, который читается | принято | D1 | TBD/agent (A3, A4, A6) |
 | CT-SH | alias | два shared займа одного буфера читаются вместе | принято | D4 | TBD/agent (A3, A4, A6) |
-| CT-DJ-S | alias | source/pool: смежные диапазоны одного пула (`slice_call_alias`) | принято | D4 | TBD/agent (A3, A6 по мере готовности) |
+| CT-DJ-S | alias | source/pool: смежные диапазоны одного пула принимаются; частичное перекрытие и два mutable-алиаса отклоняются | принято (позитив); перекрытие — `E0901`/pool-диагностика (негатив) | D4 | A3 смержен: `pool_slices_allow_adjacent_ranges_but_reject_known_partial_overlap` (позитив + негатив, `tests/slice_call_alias_tests.rs`), `p8_pool_write_rejects_two_mutable_parameter_aliases` (только негатив); A6 — TBD/agent |
 | CT-DJ-L | alias | lifetime: доказанно непересекающиеся `&mut`-подсрезы, родитель жив между деривациями (`alias_disjoint_constant_split_limitation_rejected`) | `E0901` — ограничение, пин A2 | D4 | A2 (пин есть: `lifetime_tests`) |
 | CT-ES | escape | forwarding wrapper возвращает вызывающему тот же займ без сохранения | принято | D3 | TBD/agent (A3, A4, A6) |
 | CT-DC | defer-cleanup | один `defer` освобождает владельца на всех путях, включая ранний `return` | принято, cleanup ровно один раз | D5 | TBD/agent (A2, A3, A4, A6) |

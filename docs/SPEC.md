@@ -60,9 +60,12 @@ dependent identity : Pi[A:U0] Pi[x:A] A = lam[A:U0] lam[x:A] x
 `try_resize_buf`, `free_buf`). Новых типов эта волна не вводит. Aggregate- и resource-ссылки
 не реализованы и отклоняются с `E0114`.
 
-Статус: **семантика принята, реализация в процессе.** Правила ниже не считаются выполненными,
-пока соответствующие пины матрицы [benchmarks/p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md)
-не закрыты. Текст раздела не обещает поведения сверх перечисленных правил.
+Статус: **семантика принята; реализация смержена** (#258, #259, #260, #262). Source-level тесты
+смержены для grow, free, escape, alias и defer. Построчная привязка пинов к строкам матрицы
+[benchmarks/p8_invalidation_fixtures.md](../benchmarks/p8_invalidation_fixtures.md) не выполнена
+(строки остаются TBD). Ограничения: lifetime-disjoint `&mut`-подсрезы отклоняются fail-closed (D4);
+remove (D2) — контракт без операции в языке, тестов нет; aggregate- и resource-ссылки — `E0114` (D6).
+Текст раздела не обещает поведения сверх перечисленных правил.
 
 Правила:
 
