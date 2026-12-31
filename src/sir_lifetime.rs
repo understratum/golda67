@@ -273,6 +273,11 @@ impl Model<'_,'_> {
         for (id,v) in state.values.iter().enumerate().take(self.f.locals.len()){
             if derived==Some(id)||!bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
             let Some(d)=v.descriptor else {continue};
+            // Frontend operand snapshots sequence call arguments (ordinary calls may
+            // intentionally alias slice arguments; see slice_call_alias_tests). They
+            // are not user bindings, so they are not D4 loans. Call-argument aliasing
+            // stays N/A for D4 (source-level, A3).
+            if self.f.locals[id].name=="__operand_snapshot"{continue}
             let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
             live.push((d,*mutable));
         }
