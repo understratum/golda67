@@ -3125,10 +3125,39 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
         "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"|"__rt_page_mlock2"|"__rt_page_futex_waitv"|"__rt_page_futex_wake"=>return page_map(name),
         // OwnedBuf ABI remains [word_count, zeroed payload...]. Each live
         // allocation has its own anonymous mapping; no bounded BSS pool.
+        //
+        // D1/D2 ownership contracts:
+        // * AllocBuf returns a new zeroed owner or fail-stops; it does not
+        //   consume another owner. A zero raw allocation is not a mapped empty
+        //   owner.
+        // * FreeBuf consumes exactly the supplied owner. The empty owner has no
+        //   mapping; a live owner is unmapped. Source-level uses or borrows after
+        //   consumption and double free are A2/A3 compile errors, not native
+        //   test inputs.
+        // * TryResizeBuf consumes the input owner and always returns the owner
+        //   to use next. Success returns a new mapping with the common prefix
+        //   copied and growth zeroed. Ordinary failure returns the original
+        //   owner unchanged (length and payload included), so that returned
+        //   owner remains usable; the consumed variable and its old borrows do
+        //   not. Empty owners skip unmapping. Bad status is a checked trap;
+        //   failure to roll back a replacement mapping is fail-stop.
+        //
+        // The caller-owned pool/region API has related but distinct ticket
+        // rules: pool_alloc/region_alloc return a fresh generation ticket and
+        // a successful pool_free/region_free retires that ticket; a failed
+        // release leaves it live. region_resize returns the ticket to use next:
+        // a ticket-changing resize invalidates the old ticket, while an
+        // in-place resize retains it. Ordinary resize errors preserve the old
+        // allocation. These integer tickets are not linear
+        // OwnedBuf values; stale-ticket behavior is a runtime status contract,
+        // not an A2/A3 compile-rejection form. The pool implementations live
+        // in the catalog runtime; these comments record their ABI contract here.
         "__rt_owned_try_resize"=>{
             // rdi=valid old owner, rsi=requested words, rdx=status ptr, rcx=len.
             // No nested owning ADT, no nullable/error pointer: ALWAYS return an
             // owner. On ordinary failure it is the unchanged old allocation.
+            // The input is consumed logically even when the returned pointer is
+            // unchanged; callers must use only the returned owner.
             c.b(&[0x48,0x83,0xf9,1]);c.branch(&[0x0f,0x8c],"bad_status");
             c.b(&[0x48,0x83,0xec,48,0x48,0x89,0x3c,0x24,0x48,0x89,0x74,0x24,8,0x48,0x89,0x54,0x24,16]);
             c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x8e],"invalid");
@@ -3153,6 +3182,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("fatal");c.b(&[0xbf,103,0,0,0,0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
         }
         "__rt_owned_alloc"=>{
+            // AllocBuf: fresh zeroed mapping, with no input owner to consume.
             // Raw SIR must not manufacture a mapped zero-count header, which
             // is reserved for the non-mapped empty-owner representation.
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x8e],"fail");
@@ -3167,6 +3197,8 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("fail");c.b(&[0xbf,103,0,0,0,0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
         }
         "__rt_owned_free"=>{
+            // FreeBuf: consume this owner exactly once; stale owners and old
+            // borrows are rejected by the frontend/verifier before emission.
             c.b(&[0x48,0x83,0x3f,0,0x75,1,0xc3]); // empty owner: no mapping to unmap
             // rdi=header; munmap rounds the original byte extent to OS pages.
             c.b(&[0x48,0x8b,0x07,0x48,0x8d,0x34,0xc5,0x08,0,0,0,0xb8,11,0,0,0,0x0f,0x05]);
