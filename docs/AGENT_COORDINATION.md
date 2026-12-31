@@ -4092,3 +4092,25 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   расхождение arg-trap порядка — как
   фактическое. Открыты #265 A2 срез 1
   WIP и #263 A1 ledger.
+- 2026-12-29: A1 R1 ledger PR #263
+  (head 505d6e2, +111/-0, 3 docs файла;
+  coordinator diff прочитан полностью;
+  все 20 checks pass на exact head
+  лично) принят как основа, МЕРЖ
+  ОТЛОЖЕН последним в волне R1 (после
+  A2/A3/A5/A6/A7) с финальным
+  обновлением статусов. РЕШЕНИЯ
+  coordinator по вопросам A1: (1) E-3
+  "пишет executable" в скоупе R1
+  ЗАСЧИТЫВАЕТСЯ как запись/публикация
+  готового executable (run-ready);
+  source->executable компиляция —
+  этапы R4-R7, не критерий R1; остаток
+  E-3 строки — только Windows native
+  (C3). (2) P-13 thread/task: для
+  exit R1 НЕ требуется (driver
+  однопоточен в пределах бюджетов C2);
+  если integrated acceptance A5
+  покажет нужду — отдельный пакет.
+  A1 вносит формулировки финальным
+  обновлением ledger перед мержем.
