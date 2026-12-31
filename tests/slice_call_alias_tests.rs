@@ -8,42 +8,23 @@ fn compile(source:&str,target:TargetOs,tier:OptTier)->Result<golda::BuildArtifac
 const P8_TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 
 fn p8_expect_ok(name:&str,source:&str){
-    let mut failures=Vec::new();
     for tier in P8_TIERS{
-        if let Err(e)=compile(source,TargetOs::LinuxX86_64,tier){
-            eprintln!("::error title=P8 {name} {tier:?}::{} {}",e.code,e.title);
-            failures.push(format!("{tier:?}: {e:?}"));
-        }
+        compile(source,TargetOs::LinuxX86_64,tier).unwrap_or_else(|e|panic!("{name} {tier:?}: {e:?}"));
     }
-    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 
-fn p8_expect_reject(name:&str,source:&str){
-    let mut failures=Vec::new();
+fn p8_expect_reject(name:&str,source:&str,codes:&[&str],titles:&[&str]){
     for tier in P8_TIERS{
-        match compile(source,TargetOs::LinuxX86_64,tier){
-            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");failures.push(format!("{tier:?}: accepted"));},
-            Err(error)=>if !matches!(error.code,"E0201"|"E0202"|"E0704"|"E0901"){
-                eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
-                failures.push(format!("{tier:?}: unexpected {error:?}"));
-            },
-        }
+        let error=compile(source,TargetOs::LinuxX86_64,tier).err().expect("invalid source lifetime accepted");
+        assert!(codes.contains(&error.code) && titles.iter().any(|title|error.title.contains(*title)),"{name} {tier:?}: unexpected diagnostic {error:?}");
     }
-    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 
 fn p8_expect_e0901(name:&str,source:&str){
-    let mut failures=Vec::new();
     for tier in P8_TIERS{
-        match compile(source,TargetOs::LinuxX86_64,tier){
-            Ok(_)=>{eprintln!("::error title=P8 {name} {tier:?}::invalid source lifetime accepted");failures.push(format!("{tier:?}: accepted"));},
-            Err(error)=>if error.code!="E0901"{
-                eprintln!("::error title=P8 {name} {tier:?}::unexpected {} {}",error.code,error.title);
-                failures.push(format!("{tier:?}: unexpected {error:?}"));
-            },
-        }
+        let error=compile(source,TargetOs::LinuxX86_64,tier).err().expect("invalid source lifetime accepted");
+        assert!(error.code=="E0901" && error.title.contains("resource lifetime"),"{name} {tier:?}: unexpected diagnostic {error:?}");
     }
-    assert!(failures.is_empty(),"{name}: {}",failures.join(" | "));
 }
 #[test]
 fn ordinary_calls_can_intentionally_alias_slice_arguments(){
@@ -166,7 +147,7 @@ fn main()->int {
     return slice_sum(s)
 }
 "#;
-    p8_expect_reject("resize old owner",old_owner);
+    p8_expect_reject("resize old owner",old_owner,&["E0201"],&["use of moved/freed linear resource"]);
     p8_expect_e0901("resize old slice",old_slice);
 }
 
@@ -242,8 +223,8 @@ fn main()->int {
     return slice_sum(escaped)
 }
 "#;
-    p8_expect_reject("slice in returned aggregate",aggregate);
-    p8_expect_reject("slice returned from helper",returned);
+    p8_expect_reject("slice in returned aggregate",aggregate,&["E0704","E0901"],&["stack-local array or buffer","resource lifetime"]);
+    p8_expect_reject("slice returned from helper",returned,&["E0901"],&["resource lifetime"]);
 }
 
 #[test]
@@ -270,7 +251,7 @@ fn main()->int {
     return p8_cleanup_good(b,true)
 }
 "#;
-    p8_expect_reject("cleanup early return before free",bad);
+    p8_expect_reject("cleanup early return before free",bad,&["E0202","E0203"],&["goes out of scope without being consumed","consumed in only one branch"]);
     p8_expect_ok("cleanup exactly once on early return",good);
 }
 
