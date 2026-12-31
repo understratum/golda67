@@ -71,6 +71,30 @@ fn main() -> int {
     }
 
     #[test]
+    fn try_resize_preserves_slice_written_data_across_reborrow(){
+        let src=r#"
+fn main() -> int {
+    let mut status:[int;1]=[0]
+    let first=alloc_buf(black_box(4))
+    let view:&mut[int]=buf_slice(first,4)
+    view[0]=11
+    view[1]=22
+    view[2]=33
+    view[3]=44
+    assert(slice_sum(view)==110)
+    let grown=try_resize_buf(first,black_box(8192),&mut status)
+    assert(status[0]==0)
+    let saved:&[int]=slice_from_buf(grown,4)
+    assert(slice_sum(saved)==110)
+    assert(buf_read(grown,4,-1)==0)
+    free_buf(grown)
+    return 0
+}
+"#;
+        let tmp=Temp::new();for tier in TIERS{let art=compile(src,tier).unwrap();let path=tmp.0.join(format!("slice_resize_{tier:?}"));executable(&art.bytes,&path);ok(run(&path));}
+    }
+
+    #[test]
     fn resize_copies_an_independent_reference_sequence_and_zeroes_the_tail(){
         let src=format!(r#"{RESIZE}
 fn main() -> int {{
@@ -87,6 +111,64 @@ fn main() -> int {{
 }}
 "#);
         let tmp=Temp::new();for tier in TIERS{let art=compile(&src,tier).unwrap();let path=tmp.0.join(format!("resize_{tier:?}"));executable(&art.bytes,&path);ok(run(&path));}
+    }
+
+    #[test]
+    fn failed_try_resize_returns_the_unchanged_old_owner(){
+        let src=r#"
+fn main() -> int {
+    let mut status:[int;1]=[0]
+    let first=alloc_buf(black_box(4))
+    buf_write(first,0,11)
+    buf_write(first,1,22)
+    buf_write(first,2,33)
+    buf_write(first,3,44)
+    let failed=try_resize_buf(first,black_box(576460752303423488),&mut status)
+    assert(status[0]==-12)
+    assert(buf_len(failed)==4)
+    let saved:&[int]=slice_from_buf(failed,4)
+    assert(slice_sum(saved)==110)
+    let retry=try_resize_buf(failed,black_box(8),&mut status)
+    assert(status[0]==0)
+    assert(buf_read(retry,3,-1)==44)
+    assert(buf_read(retry,4,-1)==0)
+    free_buf(retry)
+    return 0
+}
+"#;
+        let tmp=Temp::new();for tier in TIERS{let art=compile(src,tier).unwrap();let path=tmp.0.join(format!("failed_resize_{tier:?}"));executable(&art.bytes,&path);ok(run(&path));}
+    }
+
+    #[test]
+    fn region_resize_retires_old_ticket_and_fresh_allocation_is_valid(){
+        let src=r#"
+fn main() -> int {
+    let a=std.mem.buddy_pool_allocator()
+    let mut storage:[int;40]=[0;40]
+    assert(std.mem.region_init(a,&mut storage,8)==0)
+    let left=std.mem.region_alloc(a,&mut storage,2)
+    let old=std.mem.region_alloc(a,&mut storage,2)
+    assert(left>=0 and old>=0 and left!=old)
+    assert(std.mem.region_write(a,&mut storage,old,0,42)==0)
+    assert(std.mem.region_write(a,&mut storage,old,1,43)==0)
+    assert(std.mem.region_free(a,&mut storage,left)==0)
+    let grown=std.mem.region_resize(a,&mut storage,old,4)
+    assert(grown>=0 and grown!=old)
+    assert(std.mem.region_size(a,&storage,old)==-1)
+    assert(std.mem.region_read_or(a,&storage,old,0,-1)==-1)
+    assert(std.mem.region_read_or(a,&storage,grown,0,-1)==42)
+    assert(std.mem.region_read_or(a,&storage,grown,1,-1)==43)
+    assert(std.mem.region_free(a,&mut storage,grown)==0)
+    let fresh=std.mem.region_alloc(a,&mut storage,2)
+    assert(fresh>=0 and fresh!=old)
+    assert(std.mem.region_size(a,&storage,old)==-1)
+    assert(std.mem.region_write(a,&mut storage,fresh,0,99)==0)
+    assert(std.mem.region_read_or(a,&storage,fresh,0,-1)==99)
+    assert(std.mem.region_free(a,&mut storage,fresh)==0)
+    return 0
+}
+"#;
+        let tmp=Temp::new();for tier in TIERS{let art=compile(src,tier).unwrap();let path=tmp.0.join(format!("region_resize_{tier:?}"));executable(&art.bytes,&path);ok(run(&path));}
     }
 
     #[test]
@@ -122,6 +204,43 @@ fn main() -> int {
             // Include the header and Linux page rounding: 64 MiB payload + page.
             let reclaimed=before.checked_sub(after).unwrap();input.write_all(b"B").unwrap();assert_eq!(child.wait().unwrap().code(),Some(0));
             assert_eq!(reclaimed,64*1024*1024+4096,"mapping was not returned to OS");
+        }
+    }
+
+    #[test]
+    fn repeated_alloc_free_realloc_reuse_does_not_leak_mappings(){
+        let src=String::from(RESIZE)+r#"
+fn main() -> int {
+    println("ready")
+    assert(host_read_byte(0)==65)
+    for round in 0..32 {
+        let first=alloc_buf(black_box(8192))
+        let second=alloc_buf(black_box(8192))
+        buf_write(first,0,round+1)
+        buf_write(second,8191,round+2)
+        let grown=owned_resize(first,black_box(16384))
+        assert(buf_read(grown,0,-1)==round+1)
+        assert(buf_read(grown,8191,-1)==round+2)
+        free_buf(grown)
+        free_buf(second)
+        let reused=alloc_buf(black_box(8192))
+        assert(buf_read(reused,0,-1)==0)
+        free_buf(reused)
+    }
+    println("done")
+    assert(host_read_byte(0)==66)
+    return 0
+}
+"#;
+        fn mapped(pid:u32)->u64{std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().lines().map(|line|{let range=line.split_whitespace().next().unwrap();let(a,b)=range.split_once('-').unwrap();u64::from_str_radix(b,16).unwrap()-u64::from_str_radix(a,16).unwrap()}).sum()}
+        let tmp=Temp::new();for tier in TIERS{
+            let art=compile(&src,tier).unwrap();let path=tmp.0.join(format!("reuse_leak_{tier:?}"));executable(&art.bytes,&path);
+            let mut child=spawn(crate::spawn::executable_command(std::path::Path::new(&(path))).stdin(Stdio::piped()).stdout(Stdio::piped()));
+            let mut output=BufReader::new(child.stdout.take().unwrap());let mut input=child.stdin.take().unwrap();let mut line=String::new();
+            output.read_line(&mut line).unwrap();assert_eq!(line,"ready\n");let before=mapped(child.id());input.write_all(b"A").unwrap();
+            line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"done\n");let after=mapped(child.id());
+            assert_eq!(before,after,"alloc/free/realloc mapping bytes changed");
+            input.write_all(b"B").unwrap();assert_eq!(child.wait().unwrap().code(),Some(0));
         }
     }
 }
