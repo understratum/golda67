@@ -3868,3 +3868,31 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   агент 3 по выданным пакетам завершён
   и СВОБОДЕН. В полёте: #260 A4,
   #262 A6, #261 A1 (последним).
+- 2026-12-29: A4 P8 СМЕРЖЕН #260 `e406a05`
+  (head db248d4, +257/-0, 4 файла строго
+  по зоне; coordinator diff прочитан
+  полностью; все 20 checks pass на exact
+  head лично; сервер MERGEABLE/CLEAN —
+  локальный merge-tree дал ложный EOF-
+  конфликт shallow-graft истории, main
+  с ef4 evaluator_semantics не трогал).
+  Probe (15 invalid + 2 valid x 4 engine)
+  нашёл одну silent-success дыру:
+  SliceSubslice на freed view молча
+  fabricating sub-view в reference/VM
+  (memory уже отвергал retired).
+  Фикс: reference — heap.entry(buffer)?,
+  VM — heap.word_len(buffer)? перед
+  созданием sub-view; dead owner -> Type
+  как у deref. trust без изменений
+  (Shape-B Unsupported запинен).
+  Запинено фактическое (was->now):
+  SliceLen на freed view Ok(3) metadata
+  во всех value engines; TryResizeBuf
+  Unsupported везде (D1 — compile-
+  уровень), memory-текст intrinsic
+  TryResizeBuf. Валидные контроли
+  возвращают 42. Открытых PR от A4 нет;
+  агент 4 по выданным пакетам завершён
+  и СВОБОДЕН. В полёте: #262 A6,
+  #261 A1 (последним).
