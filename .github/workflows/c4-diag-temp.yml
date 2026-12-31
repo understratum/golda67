@@ -1,0 +1,33 @@
+# TEMPORARY diagnostic for P8 PR: reproduces full-c4 with the same partition args
+# and posts failing test names to the PR. Remove with a cleanup commit before merge.
+name: c4 diagnostic (temp)
+on:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  c4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full-c4 chunk and collect failures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args="$(python3 tests/support/cargo_test_partition.py --args full-c4)"
+          rc=0
+          cargo test --no-fail-fast $args > c4.raw 2>&1 || rc=$?
+          {
+            echo "c4 diagnostic on $GITHUB_SHA rc=$rc"
+            echo '```'
+            grep -E "^test .* FAILED$|^---- .* stdout ----|panicked at|test result: FAILED|error: test failed" c4.raw | cut -c1-300 | head -60
+            echo '```'
+          } > comment.md
+          pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
+          gh pr comment "$pr" --body-file comment.md
