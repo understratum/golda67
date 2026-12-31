@@ -4114,3 +4114,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   покажет нужду — отдельный пакет.
   A1 вносит формулировки финальным
   обновлением ledger перед мержем.
+- 2026-12-29: A2 срез 1 (C5 битовые)
+  СМЕРЖЕН #265 `dca03d1` (head c30e657,
+  +241/-3; coordinator diff прочитан
+  полностью; все 20 checks pass на exact
+  head лично; MERGEABLE/CLEAN). Width-
+  lowering фикс только в разрешённой
+  ветке frontend.rs + comptime-fold,
+  SIR-семантика не изменена; пины
+  18 точек runtime+fold x O0-O3+ref.
+  Новый тест-файл r1_bit_width_tests
+  ПРИНЯТ исключением: partition
+  перегенерирован скриптом репозитория
+  (158 целей), partition-check зелён.
+  Таблица классов сверена решением
+  coordinator: A4 не нужен для битовых
+  (adjustment на lowering, oracle parity
+  конструкцией; карта A4 #264 покрывает
+  host/limits). Срез 1b (shifts+rotl/
+  rotr+негативы+пин bit_reverse)
+  ОДОБРЕН отдельным PR той же ветки
+  после sync main; A3: в main уже
+  lowering-ханк dca03d1 в frontend.rs —
+  sync merge перед своим graph PR.
