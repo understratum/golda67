@@ -268,10 +268,10 @@ impl Model<'_,'_> {
     // descriptor (SliceFromBuf always sets writable). Owners and temporaries are
     // not views and are skipped. Unknown bounds stay overlapping (fail-closed).
     // Copies of one loan share a token and count once. Shared+shared coexist.
-    fn check_exclusive_loans(&self,state:&State,bits:&[u64])->Result<(),Diagnostic>{
+    fn check_exclusive_loans(&self,state:&State,bits:&[u64],derived:Option<usize>)->Result<(),Diagnostic>{
         let mut live=Vec::new();
         for (id,v) in state.values.iter().enumerate().take(self.f.locals.len()){
-            if !bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
+            if derived==Some(id)||!bits.get(id/64).is_some_and(|w|(w>>(id%64))&1!=0)||v.invalid{continue}
             let Some(d)=v.descriptor else {continue};
             let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
             live.push((d,*mutable));
@@ -470,7 +470,13 @@ impl Model<'_,'_> {
     fn transfer(&self,event:Option<Event<'_>>,state:&mut State,check:bool,plan_values:&mut Vec<Value>,live:Option<&[u64]>,work:&mut usize)->Result<(),Diagnostic>{
         let Some(event)=event else{return Ok(());};
         let frozen=if check{self.frozen(state,live)}else{0};
-        if check{if let Some(bits)=live{self.check_exclusive_loans(state,bits)?;}}
+        if check{if let Some(bits)=live{
+            // A slot used only as the source of a subslice in this node is a
+            // derivation, not an access: its later direct uses are checked at
+            // those nodes, where it is still live together with the view.
+            let derived=match &event {Event::Eval(SirExpr::StdCall {func:StdFn::SliceSubslice {..},args})=>match args.first(){Some(SirExpr::Var(s))=>Some(*s),_=>None},_=>None};
+            self.check_exclusive_loans(state,bits,derived)?;
+        }}
         match event {
             Event::Reenter=>{
                 state.values.fill(Value::default());state.memory.fill(Value::default());state.fields.fill(Value::default());state.pairs.fill(false);state.local_pairs.fill(false);state.pending_aggregate=None;state.heap.clear();state.heap_live=0;state.returned=false;state.live=0;
