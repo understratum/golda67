@@ -6,10 +6,10 @@
 | context | `context-env-exact-key` | 10 | 5 | 5 | 0 | linux 0 / PENDING |
 | context | `context-self-identity` | 6 | 3 | 1 | 2 | linux 0 / PENDING |
 | directory | `directory-after-removal` | 21 | 7 | 2 | 12 | linux 0 / PENDING |
-| directory | `directory-empty` | 14 | 6 | 2 | 6 | linux 0 / PENDING |
+| directory | `directory-empty` | 13 | 5 | 2 | 6 | linux 0 / PENDING |
 | directory | `directory-listing-aggregate` | 16 | 6 | 2 | 8 | linux 0 / PENDING |
-| directory | `directory-namespace` | 14 | 9 | 0 | 5 | linux 0 / PENDING |
-| endian | `endian-real-extent` | 9 | 6 | 0 | 3 | linux 0 / PENDING |
+| directory | `directory-namespace` | 13 | 8 | 0 | 5 | linux 0 / PENDING |
+| endian | `endian-real-extent` | 10 | 6 | 1 | 3 | linux 0 / PENDING |
 | endian | `endian-synthetic-records` | 34 | 12 | 22 | 0 | linux 0 / PENDING |
 | endian | `endian-timestamp-shape` | 17 | 5 | 8 | 4 | linux 0 / PENDING |
 | endian | `endian-word-roundtrip` | 15 | 8 | 7 | 0 | linux 0 / PENDING |
@@ -23,7 +23,7 @@
 | file | `file-truncate-cursor` | 21 | 8 | 9 | 4 | linux 0 / PENDING |
 | endian | `form-fuzz-endian` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
 | path | `form-fuzz-paths` | 40 | 3 | 37 | 0 | linux 0 / PENDING |
-| identity | `identity-directory-vs-file` | 33 | 7 | 14 | 12 | linux 0 / PENDING |
+| identity | `identity-directory-vs-file` | 34 | 8 | 14 | 12 | linux 0 / PENDING |
 | identity | `identity-fd-vs-path` | 31 | 8 | 16 | 7 | linux 0 / PENDING |
 | identity | `identity-hardlink` | 28 | 6 | 16 | 6 | linux 0 / PENDING |
 | identity | `identity-rename` | 33 | 9 | 17 | 7 | linux 0 / PENDING |
@@ -32,7 +32,7 @@
 | path | `path-case-alias` | 17 | 4 | 8 | 5 | linux 0 / PENDING |
 | path | `path-empty-and-nul` | 14 | 7 | 7 | 0 | linux 0 / PENDING |
 | path | `path-missing` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
-| path | `path-remove-kind-matrix` | 12 | 9 | 1 | 2 | linux 0 / PENDING |
+| path | `path-remove-kind-matrix` | 18 | 15 | 1 | 2 | linux 0 / PENDING |
 | path | `path-repeated-separators` | 20 | 7 | 8 | 5 | linux 0 / PENDING |
 | path | `path-reserved-device` | 28 | 5 | 0 | 23 | linux 0 / PENDING |
 | path | `path-stat-shape` | 43 | 6 | 26 | 11 | linux 0 / PENDING |
@@ -105,7 +105,7 @@
 | identity | `identity-directory-vs-file` | `dir.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [4, 64, 72]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `dir.links` | `2` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `dir.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
-| identity | `identity-directory-vs-file` | `dir.raw` | `448` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
+| identity | `identity-directory-vs-file` | `dir.raw` | `493` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `dir.size` | `60` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `file.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `file.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |

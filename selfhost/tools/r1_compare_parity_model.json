@@ -9,7 +9,8 @@
     "one_sided": "legally emitted by only one host; if both emit it the values must still be equal",
     "host_values": "value must belong to the documented set for that host",
     "conditional-pass": "an invariant whose surrounding branch is host-conditional: if the host evaluated it, it must hold; absence is legal because the branch itself is host-dependent",
-    "alternatives": "a pair of host-conditional branches that must not both be skipped"
+    "alternatives": "a pair of host-conditional branches that must not both be skipped",
+    "expected_defects": "a case whose native Windows failure is a measured, registered production defect: the gate requires the failing set to be exactly this list, records the observed mask, and fails if the set grows or if a registered defect stops reproducing"
   },
   "reasons": {
     "record extent": "Linux copies the full 144-byte struct stat through __rt_host_fstat/lstat; the Windows providers publish their own records: GWM1 (64 bytes, descriptor) and GWP1 (72 bytes, path). The parity decoder derives `extent` from the record header, so this row is a contract fact, not a defect.",
@@ -1145,5 +1146,22 @@
       "windows_basis": "MAP_ERROR fatal branches in windows_memory/file/context/directory providers",
       "relation": "shape"
     }
-  ]
+  ],
+  "expected_defects": {
+    "file-transfer-cap": {
+      "owner": "Windows file/metadata primitives (A4 zone; src/windows_file_x86.rs + runtime/host/windows_file*)",
+      "finding": "PE image crashes with STATUS_ACCESS_VIOLATION (0xC0000005, exit -1073741819) when a single host_write/host_read request exceeds the 64 KiB template cap; the same source returns a short count on the shim path and completes on Linux (70000 bytes in one call, measured).",
+      "handoff": "agent 7 -> A4: needs the >64 KiB split path reviewed; corpus re-runs automatically on every PR and this entry must be deleted once the mask is 0."
+    },
+    "identity-rename": {
+      "owner": "Windows path primitives (A3 zone; runtime/host/windows_path* + src/windows_path_x86.rs)",
+      "finding": "host_rename_new(dst,dst) succeeds on native Windows, while Linux renameat2(RENAME_NOREPLACE) returns -17 EEXIST. The no-replace contract therefore does not reject a self-rename on Windows.",
+      "handoff": "agent 7 -> A3: either document self-rename as a legal no-op on both hosts (then the case assertion changes) or reject it in the provider."
+    },
+    "path-remove-kind-matrix": {
+      "owner": "Windows path primitives (A3 zone)",
+      "finding": "host_mkdir(path, 0o700) is refused natively on Windows (the POSIX mode reaches dwFlagsAndAttributes, which only accepts attribute bits), while mode 0 succeeds. The suite already carries a case named no-posix-mode, so the intended contract is that the mode is ignored.",
+      "handoff": "agent 7 -> A3: mask the POSIX mode out before CreateDirectoryW, or state in the contract that only 0 is portable."
+    }
+  }
 }

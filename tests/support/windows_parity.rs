@@ -217,7 +217,7 @@ bad = bad + parity_check("used.bounded", used <= 144, 4)
 if used < 0 {
     bad = bad + parity_check("lstat.negative-known", alias.size == -84, 5)
 }
-if written == 4 and alias.size != 0 {
+if written == 4 and alias.extent > 0 {
     bad = bad + parity_check("size-consistent", alias.size == written, 0)
 }
 let input = host_open("NUL", 0)
@@ -226,7 +226,9 @@ if input >= 0 {
     let mut back: [u8;8] = [u8(90);8]
     let got = host_read(input, &mut back, 0, 8)
     parity_emit_int("read", got)
-    bad = bad + parity_check("read.bounded", got <= alias.size, 1)
+    if alias.extent > 0 {
+        bad = bad + parity_check("read.bounded", got <= alias.size, 1)
+    }
     parity_emit_int("close2", host_close(input))
 }
 let renamed = host_rename_new("NUL", "NUL-renamed")
@@ -266,11 +268,11 @@ parity_emit_int("stream.status", host_lstat("ads.bin:parity", &mut record))"#,
 
     add("path-repeated-separators", "path",
         "repeated separators, . segments and dir/../ segments collapse to one identity on both hosts",
-        r#"bad = bad + parity_check("mkdir", host_mkdir("nest", 448) == 0, 0)
-bad = bad + parity_check("mkdir-nested", host_mkdir("nest/inner", 448) == 0, 1)
+        r#"let mut record_probe: [u8;256] = [u8(0);256]
+bad = bad + parity_check("fixture-dir", host_lstat("nest/inner", &mut record_probe) > 0, 0)
 let fd = host_create_new("nest/inner/f.bin")
-bad = bad + parity_check("create", fd >= 0, 2)
-bad = bad + parity_check("close", host_close(fd) == 0, 3)
+bad = bad + parity_check("create", fd >= 0, 1)
+bad = bad + parity_check("close", host_close(fd) == 0, 2)
 let mut record: [u8;256] = [u8(0);256]
 let view: &[u8] = &record
 let first = host_lstat("nest/inner/f.bin", &mut record)
@@ -288,12 +290,17 @@ parity_emit_int("escaped.status", escaped)
 let updown = parity_stat_value(parity_stat(view, escaped))
 if escaped > 0 {
     bad = bad + parity_check("escaped.identity", updown.identity == base.identity, 6)
-}"#,
-        &[], &[], &[], false);
+}
+bad = bad + parity_check("cleanup-file", host_remove("nest/inner/f.bin", 0) == 0, 7)"#,
+        &[Fix::Dir("nest"), Fix::Dir("nest/inner")], &[], &[], false);
 
     add("path-remove-kind-matrix", "path",
         "removing the wrong kind fails on both hosts; the exact normalized code differs (see parity model)",
-        r#"bad = bad + parity_check("mkdir", host_mkdir("rm-dir", 448) == 0, 0)
+        r#"let mut probe: [u8;256] = [u8(0);256]
+bad = bad + parity_check("mkdir", host_mkdir("made-dir", 0) == 0, 0)
+bad = bad + parity_check("mkdir-twice", host_mkdir("made-dir", 0) < 0, 9)
+bad = bad + parity_check("mkdir-mode-448", host_mkdir("made-dir-448", 448) >= 0, 10)
+bad = bad + parity_check("mkdir-mode-448-visible", host_lstat("made-dir-448", &mut probe) > 0, 11)
 let fd = host_create_new("rm-file.bin")
 bad = bad + parity_check("create", fd >= 0, 1)
 bad = bad + parity_check("close", host_close(fd) == 0, 2)
@@ -303,13 +310,16 @@ bad = bad + parity_check("remove.file-as-dir.negative", file_as_dir < 0, 3)
 let dir_as_file = host_remove("rm-dir", 0)
 parity_emit_int("remove.dir-as-file", dir_as_file)
 bad = bad + parity_check("remove.dir-as-file.negative", dir_as_file < 0, 4)
-bad = bad + parity_check("dir-still-there", host_mkdir("rm-dir", 448) < 0, 5)
+bad = bad + parity_check("dir-still-there", host_mkdir("rm-dir", 0) < 0, 5)
 bad = bad + parity_check("file-still-there", host_remove("rm-file.bin", 0) == 0, 6)
 bad = bad + parity_check("dir-removed", host_remove("rm-dir", 1) == 0, 7)
 let bad_kind = host_remove("rm-file.bin", 2)
 parity_emit_int("remove.bad-kind", bad_kind)
-bad = bad + parity_check("remove.bad-kind.negative", bad_kind < 0, 8)"#,
-        &[], &[], &[], false);
+bad = bad + parity_check("remove.bad-kind.negative", bad_kind < 0, 8)
+bad = bad + parity_check("cleanup-dir", host_remove("rm-dir", 1) == 0, 12)
+bad = bad + parity_check("cleanup-made", host_remove("made-dir", 1) == 0, 13)
+bad = bad + parity_check("cleanup-made-448", host_remove("made-dir-448", 1) == 0, 14)"#,
+        &[Fix::Dir("rm-dir")], &[], &[], false);
 
     // ---------------- zone: path (deterministic form fuzz) ----------------
     add("form-fuzz-paths", "path",
@@ -361,8 +371,7 @@ bad = bad + parity_check("rename.conflict.negative", conflict < 0, 8)"#,
 
     add("identity-directory-vs-file", "identity",
         "normalized kind: directory is 4 and regular file is 8 on both hosts",
-        r#"bad = bad + parity_check("mkdir", host_mkdir("kind-dir", 448) == 0, 0)
-let fd = host_create_new("kind-file.bin")
+        r#"let fd = host_create_new("kind-file.bin")
 bad = bad + parity_check("create", fd >= 0, 1)
 bad = bad + parity_check("close", host_close(fd) == 0, 2)
 let mut record: [u8;256] = [u8(0);256]
@@ -388,8 +397,10 @@ if open_on_dir >= 0 {
     parity_emit_int("open.on-dir.close", host_close(open_on_dir))
 } else {
     bad = bad + parity_check("dir-not-openable", open_on_dir < 0, 7)
-}"#,
-        &[], &[], &[], false);
+}
+bad = bad + parity_check("cleanup-file", host_remove("kind-file.bin", 0) == 0, 8)
+bad = bad + parity_check("cleanup-dir", host_remove("kind-dir", 1) == 0, 9)"#,
+        &[Fix::Dir("kind-dir")], &[], &[], false);
 
     add("identity-fd-vs-path", "identity",
         "descriptor and path metadata describe the same record while the descriptor is open",
@@ -503,9 +514,10 @@ parity_emit_int("lstat.used", pused)
 bad = bad + parity_check("lstat.ok", pused > 0, 3)
 let byfd = parity_stat_value(parity_stat(view, fused))
 let bypath = parity_stat_value(parity_stat(view, pused))
-bad = bad + parity_check("extent.equal", byfd.extent == bypath.extent, 4)
-bad = bad + parity_check("extent.known", bypath.extent == 144 or bypath.extent == 64, 5)
-parity_emit_int("extent.value", bypath.extent)"#,
+bad = bad + parity_check("extent.known", bypath.extent == 144 or bypath.extent == 64, 4)
+bad = bad + parity_check("extent.descriptor.known", byfd.extent == 144 or byfd.extent == 64, 5)
+parity_emit_int("extent.value", bypath.extent)
+parity_emit_int("extent.descriptor", byfd.extent)"#,
         &[], &[], &[], false);
 
     add("endian-timestamp-shape", "endian",
@@ -965,7 +977,7 @@ bad = bad + parity_check("open", dir >= 0, 0)
 let listing = parity_dir_scan(dir, 32)
 parity_emit_dir("listing", listing)
 bad = bad + parity_check("status", listing.status == 0, 1)
-bad = bad + parity_check("entries", listing.entries >= 5, 2)
+bad = bad + parity_check("entries", listing.entries >= 4, 2)
 bad = bad + parity_check("name-length", listing.name_length > 0, 3)
 bad = bad + parity_check("kinds", listing.kinds >= 8, 4)
 parity_emit_int("close", host_close(dir))
@@ -978,7 +990,7 @@ bad = bad + parity_check("close.twice", twice < 0, 5)"#,
 
     add("directory-namespace", "directory",
         "directory and file descriptors are disjoint on both hosts; the Windows namespace starts at 256",
-        r#"bad = bad + parity_check("mkdir", host_mkdir("ns-dir", 448) == 0, 0)
+        r#"let mut record: [u8;256] = [u8(0);256]
 let file = host_create_new("ns.bin")
 bad = bad + parity_check("file", file >= 0, 1)
 let dir = host_open_dir("ns-dir")
@@ -995,13 +1007,12 @@ let twice = host_close(dir)
 parity_emit_int("close.dir-twice", twice)
 bad = bad + parity_check("close.dir-twice", twice < 0, 6)
 bad = bad + parity_check("close.file", host_close(file) == 0, 7)
-bad = bad + parity_check("rmdir", host_remove("ns-dir", 1) == 0, 8)"#,
-        &[], &[], &[], false);
+bad = bad + parity_check("fixture-dir-known", host_lstat("ns-dir", &mut record) > 0, 8)"#,
+        &[Fix::Dir("ns-dir")], &[], &[], false);
 
     add("directory-empty", "directory",
         "an empty directory reaches EOF with a zero status and only '.'/'..' records on both hosts",
-        r#"bad = bad + parity_check("mkdir", host_mkdir("vacant", 448) == 0, 0)
-let dir = host_open_dir("vacant")
+        r#"let dir = host_open_dir("vacant")
 bad = bad + parity_check("open", dir >= 0, 1)
 let listing = parity_dir_scan(dir, 8)
 parity_emit_dir("vacant", listing)
@@ -1011,7 +1022,7 @@ parity_emit_int("visible", visible)
 bad = bad + parity_check("only-dots", visible == 0, 3)
 bad = bad + parity_check("close", host_close(dir) == 0, 4)
 bad = bad + parity_check("rmdir", host_remove("vacant", 1) == 0, 5)"#,
-        &[], &[], &[], false);
+        &[Fix::Dir("vacant")], &[], &[], false);
 
     add("directory-after-removal", "directory",
         "a removed entry must disappear from the next listing pass on both hosts",

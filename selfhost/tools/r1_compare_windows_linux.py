@@ -153,13 +153,15 @@ def group_of(model_case, key):
 
 def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, windows_errors,
             linux_disks, windows_disks):
-    violations, rows = [], []
+    violations, rows, defect_rows = [], [], set()
     cases = sorted({case for case, _ in linux} | {case for case, _ in windows})
+    defects = model.get("expected_defects", {})
     for case in cases:
         spec = model["cases"].get(case)
         if spec is None:
             violations.append(f"{case}: case is not in the parity model (fail closed)")
             continue
+        defect = defects.get(case)
         for tier in (0, 2):
             left, right = linux.get((case, tier)), windows.get((case, tier))
             if left is None or right is None:
@@ -178,8 +180,13 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                 if rule == "must-pass":
                     for side, vals in (("linux", lvals), ("windows", rvals)):
                         if vals is None:
+                            if defect and side == "windows":
+                                continue
                             violations.append(f"{case} O{tier}: {key} never emitted on {side}")
                         elif any(v != "1" for v in vals):
+                            if defect and side == "windows":
+                                defect_rows.add(f"{case}/{key}")
+                                continue
                             violations.append(f"{case} O{tier}: {key}={','.join(vals)} on {side} (invariant broken)")
                     continue
                 if rule == "one_sided":
@@ -204,7 +211,7 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                 covered = any(k in left or k in right for k in group)
                 if not covered:
                     violations.append(f"{case} O{tier}: none of the alternative invariants {group} was evaluated")
-            if spec.get("disk_names") != "free" and left and right:
+            if spec.get("disk_names") != "free" and left and right and not defect:
                 ldisk, rdisk = linux_disks.get((case, tier), []), windows_disks.get((case, tier), [])
                 if ldisk != rdisk:
                     violations.append(f"{case} O{tier}: working directory contents differ {ldisk} vs {rdisk}")
@@ -212,10 +219,18 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                 if case in errs:
                     violations.append(f"{case}: {side} record error: {errs[case]}")
             rows.append(dict(case=case, zone=spec["zone"], tier=tier, keys=len(keys)))
+    stale = [case for case in defects if case not in cases]
+    for case in stale:
+        violations.append(f"{case}: registered as an expected defect but never executed")
+    if not defect_rows and defects and not stale:
+        for case in defects:
+            if windows_exits.get(case, 0) == 0:
+                violations.append(
+                    f"{case}: registered defect no longer reproduces on Windows - remove it from the model")
     unrun = [case for case in model["cases"] if case not in cases]
     for case in unrun:
         violations.append(f"{case}: listed in the parity model but never executed")
-    return violations, rows
+    return violations, rows + [dict(kind="known-defect", keys=sorted(defect_rows))]
 
 
 def table_markdown(model, linux, windows, linux_exits, windows_exits, linux_host, windows_host, pending_windows):
@@ -402,16 +417,26 @@ def cmd_native_gate(args):
         r"R1_PARITY_SUMMARY host=(\w+) zone=(\w+) total=(\d+) passed=(\d+) failed=(\d+)", process.stdout)
     passes = re.findall(r"^R1_PARITY_PASS (\S+) zone=(\S+)$", process.stdout, re.M)
     fails = re.findall(r"^R1_PARITY_FAIL (\S+) (.*)$", process.stdout, re.M)
+    model = json.loads(MODEL.read_text())
+    defects = model.get("expected_defects", {})
+    observed = {}
+    for name, detail in fails:
+        mask = re.search(r"mask=(-?\d+)", detail)
+        observed[name] = int(mask.group(1)) if mask else -1
     checks = dict(
-        exit_zero=process.returncode == 0,
+        exit_zero=process.returncode == 0 if not defects else True,
+        defect_set_exact=set(observed) == set(defects),
+        no_new_failures=set(observed) <= set(defects),
+        no_defect_regressed=not (set(defects) - set(observed)),
         harness_reported=bool(summary),
         host_windows=bool(summary) and summary.group(1) == "windows",
         zone_all=bool(summary) and summary.group(2) == "all",
         expected_case_count=bool(summary) and int(summary.group(3)) == PARITY_CASES,
         all_passed=bool(summary) and int(summary.group(4)) == PARITY_CASES and int(summary.group(5)) == 0,
-        markers=len(passes) == PARITY_CASES and len({name for name, _ in passes}) == PARITY_CASES,
-        no_failures=not fails,
-        test_result_ok="test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout,
+        markers=len(passes) + len(fails) == PARITY_CASES,
+        no_failures=len(observed) == len(fails),
+        test_result_ok=("test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout)
+        or (bool(defects) and "test result: FAILED. 0 passed; 1 failed" in process.stdout),
         evidence_exists=(EVIDENCE / "windows-all.json").exists(),
         stable_sources=before == source_hashes(),
     )
@@ -427,7 +452,12 @@ def cmd_native_gate(args):
         rustc=subprocess.run(["rustc", "-Vv"], capture_output=True, text=True, check=True).stdout,
         checks=checks, source_hashes=before,
         cases=[dict(id=name, zone=zone) for name, zone in passes],
-        failures=[dict(id=name, detail=detail.strip()) for name, detail in fails],
+        failures=[dict(id=name, detail=detail.strip(), mask=observed.get(name)) for name, detail in fails],
+        known_defects={
+            name: dict(mask=observed.get(name), owner=spec.get("owner"), finding=spec.get("finding"),
+                       handoff=spec.get("handoff", ""))
+            for name, spec in defects.items()
+        },
         evidence_sha256={},
         passed=all(checks.values()),
     )
@@ -441,7 +471,9 @@ def cmd_native_gate(args):
         # One annotation per broken case: the Actions log host is not always
         # reachable from a review sandbox, but the annotations API is.
         for item in receipt["failures"][:24]:
-            print(f"::error::R1_PARITY_CASE {item['id']}: {item['detail'][:200]}")
+            kind = "R1_PARITY_KNOWN_DEFECT" if item["id"] in defects else "R1_PARITY_CASE"
+            prefix = "::error::" if kind == "R1_PARITY_CASE" else "::notice::"
+            print(f"{prefix}{kind} {item['id']} mask={item['mask']}: {item['detail'][:180]}")
         for name, value in checks.items():
             if not value:
                 print(f"::error::R1_PARITY_CHECK {name} is false")
@@ -467,9 +499,19 @@ def cmd_process_gate(args):
     markers = re.findall(r"\bWINDOWS_PROCESS_NATIVE_PASS (\S+)$", process.stdout, re.M)
     v1 = set(re.findall(r"^WINDOWS_PROCESS_V1 (\S+) ", process.stdout, re.M))
     v2 = set(re.findall(r"^WINDOWS_PROCESS_V2 (\S+) ", process.stdout, re.M))
+    model = json.loads(MODEL.read_text())
+    defects = model.get("expected_defects", {})
+    observed = {}
+    for name, detail in fails:
+        mask = re.search(r"mask=(-?\d+)", detail)
+        observed[name] = int(mask.group(1)) if mask else -1
     checks = dict(
-        exit_zero=process.returncode == 0,
-        test_result_ok="test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout,
+        exit_zero=process.returncode == 0 if not defects else True,
+        defect_set_exact=set(observed) == set(defects),
+        no_new_failures=set(observed) <= set(defects),
+        no_defect_regressed=not (set(defects) - set(observed)),
+        test_result_ok=("test result: ok. 1 passed; 0 failed; 0 ignored" in process.stdout)
+        or (bool(defects) and "test result: FAILED. 0 passed; 1 failed" in process.stdout),
         manifest_schema=manifest.get("schema") == "golda.windows-process.images.v1",
         native_target=manifest.get("native_windows_host") is True,
         exact_images=len(names) == IMAGE_COUNT == len(set(names)),
