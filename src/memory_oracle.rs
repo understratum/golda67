@@ -211,7 +211,7 @@ impl Machine<'_>{
             self.tick()?;let mut frame=Frame {slots:Vec::new()};
             for l in &f.locals{let width=self.width(&l.ty)?;if l.qword_count!=0&&l.qword_count.checked_mul(8).is_none_or(|n|n<width){return Err(invalid("undersized local backing"));}frame.slots.push(self.allocate(width,false,false)?);}
             for (v,(_,ty,slot)) in args.into_iter().zip(&f.params){if self.local_type(f,*slot)?!=ty{return Err(invalid("parameter/local schema mismatch"));}self.bind(f,&frame,*slot,v)?;}
-            let flow=self.body(f,&frame,&f.body);
+            let flow=self.body(f,&frame,&f.body,0);
             // Every returned frame address becomes dead, even if nested in a
             // scalar lane/aggregate. Object tags preserve identity through copies.
             for ptr in &frame.slots{let o=&mut self.objects[ptr.object];o.live=false;o.generation+=1;}
@@ -302,7 +302,7 @@ impl Machine<'_>{
                 self.view(Value::Address(p),n as i64,&Type::Str)
             },
             StrByteAt=>{let Value::View(p,n)=get(0)? else{return Err(invalid("str_byte_at requires view"));};let index=get(1)?.word()?;if index<0||index as usize>=n {Ok(Value::Word(-1))}else{self.raw_read(&self.offset(&p,index as usize)?,1,None)}},
-            AllocBuf|DmaAlloc=>{let n=get(0)?.word()?;let n=usize::try_from(n).map_err(|_|invalid("negative allocation size"))?;let bytes=n.checked_mul(8).ok_or_else(||invalid("allocation extent overflow"))?;let p=self.allocate(bytes,true,true)?;Ok(Value::Owner(p,n,if func==AllocBuf{Resource::Buffer}else{Resource::Dma}))},
+            AllocBuf|DmaAlloc=>{let n=get(0)?.word()?;let n=usize::try_from(n).map_err(|_|invalid("negative allocation size"))?;let bytes=n.checked_mul(8).ok_or(OracleError::ResourceLimit)?;let p=self.allocate(bytes,true,true)?;Ok(Value::Owner(p,n,if func==AllocBuf{Resource::Buffer}else{Resource::Dma}))},
             FreeBuf|DmaFree=>{let v=get(0)?;let Value::Owner(p,_,kind)=v else{return Err(invalid("free requires owner"));};if kind!=if func==FreeBuf{Resource::Buffer}else{Resource::Dma}{return Err(invalid("free resource kind mismatch"));}self.access(&p,0,true)?;let o=&mut self.objects[p.object];if !o.heap||p.offset!=0{return Err(invalid("free requires whole heap allocation"));}o.live=false;o.generation+=1;Ok(Value::Void)},
             BufLen|Len|SliceLen|StrLen|FatPtrRawLen=>{let v=get(0)?;if let Value::Owner(p,_,_) = &v{self.access(p,0,false)?;}Ok(Value::Word(v.len()? as i64))},
             FatPtrRawPtr=>Ok(Value::Address(get(0)?.pointer()?.clone())),
@@ -326,19 +326,23 @@ impl Machine<'_>{
             _=>Err(OracleError::Unsupported(format!("intrinsic {func:?}"))),
         }
     }
-    fn body(&mut self,f:&SirFunc,frame:&Frame,body:&[SirStmt])->Result<Flow>{
+    fn body(&mut self,f:&SirFunc,frame:&Frame,body:&[SirStmt],depth:usize)->Result<Flow>{
+        // R1/C2: statement-nesting guard (mirrors expr depth
+        // 256). Was: unbounded recursion -- a 100k-deep nested
+        // If aborted the host process instead of erroring.
+        if depth>=256{return Err(OracleError::ResourceLimit);}
         for s in body{self.tick()?;let flow=match s{
             SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{let value=self.expr(f,frame,init,0)?;self.bind(f,frame,*slot,value)?;Flow::Next},
             SirStmt::IndexAssign {base_slot,idx,val}=>{let index=self.expr(f,frame,idx,0)?.word()?;let Type::Array(elem,n)=self.local_type(f,*base_slot)? else{return Err(invalid("index store of non-array"));};if index<0||index as usize>=*n{return Err(invalid("direct array store out of bounds"));}let at=self.offset(self.slot(frame,*base_slot)?,index as usize*self.width(elem)?)?;let v=self.expr(f,frame,val,0)?;let canon=self.canon(&v,elem);self.write(&at,elem,v)?;if let Some(value)=canon{self.observations.push(Observation::ArrayWrite {slot:*base_slot,index,value});}Flow::Next},
             SirStmt::FieldAssign {base_slot,offset_slots,val}=>{let Type::Struct(name)=self.local_type(f,*base_slot)? else{return Err(invalid("field store of non-struct"));};let ty=self.schema(name)?.get(*offset_slots).ok_or_else(||invalid("field outside schema"))?.1.clone();let at=self.offset(self.slot(frame,*base_slot)?,offset_slots*8)?;let v=self.expr(f,frame,val,0)?;let v=self.check(v,&ty)?;self.raw_write(&at,8,v)?;Flow::Next},
             SirStmt::Expr(e)=>{self.expr(f,frame,e,0)?;Flow::Next},
             SirStmt::Return(e)=>Flow::Return(if let Some(e)=e{self.expr(f,frame,e,0)?}else{Value::Void}),
-            SirStmt::If {cond,then_body,else_body}=>{let b=self.expr(f,frame,cond,0)?.word()?!=0;self.body(f,frame,if b{then_body}else{else_body})?},
-            SirStmt::While {cond,body}=>{loop{if self.expr(f,frame,cond,0)?.word()?==0{break;}match self.body(f,frame,body)?{Flow::Next|Flow::Continue=>{},Flow::Break=>break,flow=>return Ok(flow)}}Flow::Next},
-            SirStmt::ForRange {iter_slot,start,end,body,..}=>{let mut i=self.expr(f,frame,start,0)?.word()?;let end=self.expr(f,frame,end,0)?.word()?;while i<end{self.bind(f,frame,*iter_slot,Value::Word(i))?;match self.body(f,frame,body)?{Flow::Next|Flow::Continue=>{},Flow::Break=>break,flow=>return Ok(flow)}i=i.wrapping_add(1);}Flow::Next},
-            SirStmt::Switch {scrut,cases,default_body}=>{let n=self.expr(f,frame,scrut,0)?.word()?;let body=cases.iter().find(|(keys,_)|keys.contains(&n)).map_or(default_body.as_slice(),|(_,body)|body.as_slice());self.body(f,frame,body)?},
+            SirStmt::If {cond,then_body,else_body}=>{let b=self.expr(f,frame,cond,0)?.word()?!=0;self.body(f,frame,if b{then_body}else{else_body},depth+1)?},
+            SirStmt::While {cond,body}=>{loop{if self.expr(f,frame,cond,0)?.word()?==0{break;}match self.body(f,frame,body,depth+1)?{Flow::Next|Flow::Continue=>{},Flow::Break=>break,flow=>return Ok(flow)}}Flow::Next},
+            SirStmt::ForRange {iter_slot,start,end,body,..}=>{let mut i=self.expr(f,frame,start,0)?.word()?;let end=self.expr(f,frame,end,0)?.word()?;while i<end{self.bind(f,frame,*iter_slot,Value::Word(i))?;match self.body(f,frame,body,depth+1)?{Flow::Next|Flow::Continue=>{},Flow::Break=>break,flow=>return Ok(flow)}i=i.wrapping_add(1);}Flow::Next},
+            SirStmt::Switch {scrut,cases,default_body}=>{let n=self.expr(f,frame,scrut,0)?.word()?;let body=cases.iter().find(|(keys,_)|keys.contains(&n)).map_or(default_body.as_slice(),|(_,body)|body.as_slice());self.body(f,frame,body,depth+1)?},
             SirStmt::TailCallSelf {args}=>{let mut values=Vec::new();for e in args{values.push(self.expr(f,frame,e,0)?);}Flow::Tail(values)},
-            SirStmt::CfgGraph {entry,blocks}=>{let mut pc=*entry;loop{self.tick()?;let b=blocks.get(pc).ok_or_else(||invalid("invalid CFG target"))?;match self.body(f,frame,&b.stmts)?{Flow::Next=>{},flow=>return Ok(flow)}match &b.term{SirCfgTerm::Jump(next)=>pc=*next,SirCfgTerm::Branch {cond,then_bb,else_bb}=>pc=if self.expr(f,frame,cond,0)?.word()?!=0{*then_bb}else{*else_bb},SirCfgTerm::Return(e)=>return Ok(Flow::Return(if let Some(e)=e{self.expr(f,frame,e,0)?}else{Value::Void})),SirCfgTerm::ExitCfg=>break}}Flow::Next},
+            SirStmt::CfgGraph {entry,blocks}=>{let mut pc=*entry;loop{self.tick()?;let b=blocks.get(pc).ok_or_else(||invalid("invalid CFG target"))?;match self.body(f,frame,&b.stmts,depth)?{Flow::Next=>{},flow=>return Ok(flow)}match &b.term{SirCfgTerm::Jump(next)=>pc=*next,SirCfgTerm::Branch {cond,then_bb,else_bb}=>pc=if self.expr(f,frame,cond,0)?.word()?!=0{*then_bb}else{*else_bb},SirCfgTerm::Return(e)=>return Ok(Flow::Return(if let Some(e)=e{self.expr(f,frame,e,0)?}else{Value::Void})),SirCfgTerm::ExitCfg=>break}}Flow::Next},
             SirStmt::Break=>Flow::Break,SirStmt::Continue=>Flow::Continue,
             SirStmt::Prefetch {..}=>Flow::Next,
             _=>return Err(OracleError::Unsupported(format!("statement {s:?}"))),
