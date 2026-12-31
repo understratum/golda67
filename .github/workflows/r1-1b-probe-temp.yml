@@ -21,7 +21,11 @@ jobs:
           cargo test --release --test r1_1b_probe_tmp -- --nocapture --test-threads=1 > r1b.raw 2>&1 || rc=$?
           { echo "rc=$rc sha=$GITHUB_SHA"; grep "^R1P \|^R1D \|panicked\|error\[" r1b.raw | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-900; } > r1b.txt
           tail -3 r1b.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: r1b-probe
-          path: r1b.txt
+      - name: Post probe output to PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
+          { echo '```'; head -c 60000 r1b.txt; echo '```'; } > comment.md
+          gh pr comment "$pr" --body-file comment.md
