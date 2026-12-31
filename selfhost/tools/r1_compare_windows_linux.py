@@ -70,6 +70,15 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _digest_or_missing(path):
+    """Evidence collection must never be the reason a gate cannot explain itself."""
+    try:
+        return digest(path)
+    except OSError as error:
+        print(f"::warning::R1_PARITY_EVIDENCE {Path(path).name}: {error}")
+        return f"missing:{error.errno}"
+
+
 def error_annotation(code, stdout, stderr):
     tail = "\n".join((stdout + "\n" + stderr).strip().splitlines()[-40:])
     return f"::error::R1 Windows parity gate failed (exit {code}):\n{tail}\n"
@@ -461,10 +470,10 @@ def cmd_native_gate(args):
         evidence_sha256={},
         passed=all(checks.values()),
     )
-    for name in ("windows-all.json", "windows-path.json"):
+    for name in ("windows-all.json", "native.json"):
         path = EVIDENCE / name
         if path.exists():
-            receipt["evidence_sha256"][name] = digest(path)
+            receipt["evidence_sha256"][name] = _digest_or_missing(path)
     (EVIDENCE / "native.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("R1 PARITY NATIVE", "PASS" if receipt["passed"] else "FAIL", json.dumps(checks))
     if not receipt["passed"]:
@@ -524,6 +533,10 @@ def cmd_process_gate(args):
                            for r in records if r.get("native")),
         stable_sources=before == source_hashes(),
     )
+    print("WINDOWS PROCESS NATIVE CHECKS", json.dumps(checks))
+    for name, value in checks.items():
+        if not value and os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::error::WINDOWS_PROCESS_CHECK {name} is false")
     receipt = dict(
         schema="golda.windows-process.native.v1",
         native_windows=True,
@@ -534,7 +547,8 @@ def cmd_process_gate(args):
         platform=platform.platform(), machine=platform.machine(), argv=argv,
         rustc=subprocess.run(["rustc", "-Vv"], capture_output=True, text=True, check=True).stdout,
         checks=checks, source_hashes=before,
-        records=[dict(r, sha256=digest(out / "images" / r["file"])) for r in records if r.get("native")],
+        records=[dict(r, sha256=_digest_or_missing(out / "images" / r.get("file", "")))
+                 for r in records if r.get("native")],
         passed=all(checks.values()),
     )
     (out / "native.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -569,7 +583,17 @@ def main():
     process = sub.add_parser("process-gate")
     process.set_defaults(func=cmd_process_gate)
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except SystemExit:
+        raise
+    except BaseException as error:  # noqa: BLE001 - a gate must always explain itself
+        import traceback
+
+        tail = traceback.format_exc().strip().splitlines()[-3:]
+        print(f"::error::R1_GATE_EXCEPTION {type(error).__name__}: {error}", file=sys.stderr)
+        print(" | ".join(tail), file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":
