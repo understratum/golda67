@@ -279,10 +279,10 @@ impl Model<'_,'_> {
             // stays N/A for D4 (source-level, A3).
             if self.f.locals[id].name=="__operand_snapshot"{continue}
             let Type::Slice {mutable,..}=&self.f.locals[id].ty else {continue};
-            live.push((d,*mutable));
+            live.push((id,d,*mutable));
         }
         for i in 0..live.len(){for j in i+1..live.len(){
-            let ((a,ma),(b,mb))=(live[i],live[j]);
+            let ((ia,a,ma),(ib,b,mb))=(live[i],live[j]);
             if a.token.is_some()&&a.token==b.token{continue}
             if !(ma||mb){continue}
             if crate::sir_descriptors::local_ranges_may_overlap(a,b){return Err(error(self.f,&format!("P8NAMES {}#{ia}:{} {}#{ib}:{}",self.f.locals[ia].name,ma,self.f.locals[ib].name,mb)));}
