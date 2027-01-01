@@ -267,6 +267,45 @@ fn property_builder() -> int {
     return 0
 }
 
+fn reserve_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_builder_init(710, black_box(1), &mut state)
+    storage = r2_builder_push(storage, &mut state, 65)
+    let old = r2_builder_handle(&state, 0)
+    storage = r2_builder_reserve(storage, &mut state, black_box(100))
+    assert(state[5] == R2_OK and r2_builder_capacity(&state) >= 100)
+    assert(r2_builder_len(&state) == 1)
+    storage = r2_builder_unpack(storage, &mut state, old)
+    assert(state[5] == R2_ERR_STALE)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+
+    // A no-op reserve does not invalidate a current handle.
+    let revision = state[3]
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_reserve(storage, &mut state, black_box(1))
+    assert(state[3] == revision and state[5] == R2_OK)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+
+    // A failed reserve preserves capacity, revision, contents, and the owner.
+    let capacity = state[1]
+    let revision = state[3]
+    storage = r2_builder_reserve(storage, &mut state, black_box(576460752303423488))
+    assert(state[5] < 0 and state[1] == capacity and state[3] == revision)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+    storage = r2_builder_reserve(storage, &mut state, black_box(9223372036854775807))
+    assert(state[5] == R2_ERR_OVERFLOW and state[1] == capacity and state[3] == revision)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+    assert(r2_builder_free(storage, &mut state) == 0)
+    return 0
+}
+
 fn large_vector() -> int {
     let mut state: [int; 8] = [0; 8]
     let mut storage = r2_vec_init(500, black_box(1), &mut state)
@@ -321,6 +360,9 @@ test "R2 Vec growth invalidation reuse and negative handles" {
 test "R2 packed byte builder growth invalidation and reuse" {
     assert(builder_semantics() == 0)
 }
+test "R2 byte builder transactional reserve" {
+    assert(reserve_semantics() == 0)
+}
 test "R2 typed arena alignment exhaustion and invalidation" {
     assert(arena_semantics() == 0)
 }
@@ -340,6 +382,7 @@ fn main() -> int {
     assert(arithmetic_edges() == 0)
     assert(vector_semantics() == 0)
     assert(builder_semantics() == 0)
+    assert(reserve_semantics() == 0)
     assert(arena_semantics() == 0)
     assert(allocation_failures() == 0)
     assert(negative_handles() == 0)
