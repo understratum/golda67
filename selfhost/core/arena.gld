@@ -1,0 +1,185 @@
+// R2 fixed-capacity word arena with nominal typed handles.
+//
+// The arena does not reallocate.  Consequently allocation alone does not
+// invalidate existing handles; clear advances revision, free retires the
+// lifecycle, and reinitialization after free advances revision again.
+// `element_words` is the typed
+// element stride in OwnedBuf words and must be a positive power of two.  A
+// handle's `words` field is the complete allocated range, including padding for
+// a typed element; callers use checked multiplication when constructing it.
+
+import "storage.gld"
+
+struct R2ArenaHandle {
+    owner: int,
+    revision: int,
+    index: int,
+    words: int,
+}
+
+fn r2_arena_init(owner_id: int, capacity_words: int, element_words: int, state: &mut [int]) -> OwnedBuf {
+    r2_require_state(state)
+    assert(state[6] != R2_LIFE_LIVE)
+    if capacity_words < 0 or element_words <= 0 or not r2_is_power_of_two(element_words) {
+        return r2_init_storage(owner_id, -1, 0, element_words, state)
+    }
+    let storage = r2_init_storage(owner_id, capacity_words, capacity_words, element_words, state)
+    if state[5] == R2_OK {
+        let mut i = 0
+        while i < capacity_words {
+            buf_write(storage, i, 0)
+            i = i + 1
+        }
+    }
+    return storage
+}
+
+fn r2_arena_handle(state: &[int], index: int, words: int) -> R2ArenaHandle {
+    if len(state) < R2_STATE_WORDS {
+        return R2ArenaHandle::{ owner: -1, revision: -1, index: -1, words: -1 }
+    }
+    return R2ArenaHandle::{ owner: state[2], revision: state[3], index: index, words: words }
+}
+
+fn r2_arena_used(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[0]
+}
+
+fn r2_arena_capacity(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[1]
+}
+
+// Allocate `words` words at the next suitably aligned offset.  The owner is
+// returned unchanged; state[4] receives the offset and state[5] receives zero
+// or a negative error.  Exhaustion is -12 and leaves used unchanged.  The whole
+// allocation is zeroed before a handle can be constructed from it.
+fn r2_arena_alloc(storage: OwnedBuf, state: &mut [int], words: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or buf_len(storage) != state[1] or words <= 0 or state[7] <= 0 {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let start = r2_checked_align_up(state[0], state[7])
+    if start < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let end = r2_checked_add(start, words)
+    if end < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    if end > state[1] {
+        state[4] = -1
+        state[5] = R2_ERR_NOMEM
+        return storage
+    }
+    let mut i = start
+    while i < end {
+        buf_write(storage, i, 0)
+        i = i + 1
+    }
+    state[0] = end
+    state[4] = start
+    state[5] = R2_OK
+    return storage
+}
+
+fn r2_arena_range_valid(actual_words: int, state: &[int], handle: R2ArenaHandle) -> bool {
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        return false
+    }
+    if actual_words != state[1] or state[7] <= 0 or handle.index < 0 or handle.words <= 0 {
+        return false
+    }
+    if mod_or(handle.index, state[7], -1) != 0 { return false }
+    let end = r2_checked_add(handle.index, handle.words)
+    return end >= 0 and end <= state[0]
+}
+
+// Read one word from an allocated range.  `lane` is relative to handle.index;
+// the complete range was checked before the read.
+fn r2_arena_get(storage: OwnedBuf, state: &mut [int], handle: R2ArenaHandle, lane: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    if !r2_arena_range_valid(buf_len(storage), state, handle) or lane < 0 or lane >= handle.words {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let index = r2_checked_add(handle.index, lane)
+    if index < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let value = buf_read(storage, index, 0)
+    state[4] = value
+    state[5] = R2_OK
+    return storage
+}
+
+fn r2_arena_set(storage: OwnedBuf, state: &mut [int], handle: R2ArenaHandle, lane: int, value: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    if !r2_arena_range_valid(buf_len(storage), state, handle) or lane < 0 or lane >= handle.words {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let index = r2_checked_add(handle.index, lane)
+    if index < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    buf_write(storage, index, value)
+    state[4] = value
+    state[5] = R2_OK
+    return storage
+}
+
+// Clear without freeing the owner, but invalidate every existing handle.
+fn r2_arena_clear(storage: OwnedBuf, state: &mut [int]) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or buf_len(storage) != state[1] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let next_revision = r2_checked_add(state[3], 1)
+    if next_revision < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        // Metadata is retired; the returned owner is still live and must be freed.
+        state[6] = R2_LIFE_FREED
+        return storage
+    }
+    let mut i = 0
+    while i < state[1] {
+        buf_write(storage, i, 0)
+        i = i + 1
+    }
+    state[0] = 0
+    state[3] = next_revision
+    state[4] = -1
+    state[5] = R2_OK
+    return storage
+}
+
+fn r2_arena_free(storage: OwnedBuf, state: &mut [int]) -> int {
+    return r2_free(storage, state)
+}

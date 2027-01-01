@@ -1,0 +1,145 @@
+// R2 growable word vector.  See storage.gld for the split-owner invariant.
+// The public handle contains no pointer: access validates owner id + revision
+// against metadata, then validates metadata against the actual buffer length.
+
+import "storage.gld"
+
+struct R2VecHandle {
+    owner: int,
+    revision: int,
+    index: int,
+}
+
+// Vec capacity and OwnedBuf length are both measured in words.
+fn r2_vec_init(owner_id: int, capacity: int, state: &mut [int]) -> OwnedBuf {
+    return r2_init_storage(owner_id, capacity, capacity, 1, state)
+}
+
+fn r2_vec_handle(state: &[int], index: int) -> R2VecHandle {
+    if len(state) < R2_STATE_WORDS {
+        return R2VecHandle::{ owner: -1, revision: -1, index: -1 }
+    }
+    return R2VecHandle::{ owner: state[2], revision: state[3], index: index }
+}
+
+// Return -1 for an invalid/freed handle state, otherwise the checked length.
+fn r2_vec_len(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[0]
+}
+
+fn r2_vec_capacity(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[1]
+}
+
+// Read one word through a handle.  On success the word is in state[4], state[5]
+// is zero and the original storage owner is returned.  On every rejection the
+// storage is returned unchanged and the error is in state[5].
+fn r2_vec_get(storage: OwnedBuf, state: &mut [int], handle: R2VecHandle) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    let actual = buf_len(storage)
+    if state[1] != actual or handle.index < 0 or handle.index >= state[0] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let value = buf_read(storage, handle.index, 0)
+    state[4] = value
+    state[5] = R2_OK
+    return storage
+}
+
+// Write one word through a handle.  The value is deliberately an argument, not
+// a field assignment: Golda rejects invalid typed field stores of linear owners.
+fn r2_vec_set(storage: OwnedBuf, state: &mut [int], handle: R2VecHandle, value: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    if state[1] != buf_len(storage) or handle.index < 0 or handle.index >= state[0] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    buf_write(storage, handle.index, value)
+    state[4] = value
+    state[5] = R2_OK
+    return storage
+}
+
+fn r2_vec_push(storage: OwnedBuf, state: &mut [int], value: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or state[1] != buf_len(storage) {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let old_len = state[0]
+    let old_cap = state[1]
+    let old_revision = state[3]
+    let next_len = r2_checked_add(old_len, 1)
+    if next_len < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    if old_len < old_cap {
+        buf_write(storage, old_len, value)
+        state[0] = next_len
+        state[4] = old_len
+        state[5] = R2_OK
+        return storage
+    }
+
+    // Conservative growth policy: at least eight words, then checked doubling,
+    // never below the required length.  It never silently returns the old length
+    // on a full buffer and never discards the previous owner.
+    // This is a policy choice, not an allocation guarantee: callers handle the
+    // returned negative host status and can retry after freeing other storage.
+    let growth = r2_checked_growth(old_cap, next_len)
+    if growth <= old_cap or growth < next_len {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let next_revision = r2_checked_add(old_revision, 1)
+    if next_revision < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        // Metadata is retired; the returned owner is still live and must be freed.
+        state[6] = R2_LIFE_FREED
+        return storage
+    }
+    let mut status: [int; 1] = [0]
+    let next = try_resize_buf(storage, growth, &mut status)
+    state[3] = next_revision
+    if status[0] == R2_OK {
+        buf_write(next, old_len, value)
+        state[0] = next_len
+        state[1] = growth
+        state[4] = old_len
+        state[5] = R2_OK
+        state[6] = R2_LIFE_LIVE
+    } else {
+        // try_resize_buf preserves contents on failure and returns the usable
+        // original owner.  Keep len/capacity/revision live for a retry or read.
+        state[0] = old_len
+        state[1] = old_cap
+        state[4] = -1
+        state[5] = status[0]
+        state[6] = R2_LIFE_LIVE
+    }
+    return next
+}
+
+fn r2_vec_free(storage: OwnedBuf, state: &mut [int]) -> int {
+    return r2_free(storage, state)
+}
