@@ -125,12 +125,12 @@ fn r2_scale_contour_gates_fire_on_fake_compilers() {
 /// a missing number in a report. The stand-in compiler's thresholds (build accepts <= 128 objects,
 /// check accepts <= 64) are the only numbers asserted here, and they are properties of the fake,
 /// not measurements of the real compiler, so this test publishes nothing about B0.
+/// Not compiled on Windows at all: the stand-in compiler is a POSIX shell script and the
+/// permissions API used to install it is unix-only, so an `if cfg!` guard inside the body would
+/// still fail to build the test crate on the windows lane.
+#[cfg(unix)]
 #[test]
 fn r2_scale_records_publish_located_walls_and_growth_fits() {
-    if !cfg!(unix) {
-        eprintln!("skip: the stand-in compiler is a POSIX shell script");
-        return;
-    }
     let contour = script("r2_scale_contour.py");
     let root = std::env::temp_dir().join(format!("golda-r2-records-{}", std::process::id()));
     let release = root.join("release");

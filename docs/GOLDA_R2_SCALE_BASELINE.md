@@ -303,8 +303,8 @@ r2_scale_records_publish_located_walls_and_growth_fits` прогоняет ко�
 компиляторе (пороги 128/64 — свойства фейка, а не B0) и требует наличия `R2_SCALE_GROWTH_FIT` с
 ключами `accepted_rungs`, `ms_per_object_fit`, `kib_per_object_fit`, `refused_at_objects`, записей
 `R2_SCALE_WALL` с обоими глаголами, ячейки `shape=tree`, grouped-аннотаций в лимите 10 на step и
-разделов отчёта «Located walls», «Growth of the accepted region», «Method». Появился этот тест не
-случайно — см. §7.
+разделов отчёта «Located walls», «Growth of the accepted region», «Method». Тест под `#[cfg(unix)]`
+(стенд-ин — POSIX shell, а windows-лента компилирует тот же crate). Появился он не случайно — §7.
 
 ## 5. План выбора sparse vs dense — выведен из §4, решение не принимается
 
