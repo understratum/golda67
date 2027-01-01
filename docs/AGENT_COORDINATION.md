@@ -4271,3 +4271,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   требуется; вариант (a) отклонён
   как ломающий изменение языка вне
   объёма среза.
+- 2027-01-01: A2 срез 1c СМЕРЖЕН #271
+  `441fd2c` (head 6917f7b, +106/-3,
+  только tests/r1_bit_width_tests.rs;
+  coordinator diff прочитан полностью;
+  20/20 exact head лично, включая
+  compiler и full-full-c2-rest-a;
+  MERGEABLE/CLEAN). Wrap-правка в
+  frontend.rs откачена полностью
+  (diff по src/ против main пуст),
+  std_catalog.rs не тронут. Пины:
+  promotion-матрица сдвигов 17x24
+  по спецификации из комментария
+  (counts {0,1,n-1,n,n+1,63},
+  runtime+const, native O0-O3 +
+  reference_eval); typed let/cast и
+  E0103 пины #270 без изменений;
+  ETXTBSY-retry в тест-хелпере.
+  Вопрос A2 про int-контекст закрыт
+  решением d863646: promotion —
+  семантика операторов, не дефект.
+  Срез 1 завершён целиком (1+1b+1c).
+  Далее A2: срез 2 (MulHi64/UMulHi64,
+  endian IO, CPU query) по
+  замер-паттерну, затем срез 3
+  (C2 budgets). Осталось: #268 A7,
+  #263 A1 последним.
