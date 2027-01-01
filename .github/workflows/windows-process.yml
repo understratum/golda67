@@ -107,11 +107,27 @@ jobs:
       RUST_MIN_STACK: '16777216'
     steps:
       - uses: actions/checkout@v4
+      # C3 (linux half): the corpus returns its invariant mask as the exit status,
+      # which Unix truncates to 8 bits, so a probe >= 8 could fail unseen here. The
+      # gate below reads the mask the corpus now emits on stdout instead, and it must
+      # run even when the test step is red - that is exactly when its annotations are
+      # the only readable report (Actions logs and artifacts are not always
+      # downloadable, hence R1_LINUX_EVIDENCE / R1_LINUX_MASKS).
       - name: Execute R1 parity corpus as native Linux images
+        continue-on-error: true
         run: |
           mkdir -p tmp_bench/windows_parity
-          cargo test --test windows_process_tests r1_parity_windows_linux_corpus -- --exact --nocapture
+          cargo test --test windows_process_tests r1_parity_windows_linux_corpus -- --exact --nocapture \
+            > tmp_bench/windows_parity/cargo.log 2>&1
+          echo $? > tmp_bench/windows_parity/cargo.rc
+          tail -n 60 tmp_bench/windows_parity/cargo.log
+      - name: Validate Linux native evidence (emitted invariant mask)
+        if: always()
+        run: |
+          python3 selfhost/tools/r1_compare_windows_linux.py linux-gate
+          exit $?
       - name: Verify fresh observations against the committed Linux baseline
+        if: always()
         run: |
           python3 selfhost/tools/r1_compare_windows_linux.py verify-baseline \
             --fresh tmp_bench/windows_parity/linux-all.json \
@@ -123,5 +139,6 @@ jobs:
           name: r1-parity-linux-observations
           path: |
             tmp_bench/windows_parity/*.json
+            tmp_bench/windows_parity/cargo.log
             tmp_bench/windows_parity/images/linux/*.elf
           if-no-files-found: warn

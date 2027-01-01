@@ -445,6 +445,94 @@ def cmd_verify_baseline(args):
     return 0
 
 
+def cmd_linux_gate(args):
+    """Validate the Linux half of the parity corpus, fail closed on the mask.
+
+    The corpus program returns its invariant mask as the process exit status and
+    the Unix ABI truncates that status to 8 bits, so a probe numbered >= 8 used to
+    fail without leaving any trace in the evidence: the committed baseline at
+    5b06314 contains exactly that shape (check.cleanup-dir=0 reported with
+    exit 0). Since the corpus now emits mask.total on stdout, this leg can demand
+    the truth: mask reported for every record, and zero for every record, because
+    the Linux half carries no registered defects - expected_defects is a native
+    Windows registry and borrowing it here would hide Linux regressions.
+
+    The step also mirrors the image fingerprints into annotations. Actions
+    artifacts and job logs are not reachable from a review sandbox (the blob host
+    returns EOF), so the annotations are the only channel by which a reviewer -
+    or this agent without a local toolchain - can reproduce the evidence file
+    byte for byte after a corpus change.
+    """
+    os.chdir(ROOT)
+    path = EVIDENCE / "linux-all.json"
+    doc = json.loads(path.read_text()) if path.exists() else {}
+    records = doc.get("records", [])
+    per = {}
+    for record in records:
+        text = bytes.fromhex(record.get("stdout", "")).decode("utf-8", "replace")
+        found = re.search(r"mask\.total=(-?\d+);", text)
+        per[(record["id"], int(record["tier"]))] = dict(
+            image=record.get("image", ""),
+            exit=int(record.get("exit", -1)),
+            error=record.get("error", ""),
+            mask=int(found.group(1)) if found else None,
+            stderr=bool(record.get("stderr")),
+            stdout=text,
+        )
+    present = bool(per)
+    checks = dict(
+        evidence_present=path.exists(),
+        manifest_schema=doc.get("schema") == SCHEMA,
+        host_linux=doc.get("host") == "linux",
+        zone_all=doc.get("zone_filter") == "all",
+        record_count=len(records) == PARITY_CASES * 2,
+        mask_reported=present and all(row["mask"] is not None for row in per.values()),
+        mask_zero=present and all(row["mask"] == 0 for row in per.values()),
+        exit_zero=present and all(row["exit"] == 0 for row in per.values()),
+        no_record_error=present and all(not row["error"] for row in per.values()),
+        no_child_stderr=present and all(not row["stderr"] for row in per.values()),
+    )
+    rc_file = EVIDENCE / "cargo.rc"
+    if rc_file.exists():
+        checks["cargo_test_ok"] = rc_file.read_text().strip() == "0"
+    print("R1 LINUX CHECKS", json.dumps(checks))
+    for name, value in checks.items():
+        if not value and os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::error::R1_LINUX_CHECK {name} is false")
+    # A missing mask is one check failure, not one per record: only genuinely
+    # broken records get their own annotation, so the log stays readable.
+    failing = [(key, row) for key, row in sorted(per.items())
+               if (row["mask"] not in (0, None)) or row["exit"] != 0 or row["error"] or row["stderr"]]
+    print("R1_LINUX_MASKS " + json.dumps(
+        {f"{case}/O{tier}": row["mask"] for (case, tier), row in sorted(per.items())}, separators=(",", ":")))
+    for (case, tier), row in failing[:24]:
+        print(f"::error::R1_LINUX_CASE {case} O{tier} mask={row['mask']} exit={row['exit']} "
+              f"error={row['error'][:80]}")
+        for line in row["stdout"].split(";")[:3]:
+            if line:
+                print(f"::notice::R1_LINUX_DETAIL {case} O{tier} | {line[:120]}")
+    fingerprint_rows = [f"{case}/O{tier}={row['image']}" for (case, tier), row in sorted(per.items())]
+    for start in range(0, len(fingerprint_rows), 20):
+        print("::notice::R1_LINUX_EVIDENCE " + ",".join(fingerprint_rows[start:start + 20]))
+    receipt = dict(
+        schema="golda.r1.parity.linux-gate.v1",
+        host="linux",
+        platform=platform.platform(),
+        checks=checks,
+        records=[dict(case=case, tier=tier, **{key: value for key, value in row.items() if key != "stdout"})
+                 for (case, tier), row in sorted(per.items())],
+        passed=all(checks.values()),
+    )
+    out = EVIDENCE / "linux-gate.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(receipt, indent=2) + "\n")
+    print("R1 LINUX GATE", "PASS" if receipt["passed"] else "FAIL",
+          f"records={len(per)} failing={len(failing)}")
+    if not receipt["passed"] and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::R1 Linux gate failed: {json.dumps({k: v for k, v in checks.items() if not v})}")
+    return 0 if receipt["passed"] else 1
+
+
 def cmd_native_gate(args):
     if not windows_host_required():
         print("NATIVE_WINDOWS_REQUIRED: the R1 parity corpus gate needs an actual Windows x86-64 host", file=sys.stderr)
@@ -611,6 +699,8 @@ def main():
     verify.add_argument("--baseline")
     verify.add_argument("--out")
     verify.set_defaults(func=cmd_verify_baseline)
+    linux = sub.add_parser("linux-gate")
+    linux.set_defaults(func=cmd_linux_gate)
     native = sub.add_parser("native-gate")
     native.set_defaults(func=cmd_native_gate)
     process = sub.add_parser("process-gate")

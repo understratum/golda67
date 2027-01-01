@@ -10,7 +10,8 @@
     "host_values": "value must belong to the documented set for that host",
     "conditional-pass": "an invariant whose surrounding branch is host-conditional: if the host evaluated it, it must hold; absence is legal because the branch itself is host-dependent",
     "alternatives": "a pair of host-conditional branches that must not both be skipped",
-    "expected_defects": "Cases whose native Windows failure is a registered runtime defect rather than a harness assumption. The parity gate requires the observed failing set to equal this registry: a new failure fails the gate, a registered failure that stops reproducing also fails it. An entry may list 'keys': the emitted values this defect explains, which the comparator reports as a known defect instead of a violation. The exemption is per key and per registered case only."
+    "expected_defects": "Cases whose native Windows failure is a registered runtime defect rather than a harness assumption. The parity gate requires the observed failing set to equal this registry: a new failure fails the gate, a registered failure that stops reproducing also fails it. An entry may list 'keys': the emitted values this defect explains, which the comparator reports as a known defect instead of a violation. The exemption is per key and per registered case only.",
+    "mask.total": "Every case emits its invariant mask on stdout because the Unix exit status is truncated to 8 bits; free by design - the per-case checks carry the contract, the mask is harness bookkeeping."
   },
   "reasons": {
     "record extent": "Linux copies the full 144-byte struct stat through __rt_host_fstat/lstat; the Windows providers publish their own records: GWM1 (64 bytes, descriptor) and GWP1 (72 bytes, path). The parity decoder derives `extent` from the record header, so this row is a contract fact, not a defect.",
@@ -32,6 +33,7 @@
     "path-stat-shape": {
       "zone": "path",
       "free": [
+        "mask.total",
         "lstat.raw",
         "fstat.raw",
         "fstat.value.raw"
@@ -114,7 +116,10 @@
       ]
     },
     "path-missing": {
-      "zone": "path"
+      "zone": "path",
+      "free": [
+        "mask.total"
+      ]
     },
     "path-empty-and-nul": {
       "zone": "path",
@@ -124,6 +129,9 @@
       "polarity": [
         "lstat.empty",
         "mkdir.nul"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "path-trailing-dot": {
@@ -156,6 +164,7 @@
         "spaced.epoch"
       ],
       "free": [
+        "mask.total",
         "base.raw",
         "base.policy"
       ],
@@ -220,6 +229,7 @@
         "alias.epoch"
       ],
       "free": [
+        "mask.total",
         "base.raw"
       ],
       "host_values": {
@@ -264,6 +274,7 @@
     "path-reserved-device": {
       "zone": "path",
       "free": [
+        "mask.total",
         "create",
         "write",
         "close",
@@ -328,6 +339,7 @@
         "stream.close"
       ],
       "free": [
+        "mask.total",
         "base.raw"
       ],
       "host_values": {
@@ -369,6 +381,7 @@
     "path-repeated-separators": {
       "zone": "path",
       "free": [
+        "mask.total",
         "base.raw"
       ],
       "host_values": {
@@ -426,11 +439,15 @@
       ],
       "reason": [
         "errno mapping"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "identity-hardlink": {
       "zone": "identity",
       "free": [
+        "mask.total",
         "a.raw",
         "b.raw"
       ],
@@ -482,6 +499,7 @@
         "rename.conflict"
       ],
       "free": [
+        "mask.total",
         "origin.raw",
         "moved.raw"
       ],
@@ -534,6 +552,7 @@
         "open_dir.on-file"
       ],
       "free": [
+        "mask.total",
         "dir.size",
         "dir.links",
         "dir.raw",
@@ -602,6 +621,7 @@
         "fstat.closed"
       ],
       "free": [
+        "mask.total",
         "fstat.raw",
         "lstat.raw"
       ],
@@ -649,10 +669,16 @@
       ]
     },
     "endian-word-roundtrip": {
-      "zone": "endian"
+      "zone": "endian",
+      "free": [
+        "mask.total"
+      ]
     },
     "endian-synthetic-records": {
-      "zone": "endian"
+      "zone": "endian",
+      "free": [
+        "mask.total"
+      ]
     },
     "endian-real-extent": {
       "zone": "endian",
@@ -696,11 +722,15 @@
       "reason": [
         "record extent",
         "descriptor record undecodable on Windows"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "endian-timestamp-shape": {
       "zone": "endian",
       "free": [
+        "mask.total",
         "clock.raw"
       ],
       "host_values": {
@@ -738,7 +768,10 @@
       ]
     },
     "file-sequential": {
-      "zone": "file"
+      "zone": "file",
+      "free": [
+        "mask.total"
+      ]
     },
     "file-seek-origins": {
       "zone": "file",
@@ -747,11 +780,15 @@
       ],
       "reason": [
         "errno mapping"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "file-seek-beyond-eof": {
       "zone": "file",
       "free": [
+        "mask.total",
         "after.raw"
       ],
       "host_values": {
@@ -790,6 +827,7 @@
         "read.past-eof"
       ],
       "free": [
+        "mask.total",
         "truncated.raw"
       ],
       "host_values": {
@@ -819,7 +857,10 @@
       ]
     },
     "file-buffer-window": {
-      "zone": "file"
+      "zone": "file",
+      "free": [
+        "mask.total"
+      ]
     },
     "file-transfer-cap": {
       "zone": "file",
@@ -854,11 +895,15 @@
       },
       "reason": [
         "transfer cap"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "file-empty-and-zero": {
       "zone": "file",
       "free": [
+        "mask.total",
         "empty.raw"
       ],
       "host_values": {
@@ -892,6 +937,7 @@
         "open.bad-mode"
       ],
       "free": [
+        "mask.total",
         "fd",
         "reopened"
       ],
@@ -902,14 +948,21 @@
       "conditional_checks": []
     },
     "context-argv-echo": {
-      "zone": "context"
+      "zone": "context",
+      "free": [
+        "mask.total"
+      ]
     },
     "context-env-exact-key": {
-      "zone": "context"
+      "zone": "context",
+      "free": [
+        "mask.total"
+      ]
     },
     "context-self-identity": {
       "zone": "context",
       "free": [
+        "mask.total",
         "arg0.len",
         "arg0.separators"
       ],
@@ -918,10 +971,16 @@
       ]
     },
     "memory-owned-status": {
-      "zone": "memory"
+      "zone": "memory",
+      "free": [
+        "mask.total"
+      ]
     },
     "memory-zeroed-pages": {
-      "zone": "memory"
+      "zone": "memory",
+      "free": [
+        "mask.total"
+      ]
     },
     "directory-listing-aggregate": {
       "zone": "directory",
@@ -929,6 +988,7 @@
         "close.twice"
       ],
       "free": [
+        "mask.total",
         "open",
         "listing.calls",
         "listing.entries",
@@ -950,6 +1010,7 @@
         "close.dir-twice"
       ],
       "free": [
+        "mask.total",
         "file",
         "dir",
         "offset"
@@ -962,6 +1023,7 @@
     "directory-empty": {
       "zone": "directory",
       "free": [
+        "mask.total",
         "vacant.calls",
         "vacant.entries",
         "vacant.dots",
@@ -977,6 +1039,7 @@
     "directory-after-removal": {
       "zone": "directory",
       "free": [
+        "mask.total",
         "before.calls",
         "before.entries",
         "before.dots",
@@ -995,7 +1058,10 @@
       ]
     },
     "process-missing-image": {
-      "zone": "process"
+      "zone": "process",
+      "free": [
+        "mask.total"
+      ]
     },
     "process-not-an-image": {
       "zone": "process",
@@ -1005,21 +1071,33 @@
       ],
       "reason": [
         "errno mapping"
+      ],
+      "free": [
+        "mask.total"
       ]
     },
     "process-argv-contract": {
-      "zone": "process"
+      "zone": "process",
+      "free": [
+        "mask.total"
+      ]
     },
     "form-fuzz-paths": {
       "zone": "path",
       "reason": [
         "errno mapping"
       ],
-      "note": "32 legal + 4 illegal deterministic name forms, each compared as the packed (create, lstat, remove) polarity triple; every row must be 42 or 0 on both hosts"
+      "note": "32 legal + 4 illegal deterministic name forms, each compared as the packed (create, lstat, remove) polarity triple; every row must be 42 or 0 on both hosts",
+      "free": [
+        "mask.total"
+      ]
     },
     "form-fuzz-endian": {
       "zone": "endian",
-      "note": "64 LCG words through the documented little-endian window: round-trip count and digest identical"
+      "note": "64 LCG words through the documented little-endian window: round-trip count and digest identical",
+      "free": [
+        "mask.total"
+      ]
     }
   },
   "cases_pending": {},

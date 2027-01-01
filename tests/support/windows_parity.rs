@@ -1220,7 +1220,10 @@ pub fn source_for(case: &Case) -> String {
     } else {
         out.push_str(case.body);
     }
-    out.push_str("\n    return bad\n}\n");
+    // The exit status is truncated to 8 bits by the Unix ABI, so the invariant
+    // mask must also be emitted on stdout: probes numbered >= 8 are otherwise
+    // invisible in the Linux half of the evidence.
+    out.push_str("\n    parity_emit_int(\"mask.total\", bad)\n    return bad\n}\n");
     out
 }
 
@@ -1247,6 +1250,16 @@ pub struct Record {
     pub image_digest: String,
     pub disk: Vec<(String, u64)>,
     pub error: String,
+}
+
+/// The invariant mask the corpus program reports on stdout.
+pub fn emitted_mask(text: &str) -> Option<i64> {
+    let (_, tail) = text.split_once("mask.total=")?;
+    let digits: String = tail
+        .chars()
+        .take_while(|char| char.is_ascii_digit() || *char == '-')
+        .collect();
+    digits.parse::<i64>().ok()
 }
 
 pub fn unhex(text: &str) -> String {
@@ -1473,11 +1486,15 @@ pub fn run_suite(zone: &str) -> Summary {
                     record.stdout_hex = hex(&result.stdout);
                     record.stderr_hex = hex(&result.stderr);
                     record.disk = collect_disk(&run_dir);
-                    if record.exit != 0 {
-                        record.error = format!("invariant mask {}", record.exit);
+                    let mask = match emitted_mask(&unhex(&record.stdout_hex)) {
+                        Some(value) if value != 0 => value,
+                        _ => i64::from(record.exit),
+                    };
+                    if mask != 0 {
+                        record.error = format!("invariant mask {mask}");
                         case_ok = false;
                         if case_error.is_empty() {
-                            case_error = format!("O{tier_index} mask={}", record.exit);
+                            case_error = format!("O{tier_index} mask={mask}");
                         }
                     } else if !result.stderr.is_empty() {
                         record.error = "child wrote stderr".to_string();
