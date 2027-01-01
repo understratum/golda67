@@ -162,7 +162,7 @@ def group_of(model_case, key):
 
 def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, windows_errors,
             linux_disks, windows_disks):
-    violations, rows, defect_rows = [], [], set()
+    violations, rows, defect_rows, silent, notes = [], [], set(), set(), []
     cases = sorted({case for case, _ in linux} | {case for case, _ in windows})
     defects = model.get("expected_defects", {})
     for case in cases:
@@ -206,7 +206,15 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                         violations.append(f"{case} O{tier}: {key} emitted by neither host")
                 elif lvals is None or rvals is None:
                     missing = "linux" if lvals is None else "windows"
-                    violations.append(f"{case} O{tier}: {key} emitted only by {missing} under rule {rule}")
+                    present = "windows" if lvals is None else "linux"
+                    if defect and missing == "windows" and not right:
+                        # A registered defect that killed the image also destroyed its
+                        # buffered stdout: one known-defect row per tier, not a violation
+                        # per key. Unregistered cases still fail closed above.
+                        defect_rows.add(f"{case}/O{tier}:crashed-before-flush")
+                        silent.add((case, tier))
+                        continue
+                    violations.append(f"{case} O{tier}: {key} emitted only by {present} under rule {rule}")
                 elif rule == "equal" and lvals != rvals:
                     violations.append(f"{case} O{tier}: {key} {lvals} != {rvals}")
                 elif rule == "polarity" and {signum(v) for v in lvals} != {signum(v) for v in rvals}:
@@ -225,9 +233,19 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                 if ldisk != rdisk:
                     violations.append(f"{case} O{tier}: working directory contents differ {ldisk} vs {rdisk}")
             for side, exits, errs in (("linux", linux_exits, linux_errors), ("windows", windows_exits, windows_errors)):
-                if case in errs:
-                    violations.append(f"{case}: {side} record error: {errs[case]}")
+                if case not in errs:
+                    continue
+                if side == "windows" and defect:
+                    # The gate already accounts for a registered defect mask; the
+                    # comparator must not double-report it as an unexplained error.
+                    defect_rows.add(f"{case}/record-error")
+                    continue
+                violations.append(f"{case}: {side} record error: {errs[case]}")
             rows.append(dict(case=case, zone=spec["zone"], tier=tier, keys=len(keys)))
+    for case, tier in sorted(silent):
+        notes.append(
+            f"{case} O{tier}: windows produced no emitted values - the native image died before the "
+            "stdout buffer was flushed (registered defect; the crash itself is the evidence)")
     stale = [case for case in defects if case not in cases]
     for case in stale:
         violations.append(f"{case}: registered as an expected defect but never executed")
@@ -239,6 +257,8 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
     unrun = [case for case in model["cases"] if case not in cases]
     for case in unrun:
         violations.append(f"{case}: listed in the parity model but never executed")
+    for note in notes:
+        print("::notice::R1_PARITY_CRASH_ECLIPSE " + note[:460])
     return violations, rows + [dict(kind="known-defect", keys=sorted(defect_rows))]
 
 

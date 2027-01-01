@@ -16,7 +16,7 @@
 | file | `file-buffer-window` | 18 | 12 | 6 | 0 | linux 0 / PENDING |
 | file | `file-descriptor-lifecycle` | 14 | 11 | 0 | 3 | linux 0 / PENDING |
 | file | `file-empty-and-zero` | 20 | 9 | 8 | 3 | linux 0 / PENDING |
-| file | `file-seek-beyond-eof` | 19 | 7 | 9 | 3 | linux 0 / PENDING |
+| file | `file-seek-beyond-eof` | 19 | 7 | 8 | 4 | linux 0 / PENDING |
 | file | `file-seek-origins` | 23 | 14 | 8 | 1 | linux 0 / PENDING |
 | file | `file-sequential` | 11 | 8 | 3 | 0 | linux 0 / PENDING |
 | file | `file-transfer-cap` | 13 | 8 | 2 | 3 | linux 0 / PENDING |
@@ -92,9 +92,10 @@
 | file | `file-empty-and-zero` | `empty.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | file | `file-empty-and-zero` | `empty.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | file | `file-empty-and-zero` | `empty.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
-| file | `file-seek-beyond-eof` | `after.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
-| file | `file-seek-beyond-eof` | `after.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
-| file | `file-seek-beyond-eof` | `after.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
+| file | `file-seek-beyond-eof` | `after.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker; errno mapping |
+| file | `file-seek-beyond-eof` | `after.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker; errno mapping |
+| file | `file-seek-beyond-eof` | `after.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker; errno mapping |
+| file | `file-seek-beyond-eof` | `read.past` | `-9` | PENDING | polarity | record extent; raw type word; publication policy marker; errno mapping |
 | file | `file-seek-origins` | `bad-whence` | `-22` | PENDING | polarity | errno mapping |
 | file | `file-transfer-cap` | `read.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
 | file | `file-transfer-cap` | `write.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
