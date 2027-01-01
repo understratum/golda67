@@ -16,13 +16,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run compiler and c2-rest-a sets
+      - name: Diff std.fs expanded module output
         shell: bash
         run: |
-          rc1=0; rc2=0
-          cargo test --no-fail-fast $(python3 tests/support/cargo_test_partition.py --args compiler) > r1c_compiler.raw 2>&1 || rc1=$?
-          cargo test --no-fail-fast $(python3 tests/support/cargo_test_partition.py --args full-c2-rest-a) > r1c_rest_a.raw 2>&1 || rc2=$?
-          { echo "rc_compiler=$rc1 rc_rest_a=$rc2 sha=$GITHUB_SHA"; echo "### compiler"; grep -a "FAILED\|panicked\|Running\|test result\|left:\|right:" r1c_compiler.raw | sed 's/\x1b\[[0-9;]*m//g' | grep -av "ok$" | head -60 | cut -c1-400; echo "### rest-a"; grep -a "FAILED\|panicked\|test result: FAILED\|Running" r1c_rest_a.raw | sed 's/\x1b\[[0-9;]*m//g' | grep -av "ok$" | head -80 | cut -c1-400; } > r1c.txt
+          rc1=0
+          cargo test --no-fail-fast --test compiler_tests test_std_fs_expanded_module > r1c_std.raw 2>&1 || rc1=$?
+          python3 - << 'PY' > r1c.txt
+import re
+raw = open('r1c_std.raw', errors='replace').read()
+raw = re.sub(r'\x1b\[[0-9;]*m', '', raw)
+print('rc_std=' + str(len(raw)) + ' sha=' + __import__('os').environ.get('GITHUB_SHA', ''))
+m = re.search(r'  left: "((?:[^"\\]|\\.)*)"\n right: "((?:[^"\\]|\\.)*)"', raw)
+if not m:
+    print('no left/right found'); print(raw[-1500:])
+else:
+    L = m.group(1).encode().decode('unicode_escape').splitlines()
+    R = m.group(2).encode().decode('unicode_escape').splitlines()
+    print('lines left=%d right=%d' % (len(L), len(R)))
+    for i, (a, b) in enumerate(zip(L, R)):
+        if a != b:
+            print('first diff at line %d' % i)
+            print('left : ' + ' | '.join(L[max(0,i-3):i+4]))
+            print('right: ' + ' | '.join(R[max(0,i-3):i+4]))
+            break
+    else:
+        print('common prefix; length differs')
+    print('tail left: ' + ' | '.join(L[-6:]))
+    print('tail right: ' + ' | '.join(R[-6:]))
+PY
       - name: Post to PR
         shell: bash
         env:
