@@ -210,3 +210,98 @@ fn p8_uaf_subslice_only_retired() {
  ]);
  invalid(&q, "retired");
 }
+
+/// R1/C2: alloc extent overflow is the ResourceLimit class (was
+/// Invalid("allocation extent overflow")) -- aligns with
+/// reference/VM EvalError::ResourceLimit for AllocBuf(i64::MAX).
+#[test]
+fn r1_alloc_extent_overflow_is_resource_limit() {
+ let q = p(vec![Type::OwnedBuf], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(i64::MAX)])),
+  ret(i(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}
+
+/// R1/C2: cumulative bytes are total-ever (freeing does not
+/// refund -- mirrors reference HeapState R1 cap): second 600k
+/// alloc after freeing the first still trips the 8MiB budget.
+#[test]
+fn r1_cumulative_budget_no_refund() {
+ let q = p(vec![Type::OwnedBuf, Type::OwnedBuf], vec![
+  bind(0, c(StdFn::AllocBuf, vec![i(600_000)])),
+  e(c(StdFn::FreeBuf, vec![v(0)])),
+  bind(1, c(StdFn::AllocBuf, vec![i(600_000)])),
+  ret(i(0)),
+ ]);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}
+
+/// R1/C5: a host primitive the concrete oracle does not model
+/// is its named Unsupported intrinsic, never a fabricated
+/// value (spot text; full matrix in evaluator_semantics_tests).
+#[test]
+fn r1_host_getpid_unsupported_text() {
+ let q = p(vec![word()], vec![ret(c(StdFn::GetPid, vec![]))]);
+ match run(&q) {
+  Err(OracleError::Unsupported(t)) => assert!(t.contains("intrinsic GetPid"), "host text: {t}"),
+  other => panic!("expected Unsupported(GetPid), got {other:?}"),
+ }
+}
+
+/// R1/C2: deep statement nesting is ResourceLimit (was:
+/// unbounded body() recursion -- 100k-deep nesting aborted
+/// the host process with SIGABRT in the probe).
+#[test]
+fn r1_deep_block_is_resource_limit() {
+ let mut body = vec![ret(i(42))];
+ for _ in 0..300 {
+  body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: Vec::new() }];
+ }
+ let q = p(vec![word()], body);
+ match run(&q) {
+  Err(OracleError::ResourceLimit) => {}
+  other => panic!("expected ResourceLimit, got {other:?}"),
+ }
+}
+
+/// Agent-4/C5: runtime mulhi/umulhi spec values in the concrete
+/// oracle (was Unsupported("intrinsic MulHi64")). Spot pairs;
+/// full 121-pair parity vs native/spec is pinned in
+/// evaluator_semantics_tests::r1_mulhi_runtime_parity.
+#[test]
+fn r1_mulhi_runtime_spot_pairs() {
+ let spec_s = |a: i64, b: i64| ((a as i128 * b as i128) >> 64) as i64;
+ let spec_u = |a: i64, b: i64| (((a as u64 as u128) * (b as u64 as u128)) >> 64) as u64 as i64;
+ for (a, b) in [(i64::MIN, i64::MAX), (-1, -1), (1 << 32, 1 << 32), (3_037_000_499, 3_037_000_499), (0, i64::MIN)] {
+  let qs = p(vec![word(), word()], vec![
+   bind(0, i(a)), bind(1, i(b)),
+   ret(c(StdFn::MulHi64, vec![v(0), v(1)])),
+  ]);
+  assert_eq!(run(&qs), Ok(spec_s(a, b)), "mulhi({a},{b})");
+  let qu = p(vec![word(), word()], vec![
+   bind(0, i(a)), bind(1, i(b)),
+   ret(c(StdFn::UMulHi64, vec![v(0), v(1)])),
+  ]);
+  assert_eq!(run(&qu), Ok(spec_u(a, b)), "umulhi({a},{b})");
+ }
+}
+
+/// Agent-4/C5 arity actuals in memory: missing operand is
+/// Invalid("intrinsic arity") (get(i) on the evaluated arg
+/// stack); extra operands are ignored (prefix convention of
+/// the intrinsic dispatch -- reference/VM are strict Arity,
+/// pinned in evaluator_semantics).
+#[test]
+fn r1_mulhi_arity_actuals() {
+ let q1 = p(vec![word()], vec![ret(c(StdFn::MulHi64, vec![i(5)]))]);
+ invalid(&q1, "intrinsic arity");
+ let q3 = p(vec![word()], vec![ret(c(StdFn::UMulHi64, vec![i(-1), i(-1), i(7)]))]);
+ assert_eq!(run(&q3), Ok(-2), "umulhi(-1,-1) prefix ignores extra arg");
+}

@@ -15,7 +15,7 @@ SOURCE = ROOT/'runtime/host/windows_path_x86.s'
 DEST = ROOT/'src/windows_path_x86.rs'
 IMPORTS = {'GetFileType','GetFileInformationByHandle','GetFileInformationByHandleEx',
            'GetLastError','MultiByteToWideChar','VirtualAlloc','VirtualFree','CreateFileW',
-           'CloseHandle','MoveFileExW','DeleteFileW','RemoveDirectoryW','CreateDirectoryW','ExitProcess'}
+           'CloseHandle','MoveFileExW','lstrcmpiW','DeleteFileW','RemoveDirectoryW','CreateDirectoryW','ExitProcess'}
 STATES = {}
 
 
@@ -37,7 +37,7 @@ def generate():
             symbol=symbol.split('-0x')[0]
             assert symbol in STATES or symbol.removeprefix('__win_') in IMPORTS,symbol
             relocs.append((at,symbol))
-        assert len(relocs)==38, len(relocs)
+        assert len(relocs)==39, len(relocs)
         code=raw.read_bytes()
         for at,_ in relocs:
             assert code[at:at+4] == bytes(4), 'unexpected PC32 addend'

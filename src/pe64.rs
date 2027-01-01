@@ -37,6 +37,7 @@ pub enum WinImport {
     FindNextFileW = 30,
     FindClose = 31,
     DuplicateHandle = 32,
+    lstrcmpiW = 33,
 }
 
 pub struct PeLayout {
@@ -52,7 +53,7 @@ const fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-const IMPORT_COUNT: usize = 33;
+const IMPORT_COUNT: usize = 34;
 const IAT_SIZE: usize = (IMPORT_COUNT + 1) * 8;
 const IDT_OFFSET: usize = IAT_SIZE;
 const ILT_OFFSET: usize = align_up(IDT_OFFSET + 40, 8);
@@ -119,6 +120,7 @@ fn build_import_block(rdata_rva: u32) -> [u8; IMPORT_BLOCK_SIZE] {
         b"FindNextFileW\0",
         b"FindClose\0",
         b"DuplicateHandle\0",
+        b"lstrcmpiW\0",
     ];
 
     // IAT/IDT/ILT/name positions derive from the import count. Appending an
@@ -226,8 +228,15 @@ pub fn emit_pe64(
     out[opt + 64..opt + 68].copy_from_slice(&0u32.to_le_bytes()); // CheckSum
     out[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem = WINDOWS_CUI
     out[opt + 70..opt + 72].copy_from_slice(&0x8100u16.to_le_bytes()); // NX_COMPAT | TERMINAL_SERVER_AWARE
+    // Golda enters a frame with a single `sub rsp, imm` and emits no stack probe /
+    // __chkstk sequence, so a function may only touch pages the loader has already
+    // committed. Striding more than one guard page below the commit limit is
+    // STATUS_ACCESS_VIOLATION, not a recoverable overflow, and the faulting program
+    // loses its buffered stdout with it. The committed half therefore equals the
+    // reserved half: 2 MiB of real stack, no growth needed. Large locals (the R1
+    // parity corpus keeps 70000-byte buffers in one frame) stay inside it.
     out[opt + 72..opt + 80].copy_from_slice(&0x0020_0000u64.to_le_bytes()); // SizeOfStackReserve
-    out[opt + 80..opt + 88].copy_from_slice(&0x0001_0000u64.to_le_bytes()); // SizeOfStackCommit
+    out[opt + 80..opt + 88].copy_from_slice(&0x0020_0000u64.to_le_bytes()); // SizeOfStackCommit
     out[opt + 88..opt + 96].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // SizeOfHeapReserve
     out[opt + 96..opt + 104].copy_from_slice(&0x0001_0000u64.to_le_bytes()); // SizeOfHeapCommit
     out[opt + 104..opt + 108].copy_from_slice(&0u32.to_le_bytes()); // LoaderFlags

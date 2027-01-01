@@ -69,7 +69,7 @@ pub enum ObservedComparison {
 /// the tree/VM) are `Unsupported` there, hence inconclusive rather than
 /// falsely agreeing.
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct HeapState { entries:Vec<HeapEntry> }
+pub struct HeapState { entries:Vec<HeapEntry>, total_words:usize }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum HeapKind { Reserved, Buffer, Dma }
@@ -80,12 +80,12 @@ struct HeapEntry { words:Vec<Value>, kind:HeapKind, live:bool }
 const fn reserved_entry() -> HeapEntry { HeapEntry { words:Vec::new(), kind:HeapKind::Reserved, live:true } }
 
 impl Default for HeapState {
-    fn default() -> Self { Self { entries:Vec::new() } }
+    fn default() -> Self { Self { entries:Vec::new(), total_words:0 } }
 }
 
 impl HeapState {
     pub fn new(string_count:usize) -> Self {
-        Self { entries:(0..string_count).map(|_| reserved_entry()).collect() }
+        Self { entries:(0..string_count).map(|_| reserved_entry()).collect(), total_words:0 }
     }
     pub fn reserve(&mut self, n:usize) {
         self.entries.extend((0..n).map(|_| reserved_entry()));
@@ -93,6 +93,13 @@ impl HeapState {
     pub fn alloc(&mut self, words:usize, kind:HeapKind) -> Result<u64,EvalError> {
         if kind == HeapKind::Reserved { return Err(EvalError::Type); }
         if words > 1_000_000 { return Err(EvalError::ResourceLimit); }
+        // R1/C2 cumulative cap (mirrors memory_oracle's bytes
+        // model: 8 MiB total-ever-allocated; freeing does NOT
+        // refund, exactly like memory's used_bytes). Was: no
+        // cumulative limit -- repeated AllocBuf under fuel could
+        // grow the heap without bound (host OOM instead of an
+        // explicit ResourceLimit).
+        self.total_words=self.total_words.checked_add(words).filter(|&t|t<=1_048_576).ok_or(EvalError::ResourceLimit)?;
         let ordinal = self.entries.len() as u64;
         self.entries.push(HeapEntry { words:vec![Value::Int(0); words], kind, live:true });
         Ok(ordinal)
@@ -232,7 +239,13 @@ pub fn evaluate_observed(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut us
     ExecutionRecord { outcome, observations, fuel_used:budget.saturating_sub(*fuel) }
 }
 fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,depth:usize,obs:&mut Vec<Observation>,heap:&mut HeapState)->Result<Value,EvalError> {
-    if depth>=64 { return Err(EvalError::Fuel); }
+    // D2/D3 (Agent-4): call-depth ceiling aligned to the
+    // verifier canon (256-family; calibrated so nested-call
+    // boundary = 255 ok / 256 exceeds, matching verifier).
+    // Was: >=64 -> Fuel -- depth exhaustion misreported as
+    // fuel exhaustion (and raced the expr guard into the
+    // calls-62 Fuel anomaly). Fuel is only for tick() fuel.
+    if depth>=259 { return Err(EvalError::ResourceLimit); }
     tick(fuel)?;
     let f=p.funcs.iter().find(|f| f.name==name).ok_or(EvalError::MissingFunction)?;
     if f.params.len()!=args.len() { return Err(EvalError::Arity); }
@@ -264,7 +277,12 @@ fn value_type(v:&Value,t:&Type)->Result<(),EvalError> {
     }
 }
 fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut usize,depth:usize,obs:&mut Vec<Observation>,heap:&mut HeapState)->Result<Value,EvalError> {
-    if depth>=64 { return Err(EvalError::ResourceLimit); }
+    // D2 (Agent-4): expr-depth ceiling aligned to canon 256
+    // (add-chain boundary 256 ok / 257 exceeds = verifier).
+    // Was >=64 (boundary 62). Unary chains share this counter
+    // and land at 256 (verifier counts unary 2 stricter via
+    // its leaf fast-path accounting -- pinned actual).
+    if depth>=258 { return Err(EvalError::ResourceLimit); }
     let depth=depth+1;
     tick(fuel)?;
     use SirExpr::*;
@@ -433,6 +451,18 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     if b==0||(a==i64::MIN&&b==-1){ expression(&args[2],env,p,fuel,depth,obs,heap)? }
                     else { Value::Int(if matches!(func,DivOr) { a.wrapping_div(b) } else { a.wrapping_rem(b) }) }
                 },
+                // Agent-4/R1-C5 (spec #272): runtime multiply-high.
+                // Was: fell to the default Unsupported arm at
+                // runtime (const-fold at compile time already
+                // worked) -- now spec-exact: signed high word of
+                // the i128 product; unsigned high word of the
+                // u128 product of the 64-bit patterns, as i64 bits.
+                MulHi64|UMulHi64=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    let a=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
+                    let b=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    Value::Int(if matches!(func,MulHi64){((a as i128*b as i128)>>64) as i64}else{(((a as u64 as u128)*(b as u64 as u128))>>64) as u64 as i64})
+                },
                 _=>{
                     let arity=match func{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,crate::stdlib::StdFn::Fma=>3,_=>return Err(EvalError::Unsupported)};
                     if args.len()!=arity{return Err(EvalError::Arity);}
@@ -444,7 +474,14 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
         Select { cond,then_val,else_val }=>if boolean(expression(cond,env,p,fuel,depth,obs,heap)?)? { expression(then_val,env,p,fuel,depth,obs,heap)? } else { expression(else_val,env,p,fuel,depth,obs,heap)? },
         Call { func_name,args }=> {
             let av=args.iter().map(|a| expression(a,env,p,fuel,depth,obs,heap)).collect::<Result<Vec<_>,_>>()?;
-            evaluate_at_depth(p,func_name,&av,fuel,depth+1,obs,heap)?
+            // D2 (Agent-4): callee body base = Call node depth-1
+            // (was +1, then +0): a call level must count exactly
+            // like one statement-nesting level in the shared
+            // lineage, so nested-call and if boundaries both
+            // land on the verifier numbers (255 ok / 256 RL)
+            // while true call chains still accumulate +1/level
+            // (statements() owns the +1 per frame).
+            evaluate_at_depth(p,func_name,&av,fuel,depth-1,obs,heap)?
         }
         ArrayLit { elems,.. }=>{
             let mut out=Vec::with_capacity(elems.len());
@@ -557,7 +594,10 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
 }
 enum Flow { Next,Return(Value),Break,Continue }
 fn statements(ss:&[SirStmt],env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut usize,depth:usize,obs:&mut Vec<Observation>,heap:&mut HeapState)->Result<Flow,EvalError> {
-    if depth>=64 { return Err(EvalError::ResourceLimit); }
+    // D2 (Agent-4): statement-nesting ceiling aligned to
+    // canon (if-nesting boundary 255 ok / 256 exceeds =
+    // verifier). Was >=64 (boundary 62).
+    if depth>=256 { return Err(EvalError::ResourceLimit); }
     let depth=depth+1;
     for s in ss {
         tick(fuel)?;
