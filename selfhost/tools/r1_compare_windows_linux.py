@@ -611,6 +611,15 @@ def cmd_native_gate(args):
     # defects reproduced rather than silently disappeared.
     print("::notice::R1_PARITY_DEFECT_MASKS " + json.dumps(
         {name: observed.get(name) for name in sorted(defects)}, separators=(",", ":")))
+    # Full measured mask table, printed whether or not the leg passed. A defect entry
+    # is dropped from the registry when its fix lands, so the registry no longer names
+    # the case that was just repaired; without this line a green run would carry no
+    # positive native measurement of that case. Every executed case appears: 0 means
+    # the invariant mask of the image measured on THIS host.
+    all_masks = {name: 0 for name, _zone in passes}
+    all_masks.update(observed)
+    print("::notice::R1_PARITY_ALL_MASKS " + json.dumps(
+        {name: all_masks[name] for name in sorted(all_masks)}, separators=(",", ":")))
     if receipt["passed"]:
         for name in sorted(defects):
             print(f"::notice::R1_PARITY_KNOWN_DEFECT {name} mask={observed.get(name)}: "
