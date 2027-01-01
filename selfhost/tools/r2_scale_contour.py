@@ -470,8 +470,8 @@ def main() -> int:
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--budget", type=float, default=240.0, help="wall seconds per cell before kill")
     ap.add_argument("--annotate", action="store_true", help="emit ::notice:: CI markup")
-    ap.add_argument("--annotate-limit", type=int, default=45,
-                    help="max ::notice:: records (GitHub caps annotations per check run at 50)")
+    ap.add_argument("--annotate-limit", type=int, default=8,
+                    help="max ::notice:: groups (GitHub records at most 10 annotations per step)")
     ap.add_argument("--no-build", action="store_true", help="require prebuilt target/<profile>/golda")
     ap.add_argument("--probes", type=int, default=14, help="bisection probes per verb/profile to locate the wall")
     ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
@@ -572,41 +572,52 @@ def main() -> int:
     body = markdown(summary, table, head, args.budget, args.repeats, inventory, failures)
     (out / "contour.md").write_text(body)
     if args.annotate:
-        # One annotation per measured record, not just a verdict line: the sandbox that has no
-        # toolchain cannot fetch job logs or artifacts off the Actions blob host, so the digits
-        # have to be reachable through the checks API. GitHub caps annotations per check run at 50,
-        # so notes are queued by priority and truncated, never interleaved into meaninglessness.
+        # The sandbox driving this slice has no toolchain and cannot read Actions logs or job
+        # artifacts off the blob host, so the digits must be reachable through the checks API or
+        # they cannot be published at all. GitHub records at most 10 annotations per step, so the
+        # records are grouped into a few multi-line notices (newlines travel as %0A) instead of one
+        # notice per row, and the grouping is by shape so a truncated read still shows complete
+        # families rather than an arbitrary slice.
         ladder_rows = [e for e in summary["ladder"] if not e.get("probe")]
-        notes = []
-        notes.append("R2_SCALE_VERDICT " + json.dumps(dict(
-            dense_accepted=summary["dense_accepted"], dense_diagnosed=summary["dense_diagnosed"],
-            spread_accepted=summary["spread_accepted"], spread_diagnosed=summary["spread_diagnosed"],
-            tree_accepted=[e["rung"] for e in ladder_rows if e["shape"] == "tree" and e["outcome"] == "0"
-                           and e["verb"] == "build" and e["profile"] == "release"],
-            mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
-            gate_failures=len(failures)), sort_keys=True))
-        notes.append("R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True))
-        for w in summary.get("walls", []):
-            notes.append(f"R2_SCALE_WALL verb={w['verb']} profile={w['profile']} "
-                         f"accepted_objects={w['accepted_objects']} refused_objects={w['rejected_objects']} "
-                         f"probes={w['probes']} silent_beyond_domain={w['silent']} "
-                         f"said={w['last_message'][:110] or '-'}")
         shape_rank = {"dense": 0, "spread": 1, "tree": 2}
         ladder_rows.sort(key=lambda e: (shape_rank.get(e["shape"], 9),
                                         0 if e["rung"] in gen.LADDER else 1, e["verb"], e["rung"]))
-        for e in ladder_rows:
-            notes.append(f"R2_SCALE_CELL rung={e['rung']} shape={e['shape']} verb={e['verb']} "
-                         f"profile={e['profile']} objects={e['objects']} rc={e['outcome']} "
-                         f"codes={','.join(e['codes']) or '-'} wall_ms={e['wall_ms']} "
-                         f"cpu_ms={e['cpu_ms']} peak_kib={e['peak_kib']} bytes={e.get('source_bytes', 0)} "
-                         f"said={(e['messages'][0] if e['messages'] else '-')[:80]}")
+
+        def cell(e):
+            return (f"R2_SCALE_CELL rung={e['rung']} shape={e['shape']} verb={e['verb']} "
+                    f"profile={e['profile']} objects={e['objects']} rc={e['outcome']} "
+                    f"codes={','.join(e['codes']) or '-'} wall_ms={e['wall_ms']} "
+                    f"cpu_ms={e['cpu_ms']} peak_kib={e['peak_kib']} bytes={e.get('source_bytes', 0)} "
+                    f"said={(e['messages'][0] if e['messages'] else '-')[:120]}")
+
+        groups = []
+        groups.append(("R2_SCALE_SUMMARY", ["R2_SCALE_VERDICT " + json.dumps(dict(
+            dense_accepted=summary["dense_accepted"], dense_diagnosed=summary["dense_diagnosed"],
+            spread_accepted=[e["rung"] for e in ladder_rows if e["shape"] == "spread"
+                             and e["outcome"] == "0" and e["verb"] == "build"],
+            tree_accepted=[e["rung"] for e in ladder_rows if e["shape"] == "tree"
+                           and e["outcome"] == "0" and e["verb"] == "build"],
+            mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
+            gate_failures=len(failures)), sort_keys=True),
+            "R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True)]
+            + [f"R2_SCALE_WALL verb={w['verb']} profile={w['profile']} accepted_objects={w['accepted_objects']} "
+               f"refused_objects={w['rejected_objects']} probes={w['probes']} "
+               f"silent_beyond_domain={w['silent']} said={w['last_message'][:120] or '-'}"
+               for w in summary.get("walls", [])]))
+        for shape in ("dense", "spread", "tree"):
+            rows = [e for e in ladder_rows if e["shape"] == shape]
+            if rows:
+                groups.append((f"R2_SCALE_CELLS_{shape}", [cell(e) for e in rows]))
+        if failures:
+            groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0
-        for note in notes:
+        for title, records in groups:
             if emitted >= args.annotate_limit:
-                print(f"::warning::R2 scale contour: annotation cap reached, "
-                      f"{len(notes) - emitted} records only in the job summary/artifact")
+                print(f"::warning::R2 scale contour: annotation limit {args.annotate_limit} reached, "
+                      f"{len(groups) - emitted} groups only in the job summary and artifact")
                 break
-            print("::notice::" + " ".join(note.split()).replace("%", "%25"))
+            body = ("\n" + "\n".join(records)).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::notice::{title}{body}")
             emitted += 1
 
     for f in failures:
