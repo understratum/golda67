@@ -39,11 +39,11 @@
   "growth_policy": "Checked minimum-eight/double growth, never below required length; Vec units are words and builder units are bytes rounded to whole words. This bounds reallocation policy and is not an allocation guarantee.",
   "hash_scope": "SHA-256 covers every delivered source/test/partition input listed here. The receipt itself is excluded because it contains these hashes.",
   "source_hashes": {
-    ".github/cargo-test-partition.json": "a1f00f97e89ef0f09eef605939fef4563e5c0a5beef5172f1a5c48d8cecb0e50",
+    ".github/cargo-test-partition.json": "5ab1ab283e386c6a93f6e010582ea305c8c3ef92fd06bdfae60b38830484a113",
     "selfhost/core/arena.gld": "940c46e064e082d465cd450aeae15b767df24d8d05b4152a251867460118b26b",
     "selfhost/core/byte_builder.gld": "00615d9f7e9f5e58927280bce6b2a1d38800e9afefc28b0ae6de608dae4b06b4",
     "selfhost/core/native_tests.gld": "80f414a3ca1e9e08bd4a3dba20462771ab692bd21c19b5b9fe0c335bdb557423",
-    "selfhost/core/README.md": "961e133f78764799d3f6d20e821c4859d6920730a2401dc502fc636b2deac421",
+    "selfhost/core/README.md": "e0408dcf6786d9dbfd14f93909ca8ed9b65c36254af9ac07a2187cae24a0b789",
     "selfhost/core/storage.gld": "2ab29fd7e41b2a38dfd947b46e4bd439b073506139d3e9a13eaf71549f514ba3",
     "selfhost/core/vector.gld": "b8619804bc65712a1fe19ce8f977fea5e981df47a0b5a6832e990ab8ea4faa6f",
     "tests/r2_core_tests.rs": "b8126125fb53c20018e666915aa50c8a7e7b5bdaa8ee5ebee337f0cc0d797ff9"
@@ -64,8 +64,8 @@
         "R2 deterministic random Vec and builder properties",
         "R2 native buffers exceed 64 KiB"
       ],
-      "summary": "test result: ok. 7 passed; 0 failed (6172 us)",
-      "output_log": "/tmp/delivery_worktree_native_O0.out"
+      "summary": "test result: ok. 7 passed; 0 failed (5990 us)",
+      "output_log": "/tmp/resync_native_O0.out"
     },
     {
       "command": "/tmp/golda-r2-target/debug/golda test -O1 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
@@ -82,8 +82,8 @@
         "R2 deterministic random Vec and builder properties",
         "R2 native buffers exceed 64 KiB"
       ],
-      "summary": "test result: ok. 7 passed; 0 failed (4567 us)",
-      "output_log": "/tmp/delivery_worktree_native_O1.out"
+      "summary": "test result: ok. 7 passed; 0 failed (4531 us)",
+      "output_log": "/tmp/resync_native_O1.out"
     },
     {
       "command": "/tmp/golda-r2-target/debug/golda test -O2 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
@@ -100,8 +100,8 @@
         "R2 deterministic random Vec and builder properties",
         "R2 native buffers exceed 64 KiB"
       ],
-      "summary": "test result: ok. 7 passed; 0 failed (4496 us)",
-      "output_log": "/tmp/delivery_worktree_native_O2.out"
+      "summary": "test result: ok. 7 passed; 0 failed (4376 us)",
+      "output_log": "/tmp/resync_native_O2.out"
     },
     {
       "command": "/tmp/golda-r2-target/debug/golda test -O3 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
@@ -118,35 +118,54 @@
         "R2 deterministic random Vec and builder properties",
         "R2 native buffers exceed 64 KiB"
       ],
-      "summary": "test result: ok. 7 passed; 0 failed (4560 us)",
-      "output_log": "/tmp/delivery_worktree_native_O3.out"
+      "summary": "test result: ok. 7 passed; 0 failed (4456 us)",
+      "output_log": "/tmp/resync_native_O3.out"
     }
   ],
   "rust_harness": {
-    "command": "cargo test --offline --test r2_core_tests",
+    "command": "cargo test --offline --test r2_core_tests --test interner_core_tests --test r2_p8_model_tests",
     "working_directory": "/tmp/golda-r2-a6-cfe3839c",
     "exit_code": 0,
-    "tests_passed": 2,
+    "tests_passed": 7,
     "tests_failed": 0,
-    "summary": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-    "output_log": "/tmp/delivery_worktree_r2_core_tests.out",
+    "summary": "interner_core_tests: 2 passed; r2_core_tests: 2 passed; r2_p8_model_tests: 3 passed",
+    "output_log": "/tmp/resync_r2_core_tests.out",
     "covers": [
       "compile_tests_file_to_path with real relative imports",
       "compile_file_with_options entrypoint with real relative imports"
     ],
-    "note": "Executed in the delivery worktree after the final source copy; both APIs execute the native suite.",
+    "note": "Post-merge targeted Rust run in the delivery worktree; the r2_core entry uses real relative imports through both public APIs.",
     "tiers": [
       "O0",
       "O2"
-    ]
+    ],
+    "targets": {
+      "interner_core_tests": {
+        "passed": 2,
+        "failed": 0
+      },
+      "r2_core_tests": {
+        "passed": 2,
+        "failed": 0
+      },
+      "r2_p8_model_tests": {
+        "passed": 3,
+        "failed": 0
+      }
+    }
   },
   "partition_check": {
     "command": "python3 tests/support/cargo_test_partition.py --check",
     "working_directory": "/tmp/golda-r2-a6-cfe3839c",
     "exit_code": 0,
-    "summary": "partition check OK: 161 direct tests, exactly one chunk each",
+    "summary": "partition check OK: 163 direct tests, exactly one chunk each",
     "registered_target": "r2_core_tests",
-    "chunk": "full-c2-rest-a"
+    "chunk": "full-c2-rest-a",
+    "required_targets": {
+      "interner_core_tests": 1,
+      "r2_p8_model_tests": 1,
+      "r2_core_tests": 1
+    }
   },
   "scale": {
     "vec_words": 9000,
@@ -170,10 +189,10 @@
       "O3": 0
     },
     "output_logs": {
-      "O0": "/tmp/delivery_worktree_run_O0.out",
-      "O1": "/tmp/delivery_worktree_run_O1.out",
-      "O2": "/tmp/delivery_worktree_run_O2.out",
-      "O3": "/tmp/delivery_worktree_run_O3.out"
+      "O0": "/tmp/resync_run_O0.out",
+      "O1": "/tmp/resync_run_O1.out",
+      "O2": "/tmp/resync_run_O2.out",
+      "O3": "/tmp/resync_run_O3.out"
     },
     "note": "The entry main runs arithmetic, Vec/builder/arena, negative/allocation, property, and >64 KiB cases; no output is expected."
   },
@@ -184,16 +203,16 @@
       "build_exit_code": 0,
       "execute_command": "/tmp/golda-r2-delivery_O0",
       "execute_exit_code": 0,
-      "build_log": "/tmp/delivery_worktree_build_O0.out",
-      "execute_log": "/tmp/delivery_worktree_emitted_O0.out"
+      "build_log": "/tmp/resync_build_O0.out",
+      "execute_log": "/tmp/resync_emitted_O0.out"
     },
     "O2": {
       "build_command": "/tmp/golda-r2-target/debug/golda build -O2 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld -o /tmp/golda-r2-delivery_O2",
       "build_exit_code": 0,
       "execute_command": "/tmp/golda-r2-delivery_O2",
       "execute_exit_code": 0,
-      "build_log": "/tmp/delivery_worktree_build_O2.out",
-      "execute_log": "/tmp/delivery_worktree_emitted_O2.out"
+      "build_log": "/tmp/resync_build_O2.out",
+      "execute_log": "/tmp/resync_emitted_O2.out"
     },
     "note": "Import-aware build/verification succeeded at O0/O2; each emitted Linux x86_64 binary was executed directly and ran the entry main, including readable Vec/builder/arena cases."
   },
@@ -236,5 +255,15 @@
     "Kernel OOM-kill is not recoverable; host allocation status is propagated, not converted into a proof of capacity.",
     "The raw golda check local-import E0016 and the recoverable-allocator 9/10 result are retained as explicit known limitations.",
     "This increment does not complete the broader R2 container/compiler migration listed in the rewrite plan."
-  ]
+  ],
+  "post_merge": {
+    "merged_origin_main": "aa8b5d239198ebfc242bb939c08951dc1fa7710c",
+    "readme_resolution": "Combined catalog with complete storage-core and A3 interner sections; no source prose removed.",
+    "gld_hashes_unchanged": true,
+    "partition_required_targets": {
+      "interner_core_tests": 1,
+      "r2_p8_model_tests": 1,
+      "r2_core_tests": 1
+    }
+  }
 }

@@ -1,0 +1,23 @@
+{
+  "zone": "A3",
+  "base": "c2e46277f6cb5e4188418608679074d33f891145",
+  "implementation": "selfhost/core/interner.gld",
+  "storage": "first caller-owned byte slice; caller-owned int metadata; no Vec",
+  "golda_suite": {
+    "command": "target/debug/golda test -O0 selfhost/core/interner.gld",
+    "tests": 7,
+    "result": "7 passed; 0 failed",
+    "tiers_checked": ["O0", "O1", "O2", "O3"]
+  },
+  "nominal_id_compile_fail": "E0100 (OtherId is not accepted as Id)",
+  "required_cases": [
+    "identical-string and binary deduplication",
+    "growth beyond the initial slice with stable IDs",
+    "stale handle read and write",
+    "foreign owner read and write",
+    "empty string",
+    "malformed metadata and transactional exhaustion"
+  ],
+  "todo_merge": "Merge with Agent 6 Vec/builder/arenas storage foundation after it lands; no Vec dependency in this increment.",
+  "known_limitation": "StringView.data is a raw borrowed slice. A probe (/tmp/r2-view-invalid.gld) compiled and returned 97 after mutation, showing that the current Golda lifetime checker does not invalidate a copied raw slice. Handle-mediated accesses fail closed, but full D3 scope-capability/raw-slice invalidation is not claimed."
+}
