@@ -1,10 +1,14 @@
+import "project_budget.gld"
 import "project_publication.gld"
 import "project_diagnostic.gld"
 // Usage: entry stage-path destination-path. No source bytes on stdout.
 fn main() -> int {
     if host_arg_count() != 4 { return 64 }
-    let initial: [int; 4] = [64, 65536, 262144, 4096]
-    let limits: [int; 4] = [4096, 1048576, 16777216, 65536]
+    // Both vectors come from the single Budget owner instead of a per-file literal.
+    let mut initial: [int; 4] = [0; 4]
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_initial(&mut initial) == 0)
+    assert(project_budget_fill_limits(&mut limits) == 0)
     let result = project_publish_bundle(host_arg_at(1), host_arg_at(2), host_arg_at(3), &initial, &limits)
     if result.status != 0 {
         eprintln("project publication failed")

@@ -1,3 +1,4 @@
+import "project_budget.gld"
 import "project_source_map.gld"
 import "../../runtime/host/try_owned_buffer.gld"
 
@@ -13,10 +14,10 @@ fn project_heap_emit(fd: int, paths: &[u8], sources: &[u8], nodes: &[int], order
 // Scalar status: negative graph errno, positive emission errno, zero success.
 // Emission errors never retry, even when they resemble capacity failures.
 fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: int, source_capacity: int, scratch_capacity: int) -> int {
-    if node_capacity < 1 or node_capacity > 4096 { return -22 }
-    if path_capacity < 1 or path_capacity > 1048576 { return -22 }
-    if source_capacity < 1 or source_capacity > 16777216 { return -22 }
-    if scratch_capacity < 1 or scratch_capacity > 65536 { return -22 }
+    if not project_budget_lane_ok(PROJECT_LANE_NODES, node_capacity) { return -22 }
+    if not project_budget_lane_ok(PROJECT_LANE_PATHS, path_capacity) { return -22 }
+    if not project_budget_lane_ok(PROJECT_LANE_SOURCES, source_capacity) { return -22 }
+    if not project_budget_lane_ok(PROJECT_LANE_SCRATCH, scratch_capacity) { return -22 }
     // buf_slice reserves one word per lane even for u8 views. These byte
     // capacities therefore cost eight times their logical size, by B0 contract.
     let mut allocation_status: [int; 1] = [0]
@@ -82,12 +83,7 @@ fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: 
     // B0 conservatively attaches observer loans to scalar Result payloads.
     // Reify the finite Linux errno domain as fresh integer constants before
     // retiring owners. Never return or retain the borrowed payload itself.
-    let mut status = -5
-    if code == 0 { status = 0 }
-    for errno in 1..4096 {
-        if code == errno { status = errno }
-        if code == 0 - errno { status = 0 - errno }
-    }
+    let status = project_budget_status(code)
     free_buf(scratch_owner)
     free_buf(order_owner)
     free_buf(stack_owner)
@@ -103,28 +99,18 @@ fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: 
 // This is NOT an atomic filesystem snapshot; mmap refusal returns errno after rolling back partial owners.
 // Linux overcommit/OOM-kill is not a Result guarantee.
 fn project_bundle_heap(entry: str, fd: int, initial: &[int], limits: &[int]) -> Result[int, int] {
-    if len(initial) != 4 or len(limits) != 4 { return Err(-22) }
-    for i in 0..4 {
-        if initial[i] < 1 or initial[i] > limits[i] { return Err(-22) }
-    }
-    if limits[0] > 4096 or limits[1] > 1048576 or limits[2] > 16777216 or limits[3] > 65536 { return Err(-22) }
-    let mut nodes = initial[0]
-    let mut paths = initial[1]
-    let mut sources = initial[2]
-    let mut scratch = initial[3]
+    if not project_budget_policy(initial, limits) { return Err(-22) }
+    let mut capacity: [int; 4] = [0; 4]
+    for lane in 0..4 { capacity[lane] = initial[lane] }
     while true {
-        let attempt = project_heap_attempt(entry, fd, nodes, paths, sources, scratch)
+        let attempt = project_heap_attempt(entry, fd, capacity[0], capacity[1], capacity[2], capacity[3])
         if attempt == 0 { return Ok(0) }
         if attempt > 0 { return Err(0 - attempt) }
-        if attempt == -7 and nodes < limits[0] {
-            nodes = min(nodes * 2, limits[0])
-        } else if attempt == -27 and sources < limits[2] {
-            sources = min(sources * 2, limits[2])
-        } else if attempt == -36 and (paths < limits[1] or scratch < limits[3]) {
-            // The bounded graph uses -36 for both path cache and scratch.
-            paths = min(paths * 2, limits[1])
-            scratch = min(scratch * 2, limits[3])
-        } else { return Err(attempt) }
+        // One growth map decides both whether to retry and which lanes move, so the
+        // termination test and the mutation cannot drift apart (docs §2.5).
+        let growth = project_budget_growth(attempt, &capacity, limits)
+        if growth == PROJECT_GROW_NONE { return Err(attempt) }
+        project_budget_apply(growth, &mut capacity, limits)
     }
     return Err(-5)
 }
