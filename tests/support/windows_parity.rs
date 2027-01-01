@@ -502,8 +502,7 @@ bad = bad + parity_check("gwp.identity", gwp.identity == -72515174472868976, 11)
         &[], &[], &[], false);
 
     add("endian-real-extent", "endian",
-        "record extent is host-specific by contract: 144 bytes on Linux, 64 (GWM1) or 72 (GWP1) on Windows; "
-        "each record must decode and its header extent must equal the byte count its provider reported",
+        "record extent is host-specific by contract: 144 bytes on Linux, 64 (GWM1) or 72 (GWP1) on Windows; each record must decode and its header extent must equal the byte count its provider reported",
         r#"let fd = host_create_new("extent.bin")
 bad = bad + parity_check("create", fd >= 0, 0)
 // Two providers, two records: the descriptor record and the path record have different
