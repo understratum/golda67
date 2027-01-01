@@ -1,0 +1,1340 @@
+// TODO merge: after Agent 6's Vec/builder/arenas foundation lands, merge this
+// transitional map/set implementation with that storage API. No Vec or hidden
+// allocator is used. Byte keys live in the first caller-owned byte slice;
+// metadata and word values live in the caller-owned int slice.
+//
+// Header (7 ints): owner, revision, used, active, slots, storage_cap, state_cap.
+// Each of the `slots` records has 5 ints: offset, length, hash, value, status.
+// status: 0 empty, 1 active, 2 tombstone. Removal never shifts or reclaims bytes.
+// Every structural mutation, including overwrite, remove, explicit grow, and
+// reinitialization, bumps revision. A root handle has index -1 and authorizes
+// container operations. No borrowed views are exposed; handles are revalidated.
+// Error codes: -18 foreign owner, -116 stale revision, -22 invalid state/handle/
+// capacity transition/bounds, -12 storage or metadata exhaustion, -75 overflow.
+
+struct ContainerHandle {
+    owner_id: int,
+    revision: int,
+    index: int,
+}
+
+// Public handles are deliberately nominal: a MapHandle cannot be passed to a
+// SetHandle API merely because their fields have the same shape.
+struct MapHandle {
+    owner_id: int,
+    revision: int,
+    index: int,
+}
+
+struct SetHandle {
+    owner_id: int,
+    revision: int,
+    index: int,
+}
+
+struct SlotLookup {
+    found: int,
+    free: int,
+}
+
+// Deterministic polynomial hash, not a cryptographic hash. The full key is
+// always compared after a hash match, so collisions cannot alias different keys.
+fn container_hash_bytes(bytes: &[u8]) -> int {
+    let mut hash = 0
+    for i in 0..len(bytes) {
+        hash = (hash * 131 + i64(bytes[i])) % 1000000007
+    }
+    return hash
+}
+
+fn container_bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn container_ranges_overlap(
+    a_offset: int,
+    a_length: int,
+    b_offset: int,
+    b_length: int,
+) -> bool {
+    if a_length == 0 or b_length == 0 { return false }
+    // Offsets and lengths are non-negative and validated against used bytes.
+    // Subtract the smaller offset instead of adding either end: malformed
+    // i64 metadata must not overflow before the storage-shape check rejects it.
+    if a_offset <= b_offset {
+        if b_offset - a_offset >= a_length { return false }
+        return true
+    }
+    if a_offset - b_offset >= b_length { return false }
+    return true
+}
+
+// Structural metadata checks do not dereference byte storage. Active key ranges
+// must be disjoint, and empty/tombstone records must be fully cleared.
+fn container_valid_meta(state: &[int]) -> bool {
+    if len(state) < 7 { return false }
+    if state[0] <= 0 or state[1] < 0 or state[2] < 0 { return false }
+    if state[3] < 0 or state[4] < 0 { return false }
+    if state[5] < 0 or state[6] < 7 or state[6] > len(state) { return false }
+    if state[2] > state[5] or state[3] > state[4] { return false }
+    if state[4] > (state[6] - 7) / 5 { return false }
+    let mut active = 0
+    let mut empty_active = 0
+    for i in 0..state[4] {
+        let at = 7 + i * 5
+        let status = state[at + 4]
+        if status < 0 or status > 2 { return false }
+        if status == 1 {
+            active = active + 1
+            let offset = state[at]
+            let length = state[at + 1]
+            if offset < 0 or length < 0 { return false }
+            if offset > state[2] or length > state[2] - offset { return false }
+            if length == 0 {
+                empty_active = empty_active + 1
+                if empty_active > 1 { return false }
+            }
+            for j in 0..i {
+                let other = 7 + j * 5
+                if state[other + 4] == 1 {
+                    if container_ranges_overlap(
+                        offset,
+                        length,
+                        state[other],
+                        state[other + 1]
+                    ) {
+                        return false
+                    }
+                }
+            }
+        } else {
+            if state[at] != 0 or state[at + 1] != 0 { return false }
+            if state[at + 2] != 0 or state[at + 3] != 0 { return false }
+        }
+    }
+    return active == state[3]
+}
+
+// This shape check is also used by container_grow before capacities are changed.
+// It validates hashes and rejects duplicate active keys as well as malformed
+// ranges. No operation can therefore silently accept corrupted metadata.
+fn container_valid_storage_shape(storage: &[u8], state: &[int]) -> bool {
+    if not container_valid_meta(state) { return false }
+    if state[5] > len(storage) or state[6] > len(state) { return false }
+    if state[2] > len(storage) { return false }
+    for i in 0..state[4] {
+        let at = 7 + i * 5
+        if state[at + 4] == 1 {
+            let offset = state[at]
+            let length = state[at + 1]
+            if offset > len(storage) or length > len(storage) - offset {
+                return false
+            }
+            let key = storage.slice(offset, offset + length)
+            if container_hash_bytes(key) != state[at + 2] { return false }
+            for j in 0..i {
+                let other = 7 + j * 5
+                if state[other + 4] == 1 {
+                    let other_offset = state[other]
+                    let other_length = state[other + 1]
+                    if other_offset > len(storage) or other_length > len(storage) - other_offset {
+                        return false
+                    }
+                    let other_key = storage.slice(
+                        other_offset,
+                        other_offset + other_length
+                    )
+                    if container_bytes_equal(key, other_key) { return false }
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Current operations require the exact capacities recorded at init/grow. A
+// caller must use map_grow/set_grow rather than silently resizing either slice.
+fn container_valid_storage(storage: &[u8], state: &[int]) -> bool {
+    if not container_valid_storage_shape(storage, state) { return false }
+    return len(storage) == state[5] and len(state) == state[6]
+}
+
+fn container_check_handle(
+    state: &[int],
+    handle: ContainerHandle,
+    root_allowed: bool,
+) -> int {
+    if not container_valid_meta(state) { return -22 }
+    if handle.owner_id != state[0] { return -18 }
+    if handle.revision != state[1] { return -116 }
+    if root_allowed and handle.index == -1 { return 0 }
+    if handle.index < 0 or handle.index >= state[4] { return -22 }
+    let at = 7 + handle.index * 5
+    if state[at + 4] != 1 { return -22 }
+    return 0
+}
+
+fn container_root_handle(state: &[int]) -> Result[ContainerHandle, int] {
+    if not container_valid_meta(state) { return Err(-22) }
+    return Ok(ContainerHandle::{
+        owner_id: state[0],
+        revision: state[1],
+        index: -1,
+    })
+}
+
+fn container_init(
+    storage: &mut [u8],
+    state: &mut [int],
+    owner: int,
+) -> int {
+    if len(state) < 7 or owner <= 0 { return -22 }
+    let mut new_revision = 0
+    if state[0] > 0 {
+        // Reinitialization is a mutation, not a way to resurrect a revision-0
+        // root. Validate the old container and advance its revision before
+        // clearing any record; overflow and malformed state are transactional.
+        if not container_valid_storage_shape(storage, state) { return -22 }
+        if state[1] == 9223372036854775807 { return -75 }
+        new_revision = state[1] + 1
+    }
+    for i in 7..len(state) {
+        state[i] = 0
+    }
+    state[0] = owner
+    state[1] = new_revision
+    state[2] = 0
+    state[3] = 0
+    state[4] = 0
+    state[5] = len(storage)
+    state[6] = len(state)
+    return 0
+}
+
+// Probe over the high-water slot count, not the current capacity. Lookup scans
+// every such slot, so growing metadata cannot make an existing key unreachable
+// and never requires rehash. Probe order is deterministic for the current slots.
+fn container_probe_index(hash: int, step: int, slots: int) -> int {
+    if slots <= 0 { return -1 }
+    let base = hash % slots
+    let remaining = slots - base
+    if step >= remaining { return step - remaining }
+    return base + step
+}
+
+fn container_find_slot(
+    storage: &[u8],
+    state: &[int],
+    key: &[u8],
+) -> Result[SlotLookup, int] {
+    if not container_valid_storage(storage, state) { return Err(-22) }
+    let slots = state[4]
+    let mut found = -1
+    let mut free = -1
+    if slots == 0 {
+        return Ok(SlotLookup::{found: -1, free: -1})
+    }
+    let hash = container_hash_bytes(key)
+    for step in 0..slots {
+        let slot = container_probe_index(hash, step, slots)
+        let at = 7 + slot * 5
+        let status = state[at + 4]
+        if status != 1 {
+            if free < 0 { free = slot }
+        } else {
+            if state[at + 2] == hash and state[at + 1] == len(key) {
+                let offset = state[at]
+                let candidate = storage.slice(offset, offset + len(key))
+                if container_bytes_equal(candidate, key) {
+                    found = slot
+                    break
+                }
+            }
+        }
+    }
+    return Ok(SlotLookup::{found: found, free: free})
+}
+
+fn container_value(
+    storage: &[u8],
+    state: &[int],
+    handle: ContainerHandle,
+) -> Result[int, int] {
+    let checked = container_check_handle(state, handle, false)
+    if checked != 0 { return Err(checked) }
+    if not container_valid_storage(storage, state) { return Err(-22) }
+    let at = 7 + handle.index * 5
+    return Ok(state[at + 3])
+}
+
+fn container_get(
+    storage: &[u8],
+    state: &[int],
+    handle: ContainerHandle,
+    key: &[u8],
+) -> Result[Option[int], int] {
+    let checked = container_check_handle(state, handle, true)
+    if checked != 0 { return Err(checked) }
+    let lookup = container_find_slot(storage, state, key)
+    match lookup {
+        Err(error) => { return Err(error) },
+        Ok(result) => {
+            if result.found < 0 { return Ok(None) }
+            let at = 7 + result.found * 5
+            return Ok(Some(state[at + 3]))
+        },
+    }
+}
+
+fn container_contains(
+    storage: &[u8],
+    state: &[int],
+    handle: ContainerHandle,
+    key: &[u8],
+) -> Result[int, int] {
+    let checked = container_check_handle(state, handle, true)
+    if checked != 0 { return Err(checked) }
+    let lookup = container_find_slot(storage, state, key)
+    match lookup {
+        Err(error) => { return Err(error) },
+        Ok(result) => {
+            if result.found >= 0 { return Ok(1) }
+            return Ok(0)
+        },
+    }
+}
+
+// overwrite=false gives set insertion idempotent duplicate behavior. All
+// capacity, overflow, and revision checks precede the first write on new entries.
+fn container_insert(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+    value: int,
+    handle: ContainerHandle,
+    overwrite: bool,
+) -> Result[ContainerHandle, int] {
+    let checked = container_check_handle(state, handle, true)
+    if checked != 0 { return Err(checked) }
+    let lookup = container_find_slot(storage, state, key)
+    let mut result = SlotLookup::{found: -1, free: -1}
+    match lookup {
+        Err(error) => { return Err(error) },
+        Ok(value) => { result = value },
+    }
+    if result.found >= 0 {
+        if not overwrite {
+            return Ok(ContainerHandle::{
+                owner_id: state[0],
+                revision: state[1],
+                index: result.found,
+            })
+        }
+        if state[1] == 9223372036854775807 { return Err(-75) }
+        let new_revision = state[1] + 1
+        let at = 7 + result.found * 5
+        state[at + 3] = value
+        state[1] = new_revision
+        return Ok(ContainerHandle::{
+            owner_id: state[0],
+            revision: new_revision,
+            index: result.found,
+        })
+    }
+    if state[1] == 9223372036854775807 { return Err(-75) }
+    if len(key) > 9223372036854775807 - state[2] { return Err(-75) }
+    let needed = state[2] + len(key)
+    if needed > len(storage) { return Err(-12) }
+    let slots = state[4]
+    let max_slots = (len(state) - 7) / 5
+    let mut index = result.free
+    if index < 0 {
+        if slots >= max_slots { return Err(-12) }
+        if slots == 9223372036854775807 { return Err(-75) }
+        index = slots
+    }
+    if state[3] == 9223372036854775807 { return Err(-75) }
+    let new_revision = state[1] + 1
+    let offset = state[2]
+    let key_hash = container_hash_bytes(key)
+    for i in 0..len(key) {
+        storage[offset + i] = key[i]
+    }
+    let at = 7 + index * 5
+    state[at] = offset
+    state[at + 1] = len(key)
+    state[at + 2] = key_hash
+    state[at + 3] = value
+    state[at + 4] = 1
+    state[2] = needed
+    state[3] = state[3] + 1
+    if result.free < 0 { state[4] = slots + 1 }
+    state[1] = new_revision
+    return Ok(ContainerHandle::{
+        owner_id: state[0],
+        revision: new_revision,
+        index: index,
+    })
+}
+
+fn container_remove(
+    storage: &[u8],
+    state: &mut [int],
+    key: &[u8],
+    handle: ContainerHandle,
+) -> Result[Option[int], int] {
+    let checked = container_check_handle(state, handle, true)
+    if checked != 0 { return Err(checked) }
+    let lookup = container_find_slot(storage, state, key)
+    let mut result = SlotLookup::{found: -1, free: -1}
+    match lookup {
+        Err(error) => { return Err(error) },
+        Ok(value) => { result = value },
+    }
+    if result.found < 0 { return Ok(None) }
+    if state[1] == 9223372036854775807 { return Err(-75) }
+    let new_revision = state[1] + 1
+    let at = 7 + result.found * 5
+    let old_value = state[at + 3]
+    state[at] = 0
+    state[at + 1] = 0
+    state[at + 2] = 0
+    state[at + 3] = 0
+    state[at + 4] = 2
+    state[3] = state[3] - 1
+    state[1] = new_revision
+    return Ok(Some(old_value))
+}
+
+// The caller supplies larger slices over the same backing arrays. Capacity
+// fields make an ungrown resize fail closed; grow itself invalidates all old
+// handles by bumping revision. No key bytes or entries are moved.
+fn container_grow(
+    storage: &mut [u8],
+    state: &mut [int],
+    handle: ContainerHandle,
+) -> Result[ContainerHandle, int] {
+    let checked = container_check_handle(state, handle, true)
+    if checked != 0 { return Err(checked) }
+    if not container_valid_storage_shape(storage, state) { return Err(-22) }
+    let old_storage_cap = state[5]
+    let old_state_cap = state[6]
+    if len(storage) < old_storage_cap or len(state) < old_state_cap { return Err(-22) }
+    if len(storage) == old_storage_cap and len(state) == old_state_cap { return Err(-22) }
+    if state[1] == 9223372036854775807 { return Err(-75) }
+    let new_revision = state[1] + 1
+    state[5] = len(storage)
+    state[6] = len(state)
+    state[1] = new_revision
+    return Ok(ContainerHandle::{
+        owner_id: state[0],
+        revision: new_revision,
+        index: -1,
+    })
+}
+
+fn map_init(storage: &mut [u8], state: &mut [int], owner: int) -> int {
+    return container_init(storage, state, owner)
+}
+
+fn set_init(storage: &mut [u8], state: &mut [int], owner: int) -> int {
+    return container_init(storage, state, owner)
+}
+
+fn map_to_container(handle: MapHandle) -> ContainerHandle {
+    return ContainerHandle::{
+        owner_id: handle.owner_id,
+        revision: handle.revision,
+        index: handle.index,
+    }
+}
+
+fn map_from_container(handle: ContainerHandle) -> MapHandle {
+    return MapHandle::{
+        owner_id: handle.owner_id,
+        revision: handle.revision,
+        index: handle.index,
+    }
+}
+
+fn set_to_container(handle: SetHandle) -> ContainerHandle {
+    return ContainerHandle::{
+        owner_id: handle.owner_id,
+        revision: handle.revision,
+        index: handle.index,
+    }
+}
+
+fn set_from_container(handle: ContainerHandle) -> SetHandle {
+    return SetHandle::{
+        owner_id: handle.owner_id,
+        revision: handle.revision,
+        index: handle.index,
+    }
+}
+
+fn map_root_handle(state: &[int]) -> Result[MapHandle, int] {
+    match container_root_handle(state) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(map_from_container(handle)) },
+    }
+}
+
+fn set_root_handle(state: &[int]) -> Result[SetHandle, int] {
+    match container_root_handle(state) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(set_from_container(handle)) },
+    }
+}
+
+fn map_get(
+    storage: &[u8],
+    state: &[int],
+    handle: MapHandle,
+    key: &[u8],
+) -> Result[Option[int], int] {
+    return container_get(storage, state, map_to_container(handle), key)
+}
+
+fn map_insert(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+    value: int,
+    handle: MapHandle,
+) -> Result[MapHandle, int] {
+    match container_insert(storage, state, key, value, map_to_container(handle), true) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(map_from_container(handle)) },
+    }
+}
+
+fn map_remove(
+    storage: &[u8],
+    state: &mut [int],
+    key: &[u8],
+    handle: MapHandle,
+) -> Result[Option[int], int] {
+    return container_remove(storage, state, key, map_to_container(handle))
+}
+
+fn map_contains(
+    storage: &[u8],
+    state: &[int],
+    handle: MapHandle,
+    key: &[u8],
+) -> Result[int, int] {
+    return container_contains(storage, state, map_to_container(handle), key)
+}
+
+fn map_value(
+    storage: &[u8],
+    state: &[int],
+    handle: MapHandle,
+) -> Result[int, int] {
+    return container_value(storage, state, map_to_container(handle))
+}
+
+// Growth is explicit and returns a fresh root capability. The caller must pass
+// larger slices over the same backing arrays; no Vec or hidden allocator is used.
+fn map_grow(
+    storage: &mut [u8],
+    state: &mut [int],
+    handle: MapHandle,
+) -> Result[MapHandle, int] {
+    match container_grow(storage, state, map_to_container(handle)) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(map_from_container(handle)) },
+    }
+}
+
+fn set_grow(
+    storage: &mut [u8],
+    state: &mut [int],
+    handle: SetHandle,
+) -> Result[SetHandle, int] {
+    match container_grow(storage, state, set_to_container(handle)) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(set_from_container(handle)) },
+    }
+}
+
+fn set_get(
+    storage: &[u8],
+    state: &[int],
+    handle: SetHandle,
+    key: &[u8],
+) -> Result[Option[SetHandle], int] {
+    let checked = container_check_handle(state, set_to_container(handle), true)
+    if checked != 0 { return Err(checked) }
+    let lookup = container_find_slot(storage, state, key)
+    match lookup {
+        Err(error) => { return Err(error) },
+        Ok(result) => {
+            if result.found < 0 { return Ok(None) }
+            return Ok(Some(SetHandle::{
+                owner_id: state[0],
+                revision: state[1],
+                index: result.found,
+            }))
+        },
+    }
+}
+
+fn set_insert(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+    handle: SetHandle,
+) -> Result[SetHandle, int] {
+    match container_insert(storage, state, key, 0, set_to_container(handle), false) {
+        Err(error) => { return Err(error) },
+        Ok(handle) => { return Ok(set_from_container(handle)) },
+    }
+}
+
+fn set_remove(
+    storage: &[u8],
+    state: &mut [int],
+    key: &[u8],
+    handle: SetHandle,
+) -> Result[int, int] {
+    match container_remove(storage, state, key, set_to_container(handle)) {
+        Err(error) => { return Err(error) },
+        Ok(value) => {
+            if value.is_none() { return Ok(0) }
+            return Ok(1)
+        },
+    }
+}
+
+fn set_contains(
+    storage: &[u8],
+    state: &[int],
+    handle: SetHandle,
+    key: &[u8],
+) -> Result[int, int] {
+    return container_contains(storage, state, set_to_container(handle), key)
+}
+
+fn fallback_map_handle() -> MapHandle {
+    return MapHandle::{owner_id: -1, revision: -1, index: -1}
+}
+
+fn fallback_set_handle() -> SetHandle {
+    return SetHandle::{owner_id: -1, revision: -1, index: -1}
+}
+
+fn map_handle_error(result: Result[MapHandle, int]) -> int {
+    return match result { Ok(_) => 0, Err(error) => error }
+}
+
+fn set_handle_error(result: Result[SetHandle, int]) -> int {
+    return match result { Ok(_) => 0, Err(error) => error }
+}
+
+fn int_error(result: Result[int, int]) -> int {
+    return match result { Ok(_) => 0, Err(error) => error }
+}
+
+fn option_int_error(result: Result[Option[int], int]) -> int {
+    return match result { Ok(_) => 0, Err(error) => error }
+}
+
+fn require_root(state: &[int]) -> MapHandle {
+    let root = map_root_handle(state)
+    assert(root.is_ok())
+    return root.unwrap_or(fallback_map_handle())
+}
+
+fn insert_map_ok(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+    value: int,
+) -> MapHandle {
+    let root = require_root(state)
+    let inserted = map_insert(storage, state, key, value, root)
+    assert(inserted.is_ok())
+    return inserted.unwrap_or(fallback_map_handle())
+}
+
+fn get_map_value(
+    storage: &[u8],
+    state: &[int],
+    handle: MapHandle,
+    key: &[u8],
+) -> int {
+    let got = map_get(storage, state, handle, key)
+    assert(got.is_ok())
+    let maybe = got.unwrap_or(Option::[int]::None)
+    assert(maybe.is_some())
+    return maybe.unwrap_or(-1)
+}
+
+fn grow_map_ok(
+    storage: &mut [u8],
+    state: &mut [int],
+) -> int {
+    let root = require_root(state)
+    let grown = map_grow(storage, state, root)
+    assert(grown.is_ok())
+    return 0
+}
+
+fn insert_map_value(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+    value: int,
+) -> int {
+    let root = require_root(state)
+    let inserted = map_insert(storage, state, key, value, root)
+    assert(inserted.is_ok())
+    return 0
+}
+
+fn get_map_value_root(
+    storage: &[u8],
+    state: &[int],
+    key: &[u8],
+) -> int {
+    let root = require_root(state)
+    return get_map_value(storage, state, root, key)
+}
+
+fn remove_map_value_root(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+) -> int {
+    let root = require_root(state)
+    let removed = map_remove(storage, state, key, root)
+    assert(removed.is_ok())
+    let maybe = removed.unwrap_or(Option::[int]::None)
+    assert(maybe.is_some())
+    return maybe.unwrap_or(-1)
+}
+
+fn require_set_root(state: &[int]) -> SetHandle {
+    let root = set_root_handle(state)
+    assert(root.is_ok())
+    return root.unwrap_or(fallback_set_handle())
+}
+
+fn insert_set_ok(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+) -> SetHandle {
+    let root = require_set_root(state)
+    let inserted = set_insert(storage, state, key, root)
+    assert(inserted.is_ok())
+    return inserted.unwrap_or(fallback_set_handle())
+}
+
+fn get_set_handle(
+    storage: &[u8],
+    state: &[int],
+    key: &[u8],
+) -> SetHandle {
+    let root = require_set_root(state)
+    let found = set_get(storage, state, root, key)
+    assert(found.is_ok())
+    let maybe = found.unwrap_or(Option::[SetHandle]::None)
+    assert(maybe.is_some())
+    return maybe.unwrap_or(fallback_set_handle())
+}
+
+fn insert_set_value(
+    storage: &mut [u8],
+    state: &mut [int],
+    key: &[u8],
+) -> int {
+    let root = require_set_root(state)
+    let inserted = set_insert(storage, state, key, root)
+    assert(inserted.is_ok())
+    return 0
+}
+
+fn grow_set_ok(
+    storage: &mut [u8],
+    state: &mut [int],
+) -> int {
+    let root = require_set_root(state)
+    let grown = set_grow(storage, state, root)
+    assert(grown.is_ok())
+    return 0
+}
+
+fn set_contains_root(
+    storage: &[u8],
+    state: &[int],
+    key: &[u8],
+) -> int {
+    let root = require_set_root(state)
+    return set_contains(storage, state, root, key).unwrap_or(-1)
+}
+
+test "map insert get and contains" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let old_handle = insert_map_ok(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        10,
+    )
+    let root = require_root((&state).slice(0, 37))
+    assert(get_map_value((&storage).slice(0, 32), (&state).slice(0, 37), root, &key) == 10)
+    assert(map_contains(
+        (&storage).slice(0, 32),
+        (&state).slice(0, 37),
+        root,
+        &key,
+    ).unwrap_or(-1) == 1)
+}
+
+test "map overwrite invalidates old entry handle" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let old_handle = insert_map_ok(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 37), &key, 10,
+    )
+    let new_handle = insert_map_ok(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        20,
+    )
+    assert(new_handle.index == old_handle.index)
+    assert(int_error(map_value(
+        (&storage).slice(0, 32),
+        (&state).slice(0, 37),
+        old_handle,
+    )) == -116)
+    assert(state[1] == 2 and state[3] == 1)
+}
+
+test "map overwrite stores the new word" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let old_handle = insert_map_ok(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 37), &key, 10,
+    )
+    let new_handle = insert_map_ok(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 37), &key, 20,
+    )
+    assert(new_handle.index == old_handle.index)
+    let root = require_root((&state).slice(0, 37))
+    assert(get_map_value((&storage).slice(0, 32), (&state).slice(0, 37), root, &key) == 20)
+}
+
+test "stale overwrite handle cannot remove" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let old_handle = insert_map_ok(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 37), &key, 10,
+    )
+    let new_handle = insert_map_ok(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 37), &key, 20,
+    )
+    assert(new_handle.index == old_handle.index)
+    assert(option_int_error(map_remove(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        old_handle,
+    )) == -116)
+    assert(state[1] == 2 and state[3] == 1)
+}
+
+test "map remove invalidates handles" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let handle = insert_map_ok(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        10,
+    )
+    let root = require_root((&state).slice(0, 37))
+    let removed = map_remove(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        root,
+    )
+    assert(removed.is_ok())
+    let maybe = removed.unwrap_or(Option::[int]::None)
+    assert(maybe.is_some() and maybe.unwrap_or(-1) == 10)
+    assert(int_error(map_value(
+        (&storage).slice(0, 32),
+        (&state).slice(0, 37),
+        handle,
+    )) == -116)
+    assert(map_handle_error(map_insert(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        99,
+        handle,
+    )) == -116)
+    assert(state[1] == 2 and state[3] == 0 and state[4] == 1)
+}
+
+test "absent map remove does not change revision" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 32), (&mut state).slice(0, 37), 7) == 0)
+    let key: [u8; 2] = [u8(97), u8(98)]
+    let handle = insert_map_ok(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        10,
+    )
+    let root = require_root((&state).slice(0, 37))
+    let removed = map_remove(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        root,
+    )
+    assert(removed.is_ok())
+    let root = require_root((&state).slice(0, 37))
+    let absent = map_remove(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 37),
+        &key,
+        root,
+    )
+    assert(absent.is_ok() and absent.unwrap_or(Option::[int]::None).is_none())
+    assert(state[1] == 2 and state[3] == 0)
+}
+
+test "set empty keys are idempotent" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let source: [u8; 1] = [u8(0)]
+    let empty = (&source).slice(0, 0)
+    let first = insert_set_ok(
+        (&mut storage).slice(0, 16),
+        (&mut state).slice(0, 27),
+        empty,
+    )
+    let second = insert_set_ok(
+        (&mut storage).slice(0, 16),
+        (&mut state).slice(0, 27),
+        empty,
+    )
+    assert(first.index == second.index)
+    assert(state[1] == 1 and state[3] == 1 and state[4] == 1)
+}
+
+test "set empty key contains" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let source: [u8; 1] = [u8(0)]
+    let empty = (&source).slice(0, 0)
+    let handle = insert_set_ok(
+        (&mut storage).slice(0, 16), (&mut state).slice(0, 27), empty,
+    )
+    let root = require_set_root((&state).slice(0, 27))
+    assert(set_contains(
+        (&storage).slice(0, 16), (&state).slice(0, 27), root, empty,
+    ).unwrap_or(-1) == 1)
+    assert(set_contains(
+        (&storage).slice(0, 16), (&state).slice(0, 27), handle, empty,
+    ).unwrap_or(-1) == 1)
+}
+
+test "set binary key get" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let binary: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let handle = insert_set_ok(
+        (&mut storage).slice(0, 16),
+        (&mut state).slice(0, 27),
+        &binary,
+    )
+    let found = get_set_handle((&storage).slice(0, 16), (&state).slice(0, 27), &binary)
+    assert(found.index == handle.index)
+}
+
+test "set binary key contains" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let binary: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let handle = insert_set_ok(
+        (&mut storage).slice(0, 16), (&mut state).slice(0, 27), &binary,
+    )
+    let root = require_set_root((&state).slice(0, 27))
+    assert(set_contains(
+        (&storage).slice(0, 16), (&state).slice(0, 27), root, &binary,
+    ).unwrap_or(-1) == 1)
+    assert(set_contains(
+        (&storage).slice(0, 16), (&state).slice(0, 27), handle, &binary,
+    ).unwrap_or(-1) == 1)
+}
+
+test "set binary remove invalidates handles" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let binary: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let handle = insert_set_ok(
+        (&mut storage).slice(0, 16),
+        (&mut state).slice(0, 27),
+        &binary,
+    )
+    let root = require_set_root((&state).slice(0, 27))
+    assert(set_remove(
+        (&mut storage).slice(0, 16),
+        (&mut state).slice(0, 27),
+        &binary,
+        root,
+    ).unwrap_or(-1) == 1)
+    assert(int_error(set_contains(
+        (&storage).slice(0, 16),
+        (&state).slice(0, 27),
+        handle,
+        &binary,
+    )) == -116)
+}
+
+test "set binary contains is false after remove" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 16), (&mut state).slice(0, 27), 7) == 0)
+    let binary: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let handle = insert_set_ok(
+        (&mut storage).slice(0, 16), (&mut state).slice(0, 27), &binary,
+    )
+    let root = require_set_root((&state).slice(0, 27))
+    assert(set_remove(
+        (&mut storage).slice(0, 16), (&mut state).slice(0, 27), &binary, root,
+    ).unwrap_or(-1) == 1)
+    let root = require_set_root((&state).slice(0, 27))
+    assert(set_contains(
+        (&storage).slice(0, 16), (&state).slice(0, 27), root, &binary,
+    ).unwrap_or(-1) == 0)
+}
+
+test "collision hash and distinct slots" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(container_hash_bytes(&a) == container_hash_bytes(&b))
+    let ha = insert_map_ok((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11)
+    let hb = insert_map_ok((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22)
+    assert(ha.index != hb.index)
+}
+
+test "collision first key get" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11) == 0)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22) == 0)
+    assert(get_map_value_root((&storage).slice(0, 64), (&state).slice(0, 37), &a) == 11)
+}
+
+test "collision second key get" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11) == 0)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22) == 0)
+    assert(get_map_value_root((&storage).slice(0, 64), (&state).slice(0, 37), &b) == 22)
+}
+
+test "colliding remove keeps one active entry" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11) == 0)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22) == 0)
+    assert(remove_map_value_root((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a) == 11)
+    assert(state[3] == 1)
+}
+
+
+test "colliding other key remains readable after remove" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    let ha = insert_map_ok((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11)
+    let hb = insert_map_ok((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22)
+    assert(remove_map_value_root((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a) == 11)
+    assert(get_map_value_root((&storage).slice(0, 64), (&state).slice(0, 37), &b) == 22)
+}
+
+test "colliding reinsert gets the new key" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11) == 0)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22) == 0)
+    assert(remove_map_value_root((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a) == 11)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 33) == 0)
+    assert(get_map_value_root((&storage).slice(0, 64), (&state).slice(0, 37), &a) == 33)
+}
+
+test "colliding reinsert preserves the existing key" {
+    let mut storage: [u8; 64] = [u8(0); 64]
+    let mut state: [int; 37] = [0; 37]
+    assert(map_init((&mut storage).slice(0, 64), (&mut state).slice(0, 37), 7) == 0)
+    let a: [u8; 8] = [u8(230), u8(99), u8(205), u8(59), u8(61), u8(28), u8(217), u8(244)]
+    let b: [u8; 8] = [u8(58), u8(104), u8(207), u8(141), u8(193), u8(3), u8(68), u8(246)]
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 11) == 0)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &b, 22) == 0)
+    assert(remove_map_value_root((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a) == 11)
+    assert(insert_map_value((&mut storage).slice(0, 64), (&mut state).slice(0, 37), &a, 33) == 0)
+    assert(get_map_value_root((&storage).slice(0, 64), (&state).slice(0, 37), &b) == 22)
+}
+
+test "explicit growth preserves entries" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 52] = [0; 52]
+    assert(map_init((&mut storage).slice(0, 4), (&mut state).slice(0, 12), 7) == 0)
+    let first: [u8; 2] = [u8(97), u8(98)]
+    let second: [u8; 4] = [u8(99), u8(100), u8(101), u8(102)]
+    assert(insert_map_value(
+        (&mut storage).slice(0, 4), (&mut state).slice(0, 12), &first, 10,
+    ) == 0)
+    assert(grow_map_ok((&mut storage).slice(0, 32), (&mut state).slice(0, 52)) == 0)
+    assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &first) == 10)
+    assert(insert_map_value(
+        (&mut storage).slice(0, 32), (&mut state).slice(0, 52), &second, 20,
+    ) == 0)
+    assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &first) == 10)
+    assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &second) == 20)
+}
+
+test "explicit growth invalidates old entry handles" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 52] = [0; 52]
+    assert(map_init((&mut storage).slice(0, 4), (&mut state).slice(0, 12), 7) == 0)
+    let first: [u8; 2] = [u8(97), u8(98)]
+    let old = insert_map_ok(
+        (&mut storage).slice(0, 4), (&mut state).slice(0, 12), &first, 10,
+    )
+    let root = require_root((&state).slice(0, 12))
+    let grown = map_grow(
+        (&mut storage).slice(0, 32),
+        (&mut state).slice(0, 52),
+        root,
+    )
+    assert(grown.is_ok())
+    assert(int_error(map_value(
+        (&storage).slice(0, 32), (&state).slice(0, 52), old,
+    )) == -116)
+}
+
+test "larger slice requires explicit growth" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 52] = [0; 52]
+    assert(map_init((&mut storage).slice(0, 4), (&mut state).slice(0, 12), 7) == 0)
+    let first: [u8; 2] = [u8(97), u8(98)]
+    assert(insert_map_value(
+        (&mut storage).slice(0, 4), (&mut state).slice(0, 12), &first, 10,
+    ) == 0)
+    let root = require_root((&state).slice(0, 12))
+    assert(option_int_error(map_get(
+        (&storage).slice(0, 32),
+        (&state).slice(0, 12),
+        root,
+        &first,
+    )) == -22)
+    assert(state[5] == 4 and state[6] == 12)
+}
+
+test "explicit growth invalidates old root views" {
+    let mut storage: [u8; 32] = [u8(0); 32]
+    let mut state: [int; 52] = [0; 52]
+    assert(map_init((&mut storage).slice(0, 4), (&mut state).slice(0, 12), 7) == 0)
+    let first: [u8; 2] = [u8(97), u8(98)]
+    assert(insert_map_value(
+        (&mut storage).slice(0, 4), (&mut state).slice(0, 12), &first, 10,
+    ) == 0)
+    let old_root = require_root((&state).slice(0, 12))
+    assert(grow_map_ok((&mut storage).slice(0, 32), (&mut state).slice(0, 52)) == 0)
+    assert(option_int_error(map_get(
+        (&storage).slice(0, 32), (&state).slice(0, 52), old_root, &first,
+    )) == -116)
+}
+
+test "foreign owner fails closed without mutation" {
+    let mut storage_a: [u8; 16] = [u8(0); 16]
+    let mut storage_b: [u8; 16] = [u8(0); 16]
+    let mut state_a: [int; 17] = [0; 17]
+    let mut state_b: [int; 17] = [0; 17]
+    assert(map_init((&mut storage_a).slice(0, 16), (&mut state_a).slice(0, 17), 7) == 0)
+    assert(map_init((&mut storage_b).slice(0, 16), (&mut state_b).slice(0, 17), 8) == 0)
+    let key: [u8; 1] = [u8(65)]
+    let handle = insert_map_ok(
+        (&mut storage_a).slice(0, 16), (&mut state_a).slice(0, 17), &key, 10,
+    )
+    assert(option_int_error(map_get(
+        (&storage_a).slice(0, 16), (&state_b).slice(0, 17), handle, &key,
+    )) == -18)
+    assert(map_handle_error(map_insert(
+        (&mut storage_b).slice(0, 16), (&mut state_b).slice(0, 17), &key, 99, handle,
+    )) == -18)
+    assert(state_b[1] == 0 and state_b[2] == 0 and state_b[3] == 0 and state_b[4] == 0)
+}
+
+test "malformed state and short metadata fail closed" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
+    let key: [u8; 1] = [u8(65)]
+    assert(insert_map_value((&mut storage).slice(0, 16), (&mut state).slice(0, 17), &key, 10) == 0)
+    let mut short: [int; 6] = [0; 6]
+    assert(map_init((&mut storage).slice(0, 16), (&mut short).slice(0, 6), 7) == -22)
+    assert(map_root_handle((&short).slice(0, 6)).is_err())
+    // Corrupt the stored hash after a valid insertion. Lookup must reject the
+    // state before reading a key or returning a value.
+    state[9] = state[9] + 1
+    let root = require_root((&state).slice(0, 17))
+    assert(option_int_error(map_get(
+        (&storage).slice(0, 16), (&state).slice(0, 17), root, &key,
+    )) == -22)
+}
+
+test "storage exhaustion is transactional" {
+    let mut storage: [u8; 8] = [u8(0); 8]
+    let mut state: [int; 12] = [0; 12]
+    assert(map_init((&mut storage).slice(0, 8), (&mut state).slice(0, 12), 7) == 0)
+    let one: [u8; 1] = [u8(65)]
+    let two: [u8; 1] = [u8(66)]
+    let root = require_root((&state).slice(0, 12))
+    assert(map_insert((&mut storage).slice(0, 8), (&mut state).slice(0, 12), &one, 1, root).is_ok())
+    let root = require_root((&state).slice(0, 12))
+    assert(map_handle_error(map_insert(
+        (&mut storage).slice(0, 8), (&mut state).slice(0, 12), &two, 2, root,
+    )) == -12)
+    assert(state[1] == 1 and state[2] == 1 and state[3] == 1 and state[4] == 1)
+    assert(storage[0] == 65 and storage[1] == 0)
+
+}
+
+test "metadata exhaustion is transactional" {
+    let mut storage: [u8; 4] = [u8(0); 4]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 4), (&mut state).slice(0, 17), 7) == 0)
+    let three: [u8; 3] = [u8(65), u8(66), u8(67)]
+    let four: [u8; 2] = [u8(68), u8(69)]
+    let root = require_root((&state).slice(0, 17))
+    assert(map_insert((&mut storage).slice(0, 4), (&mut state).slice(0, 17), &three, 1, root).is_ok())
+    let root = require_root((&state).slice(0, 17))
+    assert(map_handle_error(map_insert(
+        (&mut storage).slice(0, 4), (&mut state).slice(0, 17), &four, 2, root,
+    )) == -12)
+    assert(state[1] == 1 and state[2] == 3 and state[3] == 1 and state[4] == 1)
+    assert(storage[0] == 65 and storage[1] == 66 and storage[2] == 67 and storage[3] == 0)
+}
+
+test "revision overflow is diagnosed without mutation" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
+    let one: [u8; 1] = [u8(65)]
+    let two: [u8; 1] = [u8(66)]
+    let root = require_root((&state).slice(0, 17))
+    assert(map_insert((&mut storage).slice(0, 16), (&mut state).slice(0, 17), &one, 1, root).is_ok())
+    state[1] = 9223372036854775807
+    let root = require_root((&state).slice(0, 17))
+    assert(map_handle_error(map_insert(
+        (&mut storage).slice(0, 16), (&mut state).slice(0, 17), &two, 2, root,
+    )) == -75)
+    assert(state[1] == 9223372036854775807 and state[2] == 1 and state[3] == 1 and state[4] == 1)
+    assert(storage[0] == 65 and storage[1] == 0)
+}
+
+test "reinitialization clears records and invalidates old roots" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
+    let old_root = require_root((&state).slice(0, 17))
+    let key: [u8; 1] = [u8(65)]
+    assert(insert_map_value((&mut storage).slice(0, 16), (&mut state).slice(0, 17), &key, 10) == 0)
+    assert(state[3] == 1 and state[4] == 1)
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
+    assert(state[1] == 2 and state[2] == 0 and state[3] == 0 and state[4] == 0)
+    assert(option_int_error(map_get(
+        (&storage).slice(0, 16), (&state).slice(0, 17), old_root, &key,
+    )) == -116)
+    let root = require_root((&state).slice(0, 17))
+    let got = map_get((&storage).slice(0, 16), (&state).slice(0, 17), root, &key)
+    assert(got.is_ok() and got.unwrap_or(Option::[int]::None).is_none())
+    assert(insert_map_value((&mut storage).slice(0, 16), (&mut state).slice(0, 17), &key, 20) == 0)
+    assert(get_map_value_root((&storage).slice(0, 16), (&state).slice(0, 17), &key) == 20)
+}
+
+test "reinitialization overflow is transactional" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
+    state[1] = 9223372036854775807
+    assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == -75)
+    assert(state[1] == 9223372036854775807 and state[2] == 0 and state[3] == 0 and state[4] == 0)
+    assert(state[5] == 16 and state[6] == 17)
+}
+
+test "empty key works with zero byte capacity" {
+    let mut backing: [u8; 1] = [u8(0)]
+    let mut state: [int; 12] = [0; 12]
+    assert(map_init((&mut backing).slice(0, 0), (&mut state).slice(0, 12), 7) == 0)
+    let source: [u8; 1] = [u8(0)]
+    let empty = (&source).slice(0, 0)
+    assert(insert_map_value(
+        (&mut backing).slice(0, 0), (&mut state).slice(0, 12), empty, 42,
+    ) == 0)
+    assert(get_map_value_root(
+        (&backing).slice(0, 0), (&state).slice(0, 12), empty,
+    ) == 42)
+}
+
+test "set explicit growth preserves byte keys" {
+    let mut storage: [u8; 16] = [u8(0); 16]
+    let mut state: [int; 27] = [0; 27]
+    assert(set_init((&mut storage).slice(0, 4), (&mut state).slice(0, 12), 7) == 0)
+    let key: [u8; 3] = [u8(0), u8(255), u8(65)]
+    assert(insert_set_value((&mut storage).slice(0, 4), (&mut state).slice(0, 12), &key) == 0)
+    assert(grow_set_ok((&mut storage).slice(0, 16), (&mut state).slice(0, 27)) == 0)
+    assert(set_contains_root((&storage).slice(0, 16), (&state).slice(0, 27), &key) == 1)
+}
+
+fn main() -> int { return 0 }

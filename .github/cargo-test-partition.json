@@ -84,6 +84,7 @@
       "licm_facility_tests",
       "lifetime_tests",
       "linear_struct_field_tests",
+      "maps_sets_core_tests",
       "p2_call_edges_tests",
       "p2_handoff_tests",
       "p2_scan_count_tests",

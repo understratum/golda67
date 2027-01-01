@@ -1,0 +1,25 @@
+{
+  "zone": "A1d/A2",
+  "base": "d6161d414f37d315685829525e0cdde489e71fe9",
+  "implementation": "selfhost/core/maps_sets.gld",
+  "storage": "caller-owned byte slice for keys and caller-owned int slice for metadata and word values; no Vec",
+  "golda_suite": {
+    "command": "target/debug/golda test -O0 selfhost/core/maps_sets.gld",
+    "tests": 32,
+    "result": "32 passed; 0 failed",
+    "tiers_checked": ["O0", "O1", "O2", "O3"]
+  },
+  "nominal_handle_compile_fail": "E0100 (a SetHandle parameter rejects a MapHandle)",
+  "required_cases": [
+    "map overwrite, get, contains, remove, and absent remove",
+    "set empty and binary keys, idempotent duplicates, get, contains, and remove",
+    "stale entry and root handles after overwrite, remove, and explicit growth",
+    "foreign owner and malformed state fail closed without mutation",
+    "transactional byte-storage and metadata exhaustion",
+    "deterministic hash collisions with full-key comparison and independent remove/reinsert",
+    "explicit map and set growth over larger caller-owned slices",
+    "metadata reinitialization, stale-root invalidation, zero-capacity empty keys, and checked revision overflow"
+  ],
+  "todo_merge": "Merge with Agent 6 Vec/builder/arenas storage foundation after it lands; no Vec dependency in this increment.",
+  "known_limitation": "No borrowed views are exposed: set_get returns a revisioned SetHandle and all handle-mediated accesses revalidate owner, revision, state, and bounds. The caller must supply larger slices over the same backing arrays for explicit growth; slice capacity checks do not prove pointer identity."
+}
