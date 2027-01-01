@@ -4783,3 +4783,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   мерж - после зелёного CI на head 6a1e7a7.
   Partition-string: мержить PR по одному с
   resync между мержами.
+- 2027-01-01: A6 storage СМЕРЖЕН #283
+  `4f31881` (head 6a1e7a7 после resync;
+  coordinator diff прочитан полностью до
+  resync + delta после: README объединён
+  без потерь, .gld не изменены, receipt
+  перегенерирован, 21/21 exact head).
+  selfhost/core: storage/vector/byte_builder/
+  arena - split-owner форма (OwnedBuf отдельно,
+  metadata [int;8], handles owner+revision+
+  index), checked growth min8/double, failed
+  resize сохраняет owner для retry, stale -61
+  отделён от bounds -22, arena exhaustion -12
+  без silent. Гейт A5 СНЯТ: срез 2 по §7
+  (Budget->Bits->Worklist->Map->Scale), шаг 1
+  выпущен сразу. A6 срез 2 выдан: конвергенция
+  interner на Vec/builder (TODO merge; правка
+  interner.gld разрешена coordinator),
+  maps-конвергенция - после фикса #284.
