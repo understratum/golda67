@@ -4210,3 +4210,34 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (process-native fail, промпт выдан),
   #266 A5 (delta-review coordinator),
   #263 A1 последним.
+- 2027-01-01: A5 R1 СМЕРЖЕН #266
+  `0b3d84e` (head 44b53fc, +1008/-4,
+  4 файла: project_binding.gld,
+  snapshot wiring, r1_fresh_env_check.py,
+  project_driver_runtime_tests;
+  coordinator diff прочитан полностью,
+  дельта resolve-фикса — отдельным
+  diff; 20/20 exact head лично;
+  MERGEABLE/CLEAN). C1 driver-level
+  binding: грамматика authority,
+  re-open под root fd с identity
+  (dev,ino,size) сверкой; двухымянный
+  транзакт bundle+map; fresh-env PASS
+  (21 trap, ELF-аудит, пустое env).
+  Resolve-фикс: 7 -> 14 по hex-
+  константам openat2.h, слово
+  именовано project_bind_resolve() +
+  контрактный тест на биты; ложное
+  kernel-утверждение ретрагировано,
+  матрица переснята по макросам,
+  cross-mount — цитата заголовка,
+  не замер. Побочная находка A5
+  (комментарий зоны A6): закрытое
+  множество __std_os_openat2
+  подписано 0x2F/IN_ROOT, по маске
+  -48 разрешены младшие 4 бита,
+  0x2F фактически включает CACHED;
+  поведение не затронуто, правка
+  комментария — будущий малый пакет.
+  Агент 5 пакет R1 завершён. Осталось:
+  #268 A7, #263 A1 последним.
