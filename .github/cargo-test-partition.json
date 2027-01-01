@@ -90,6 +90,7 @@
       "program_clone_tests",
       "r1_bit_width_tests",
       "r2_arith_core_tests",
+      "r2_core_ref_probe_tmp",
       "r2_mulhi_endian_cpu_tests",
       "return_crossing_trap_tests",
       "verifier_budget_tests"
