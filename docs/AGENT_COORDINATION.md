@@ -4297,3 +4297,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   замер-паттерну, затем срез 3
   (C2 budgets). Осталось: #268 A7,
   #263 A1 последним.
+- 2027-01-01: PR #268 (A7) НЕ МЕРЖИТСЯ
+  до фикса усечения маски (head
+  5b06314, 21/21 checks лично,
+  MERGEABLE/CLEAN по API; coordinator
+  прочитал workflow, компаратор,
+  harness, модель дефектов и скрипт
+  фикса). Измерено автором и сверено
+  coordinator: корпус возвращает
+  invariant mask кодом выхода, Unix
+  ABI режет до 8 бит — пробы >=8 на
+  Linux невидимы; в committed
+  бейзлайне check.cleanup-dir=0 при
+  exit 0. Гейт с известной дырой в
+  evidence в main не сажаем (прецедент
+  resolve=7 в #266). A7: sync-merge
+  main, применить parity_mask_
+  truncation_fix.py (mask.total в
+  stdout + emitted_mask + free-
+  правило), перегенерировать
+  evidence, вскрывшиеся Linux-
+  провалы триажить (harness — чинить
+  кейс, provider — регистрировать с
+  замером), скрипт удалить, exact-
+  head 21/21. 4 зарегистрированных
+  дефекта (file-transfer-cap,
+  identity-rename, path-remove-kind-
+  matrix, endian-real-extent) —
+  измерены, оформлены handoff'ами;
+  их фикс в windows-примитивах —
+  отдельный пакет после мержа.
