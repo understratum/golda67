@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           cargo test --release --test r2_probe_tmp -- --nocapture --test-threads=1 > r2.raw 2>&1 || true
-          sed 's/\x1b\[[0-9;]*m//g' r2.raw | grep -a "^R2" | cut -c1-3000 > r2.txt
+          sed 's/\x1b\[[0-9;]*m//g' r2.raw | grep -ao "R2[A-Z]* .*" | cut -c1-3000 > r2.txt
           echo "sha=$GITHUB_SHA lines=$(wc -l < r2.txt)" | cat - r2.txt > r2b.txt
       - name: Post to PR
         shell: bash

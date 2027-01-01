@@ -118,6 +118,11 @@ fn r2_endian_and_cpu_probe() {
         ("cpu_unknown", "fn f() -> int {\n    if @cpu_has(\"not_a_real_feature\") { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
         ("cpu_empty", "fn f() -> int {\n    if @cpu_has(\"\") { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
         ("endian_little", "fn f() -> int {\n    if @target_endian() == \"little\" { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
+        ("cpu_lit_avx2", "fn f() -> int {\n    if @cpu_has(\"avx2\") { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
+        ("cpu_lit_sse2", "fn f() -> int {\n    if @cpu_has(\"sse2\") { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
+        ("cpu_lit_popcnt", "fn f() -> int {\n    if @cpu_has(\"popcnt\") { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
+        ("cpu_rt_avx2", "fn f() -> int {\n    let s: str = \"avx2\"\n    if @cpu_has(s) { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
+        ("cpu_rt_sse2", "fn f() -> int {\n    let s: str = \"sse2\"\n    if @cpu_has(s) { return 1 }\n    return 0\n}\nfn main() { println(f()) }\n".into()),
         ("mulhi_narrow", "fn f() -> int {\n    let a: u8 = u8(@black_box(255))\n    return @mul_hi64(a, a)\n}\nfn main() { println(f()) }\n".into()),
     ];
     for (name, src) in &cases {
