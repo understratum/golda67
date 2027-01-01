@@ -91,7 +91,7 @@
       "program_clone_tests",
       "r1_bit_width_tests",
       "r2_mulhi_endian_cpu_tests",
-      "r2_scale_gates_tests",
+      "r2_p8_model_tests",
       "return_crossing_trap_tests",
       "verifier_budget_tests"
     ],
