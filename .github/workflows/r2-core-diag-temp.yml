@@ -17,7 +17,7 @@ jobs:
       - name: Run R2 core pin test
         shell: bash --noprofile --norc {0}
         run: |
-          cargo test --release --test r2_core_ref_probe_tmp -- --nocapture > r2core.raw 2>&1 || true; echo "rc=done" >> r2core.raw
+          cargo test --release --test r2_arith_core_tests -- --nocapture > r2core.raw 2>&1 || true; echo "rc=done" >> r2core.raw
           sed 's/\x1b\[[0-9;]*m//g' r2core.raw > r2core.txt || true
       - name: Post to PR
         shell: bash
@@ -25,5 +25,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
-          { echo "sha=$GITHUB_SHA"; echo '```'; grep -a "R2PROBE" r2core.txt | head -c 3000; echo; echo '--- tail ---'; tail -c 3000 r2core.txt; echo '```'; } > comment.md
+          { echo "sha=$GITHUB_SHA"; echo '```'; grep -a -E "R2PROBE|panicked|left|right|assert|test result|FAILED|rc=" r2core.txt | head -c 3000; echo; echo '--- tail ---'; tail -c 3000 r2core.txt; echo '```'; } > comment.md
           gh pr comment "$pr" --body-file comment.md
