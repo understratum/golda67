@@ -34,6 +34,14 @@ fn expect_reject(p: &CompiledProgram, part: &str) {
     assert!(e.title.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.title);
 }
 
+/// Verifier count/depth/work caps hit by the input are the E0905 resource class;
+/// the structural E0901 invariant helpers above stay unchanged.
+fn expect_resource_limit(p: &CompiledProgram, part: &str) {
+    let e = verify_program(p).expect_err("over-depth program must be rejected");
+    assert_eq!(e.code, "E0905", "unexpected diagnostic for {part}: {}", e.title);
+    assert!(e.label.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.label);
+}
+
 fn expect_reject_limits(p: &CompiledProgram, limits: VerificationLimits, part: &str) {
     let e = verify_program_with_limits(p, limits).expect_err("mutated program must be rejected");
     assert_eq!(e.code, "E0901", "unexpected diagnostic for {part}: {}", e.title);
@@ -106,7 +114,7 @@ fn p1_depth_statement_nesting_rejects_deep_if_chain() {
         body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: vec![] }];
     }
     p.funcs[1].body = body;
-    expect_reject(&p, "depth");
+    expect_resource_limit(&p, "depth");
 }
 
 #[test]
@@ -123,7 +131,7 @@ fn p1_depth_binary_expression_nesting_rejects_deep_chain() {
         };
     }
     p.funcs[0].body = vec![SirStmt::Return(Some(e))];
-    expect_reject(&p, "depth");
+    expect_resource_limit(&p, "depth");
 }
 
 // --- CFG count/body-count resource limits ---

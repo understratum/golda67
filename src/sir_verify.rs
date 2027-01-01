@@ -6,11 +6,22 @@ use crate::diag::Diagnostic;
 use crate::stdlib::StdFn;
 use std::collections::{HashMap, HashSet};
 use crate::verifier_budget as vb;
+use crate::input_budgets::BudgetErrorKind;
 
 fn error(f: &SirFunc, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("E0901",format!("invalid SIR in `{}`: {}",f.name,message.into()),f.span,
         "compiler representation invariant violated")
         .with_fix("report this compiler bug with the source and optimization level; do not use the output binary")
+}
+
+/// Resource-limit exhaustion caused by the input (verifier count/depth/work
+/// caps).  Reported as the existing E0905 resource diagnostic; the message
+/// text is the caller's, unchanged.  Structural invariants keep `error()`.
+fn budget_error(f: &SirFunc, kind: BudgetErrorKind, message: &str) -> Diagnostic {
+    crate::input_budgets::resource_diagnostic(
+        f.span,
+        &crate::input_budgets::BudgetError::new(kind, message),
+    )
 }
 
 /// A borrowed, allocation-free, exhaustive child iterator. Adding an expression
@@ -229,7 +240,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
         vb::set_pass("structural");
         vb::charge_node(f.span)?;
         stats.functions+=1;
-        if f.locals.len()>limits.max_nodes { return Err(error(f,"verification local-count limit exceeded")); }
+        if f.locals.len()>limits.max_nodes { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification local-count limit exceeded")); }
         vb::charge_work(f.locals.len(),f.span)?;
         let words=f.locals.iter().try_fold(0usize,|n,l|n.checked_add(l.qword_count.max(1)));
         if words.and_then(|n|n.checked_mul(8)).map_or(true,|n|n>(i32::MAX as usize)-4096) {
@@ -250,7 +261,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
         while let Some(task)=tasks.pop() {
             stats.max_pending=stats.max_pending.max(tasks.len()+1);
             // Limit pending work as well as visits before allocating a wide node.
-            if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(error(f,"verification pending-work limit exceeded")); }
+            if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification pending-work limit exceeded")); }
             match task {
                 Task::Expect(expected)=> {
                     vb::charge_work(1,f.span)?;
@@ -258,7 +269,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     compatible(actual,expected,f)?;
                 }
                 Task::Expr(e,depth)=> {
-                    if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1; stats.expressions+=1;
                     // Leaf nodes need no postorder continuation or child iterator.
@@ -269,7 +280,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     // only the scheduler continuations are eliminated.
                     if let SirExpr::Binary { op,lhs,rhs,.. }=e {
                         if let (Some(a),Some(b))=(leaf_type(lhs,f,p,&layouts)?,leaf_type(rhs,f,p,&layouts)?) {
-                            if remaining<2 || depth>=limits.max_depth { return Err(error(f,"verification depth/work limit exceeded")); }
+                            if remaining<2 || depth>=limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                             vb::charge_nodes(2,f.span)?;vb::charge_work(2,f.span)?;
                             remaining-=2;stats.expressions+=2;
                             types.push(binary_type(*op,a,b,f)?);
@@ -439,7 +450,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     types.truncate(start); types.push(result);
                 }
                 Task::Stmt(s,loops,depth)=> {
-                    if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1;stats.statements+=1;
                     match s {
@@ -514,7 +525,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     }
                 }
                 Task::Term(term,count,depth)=> {
-                    if remaining==0 || depth>limits.max_depth { return Err(error(f,"verification CFG work/depth limit exceeded")); }
+                    if remaining==0 || depth>limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification CFG work/depth limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1;stats.cfg_terms+=1;
                     let target=|b:usize| if b<count { Ok(()) } else { Err(error(f,"dangling CFG edge")) };
@@ -833,7 +844,7 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                 },
                 Task::Expect(_)|Task::Finish(_,_)=>unreachable!(),
             }
-            if tasks.len()>VerificationLimits::default().max_nodes { return Err(error(f,"target capability pending-work limit")); }
+            if tasks.len()>VerificationLimits::default().max_nodes { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability pending-work limit")); }
         }
     }
     Ok(())
