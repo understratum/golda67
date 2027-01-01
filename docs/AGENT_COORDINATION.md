@@ -5000,3 +5000,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   gap - по измеренным пинам фазы A);
   расхождения - находки с репро, src/ в
   фазе B не трогать; ledger не трогать.
+- 2027-01-01: A3 addendum принят и сверен
+  coordinator с main построчно: length в
+  обоих push атомарен на recoverable errors;
+  полная атомарность ОТСУТСТВУЕТ - state[3]
+  bump до проверки resize (vector:123,
+  builder:182): attempted growth инвалидирует
+  foundation handles даже при failed alloc;
+  revision overflow -> LIFE_FREED при живом
+  owner; builder resize-ok/append-fail:
+  length стар, capacity выросла (:190-196).
+  Решение coordinator для среза конвергенции:
+  публичная транзакционность = содержимое +
+  container revision + public handles;
+  foundation handles через операции не
+  кэшировать (минтить на вызов), owners
+  rebind + resync header из state на ВСЕХ
+  путях; appends только после preflight
+  capacity; LIFE_FREED: -75, owner free,
+  metadata retired, далее -61. A3 на hold.
