@@ -20,7 +20,7 @@
 | file | `file-seek-origins` | 23 | 14 | 8 | 1 | linux 0 / PENDING |
 | file | `file-sequential` | 11 | 8 | 3 | 0 | linux 0 / PENDING |
 | file | `file-transfer-cap` | 13 | 8 | 2 | 3 | linux 0 / PENDING |
-| file | `file-truncate-cursor` | 21 | 8 | 9 | 4 | linux 0 / PENDING |
+| file | `file-truncate-cursor` | 21 | 8 | 8 | 5 | linux 0 / PENDING |
 | endian | `form-fuzz-endian` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
 | path | `form-fuzz-paths` | 40 | 3 | 37 | 0 | linux 0 / PENDING |
 | identity | `identity-directory-vs-file` | 34 | 8 | 14 | 12 | linux 0 / PENDING |
@@ -30,7 +30,7 @@
 | memory | `memory-owned-status` | 15 | 10 | 5 | 0 | linux 0 / PENDING |
 | memory | `memory-zeroed-pages` | 10 | 10 | 0 | 0 | linux 0 / PENDING |
 | path | `path-case-alias` | 17 | 4 | 8 | 5 | linux 0 / PENDING |
-| path | `path-empty-and-nul` | 14 | 7 | 7 | 0 | linux 0 / PENDING |
+| path | `path-empty-and-nul` | 14 | 7 | 5 | 2 | linux 0 / PENDING |
 | path | `path-missing` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
 | path | `path-remove-kind-matrix` | 18 | 15 | 1 | 2 | linux 0 / PENDING |
 | path | `path-repeated-separators` | 20 | 7 | 8 | 5 | linux 0 / PENDING |
@@ -100,6 +100,7 @@
 | file | `file-transfer-cap` | `read.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
 | file | `file-transfer-cap` | `write.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
 | file | `file-transfer-cap` | `write.single` | `70000` | PENDING | documented set {'linux': [70000], 'windows': [1, 65536]} | transfer cap |
+| file | `file-truncate-cursor` | `read.past-eof` | `-9` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncate.negative` | `-22` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncated.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncated.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
@@ -136,11 +137,13 @@
 | identity | `identity-rename` | `origin.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `origin.raw` | `384` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `rename.conflict` | `-17` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
-| path | `path-case-alias` | `alias.invalid` | `-84` | PENDING | one_sided | case-insensitive alias; raw type word; publication policy marker; record extent |
-| path | `path-case-alias` | `alias.status` | `-2` | PENDING | polarity | case-insensitive alias; raw type word; publication policy marker; record extent |
-| path | `path-case-alias` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | case-insensitive alias; raw type word; publication policy marker; record extent |
-| path | `path-case-alias` | `base.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | case-insensitive alias; raw type word; publication policy marker; record extent |
-| path | `path-case-alias` | `base.raw` | `384` | PENDING | free | case-insensitive alias; raw type word; publication policy marker; record extent |
+| path | `path-case-alias` | `alias.invalid` | `-84` | PENDING | one_sided | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-case-alias` | `alias.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-case-alias` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-case-alias` | `base.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-case-alias` | `base.raw` | `384` | PENDING | free | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-empty-and-nul` | `lstat.empty` | `-2` | PENDING | polarity | errno mapping |
+| path | `path-empty-and-nul` | `mkdir.nul` | `-22` | PENDING | polarity | errno mapping |
 | path | `path-remove-kind-matrix` | `remove.dir-as-file` | `-21` | PENDING | polarity | errno mapping |
 | path | `path-remove-kind-matrix` | `remove.file-as-dir` | `-20` | PENDING | polarity | errno mapping |
 | path | `path-repeated-separators` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |

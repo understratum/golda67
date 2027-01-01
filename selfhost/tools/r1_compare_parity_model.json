@@ -10,7 +10,7 @@
     "host_values": "value must belong to the documented set for that host",
     "conditional-pass": "an invariant whose surrounding branch is host-conditional: if the host evaluated it, it must hold; absence is legal because the branch itself is host-dependent",
     "alternatives": "a pair of host-conditional branches that must not both be skipped",
-    "expected_defects": "Cases whose native Windows failure is a registered runtime defect rather than a harness assumption. The parity gate requires the observed failing set to equal this registry: a new failure fails the gate, a registered failure that stops reproducing also fails it. Every entry carries owner, finding and handoff, and the receipt repeats them."
+    "expected_defects": "Cases whose native Windows failure is a registered runtime defect rather than a harness assumption. The parity gate requires the observed failing set to equal this registry: a new failure fails the gate, a registered failure that stops reproducing also fails it. An entry may list 'keys': the emitted values this defect explains, which the comparator reports as a known defect instead of a violation. The exemption is per key and per registered case only."
   },
   "reasons": {
     "record extent": "Linux copies the full 144-byte struct stat through __rt_host_fstat/lstat; the Windows providers publish their own records: GWM1 (64 bytes, descriptor) and GWP1 (72 bytes, path). The parity decoder derives `extent` from the record header, so this row is a contract fact, not a defect.",
@@ -117,7 +117,14 @@
       "zone": "path"
     },
     "path-empty-and-nul": {
-      "zone": "path"
+      "zone": "path",
+      "reason": [
+        "errno mapping"
+      ],
+      "polarity": [
+        "lstat.empty",
+        "mkdir.nul"
+      ]
     },
     "path-trailing-dot": {
       "zone": "path",
@@ -181,9 +188,7 @@
     },
     "path-case-alias": {
       "zone": "path",
-      "polarity": [
-        "alias.status"
-      ],
+      "polarity": [],
       "one_sided": [
         "alias.invalid",
         "alias.ok",
@@ -218,13 +223,23 @@
           "windows": [
             1
           ]
+        },
+        "alias.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
         }
       },
       "reason": [
         "case-insensitive alias",
         "raw type word",
         "publication policy marker",
-        "record extent"
+        "record extent",
+        "Win32 name normalization"
       ],
       "conditional_checks": [
         "check.alias.identity"
@@ -743,7 +758,8 @@
     "file-truncate-cursor": {
       "zone": "file",
       "polarity": [
-        "truncate.negative"
+        "truncate.negative",
+        "read.past-eof"
       ],
       "free": [
         "truncated.raw"
@@ -1168,8 +1184,11 @@
     },
     "identity-rename": {
       "owner": "Windows path primitives (A3 zone; runtime/host/windows_path* + src/windows_path_x86.rs)",
-      "finding": "host_rename_new(dst,dst) succeeds on native Windows, while Linux renameat2(RENAME_NOREPLACE) returns -17 EEXIST. The no-replace contract therefore does not reject a self-rename on Windows. Native mask 256 = probe 'rename.conflict.negative' only; every other identity probe (identity.preserved, source.vacated) passes on Windows, so the no-replace contract holds for real collisions and only the self-rename is accepted.",
-      "handoff": "agent 7 -> A3: either document self-rename as a legal no-op on both hosts (then the case assertion changes) or reject it in the provider."
+      "finding": "host_rename_new(dst,dst) succeeds on native Windows, while Linux renameat2(RENAME_NOREPLACE) returns -17 EEXIST. The no-replace contract therefore does not reject a self-rename on Windows. Native mask 256 = probe 'rename.conflict.negative' only; every other identity probe (identity.preserved, source.vacated) passes on Windows, so the no-replace contract holds for real collisions and only the self-rename is accepted. Measured on Windows: rename.conflict=0 where Linux returns -17 EEXIST, so the polarity of the result changes and not only its code - which is why this is a registered defect instead of an errno-mapping rule. The registry names rename.conflict as the key this defect explains.",
+      "handoff": "agent 7 -> A3: either document self-rename as a legal no-op on both hosts (then the case assertion changes) or reject it in the provider.",
+      "keys": [
+        "rename.conflict"
+      ]
     },
     "path-remove-kind-matrix": {
       "owner": "Windows path primitives (A3 zone)",

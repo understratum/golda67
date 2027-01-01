@@ -171,6 +171,7 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
             violations.append(f"{case}: case is not in the parity model (fail closed)")
             continue
         defect = defects.get(case)
+        defect_keys = set(defect.get("keys", [])) if isinstance(defect, dict) else set()
         for tier in (0, 2):
             left, right = linux.get((case, tier)), windows.get((case, tier))
             if left is None or right is None:
@@ -216,8 +217,14 @@ def compare(model, linux, windows, linux_exits, windows_exits, linux_errors, win
                         continue
                     violations.append(f"{case} O{tier}: {key} emitted only by {present} under rule {rule}")
                 elif rule == "equal" and lvals != rvals:
+                    if defect and key in defect_keys:
+                        defect_rows.add(f"{case}/{key}")
+                        continue
                     violations.append(f"{case} O{tier}: {key} {lvals} != {rvals}")
                 elif rule == "polarity" and {signum(v) for v in lvals} != {signum(v) for v in rvals}:
+                    if defect and key in defect_keys:
+                        defect_rows.add(f"{case}/{key}")
+                        continue
                     violations.append(f"{case} O{tier}: {key} sign differs {lvals} vs {rvals}")
                 elif rule == "host_values":
                     for side, vals in (("linux", lvals), ("windows", rvals)):
