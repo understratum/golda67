@@ -47,6 +47,36 @@ fn check_bundles_local_imports_at_every_tier() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+
+    let dir = TempDir::new();
+    let nested = dir.0.join("hyphen-dir");
+    std::fs::create_dir(&nested).unwrap();
+    let helper = nested.join("helper.gld");
+    std::fs::write(&helper, "fn helper() -> int { return 7 }\n").unwrap();
+    let entry = dir.0.join("absolute.gld");
+    std::fs::write(
+        &entry,
+        format!(
+            "import \"{}\"\nfn main() -> int {{ return helper() }}\n",
+            helper.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_golda"))
+        .current_dir(&root)
+        .arg("check")
+        .arg("--no-color")
+        .arg("-O0")
+        .arg(&entry)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "absolute hyphenated import\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]

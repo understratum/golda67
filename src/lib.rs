@@ -816,7 +816,7 @@ fn bundle_local_imports_inner(
                 && mod_spec != "std"
                 && mod_spec
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'/')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'/')
             {
                 let rel_file = if mod_spec.contains('/') {
                     format!("{mod_spec}.gld")
@@ -1343,7 +1343,7 @@ mod import_budget_tests {
                     && mod_spec != "std"
                     && mod_spec
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'/')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'/')
                 {
                     let rel_file = if mod_spec.contains('/') {
                         format!("{mod_spec}.gld")
