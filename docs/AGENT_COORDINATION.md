@@ -4801,3 +4801,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   interner на Vec/builder (TODO merge; правка
   interner.gld разрешена coordinator),
   maps-конвергенция - после фикса #284.
+- 2027-01-01: #285 (A4 @overflow_*/@wrap_*
+  движки, head 57d1f13, 21/21 лично) -
+  SEQUENCING HOLD: мерж строго после #278
+  (A2 ещё не готов). После мержа #278 A4
+  добавляет в ветку merge-sync + флип пинов
+  Unsupported из #278 на spec, новый head +
+  CI; coordinator ревьюит полный diff один
+  раз после флипа. До флипа #285 не смержить
+  (иначе main покраснеет на пинах A2).
+  Следующий срез A4 (прогоны контура против
+  настоящих интерфейсов A6/A3) - сразу после
+  мержа #285, интерфейсы уже в main.
