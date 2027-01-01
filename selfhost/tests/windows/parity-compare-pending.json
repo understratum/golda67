@@ -1,0 +1,17 @@
+{
+  "schema": "golda.r1.parity.compare.v1",
+  "model": "selfhost/tools/r1_compare_parity_model.json",
+  "linux": {
+    "host": "linux",
+    "cases": 39,
+    "records": 78
+  },
+  "windows": {
+    "host": "pending",
+    "cases": 0,
+    "records": 0,
+    "status": "PENDING"
+  },
+  "violations": [],
+  "passed": false
+}

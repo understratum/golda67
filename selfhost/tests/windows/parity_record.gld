@@ -1,0 +1,517 @@
+// Agent 7 (self-host track) independent R1 parity observation layer.
+//
+// Written FROM the documented record contracts only — GWM1 (64-byte Windows
+// descriptor record), GWP1 (72-byte Windows path record), GWD1 (Windows
+// directory record), Linux `struct stat` (144 bytes) and Linux `dirent64` —
+// and deliberately NOT reusing the production decoders in
+// `runtime/host/windows_*.gld`, `runtime/host/linux_*.gld` or `std.fs`.
+// A production decode regression must surface as a divergence between this
+// decoder and the production one, never as a shared blind spot.
+//
+// Every indexed read goes through a masked window helper, so the module needs
+// no unchecked indexing: stat records are read through a 256-byte window and
+// directory batches through a 4096-byte window. Callers must pass buffers of
+// that size; `used`/`reclen` bounds decide what is trusted.
+//
+// Exercised by `golda test` through the native blocks at the bottom.
+
+// ---------- little-endian readers (the only byte order both hosts publish) ----------
+fn parity_byte256(bytes: &[u8], at: int) -> int {
+    return i64(bytes[at & 255])
+}
+fn parity_word256(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    let mut i = 0
+    while i < 8 {
+        value = value | (parity_byte256(bytes, at + i) << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+fn parity_dword256(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    let mut i = 0
+    while i < 4 {
+        value = value | (parity_byte256(bytes, at + i) << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+fn parity_byte4096(bytes: &[u8], at: int) -> int {
+    return i64(bytes[at & 4095])
+}
+fn parity_dword4096(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    let mut i = 0
+    while i < 4 {
+        value = value | (parity_byte4096(bytes, at + i) << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+fn parity_put256(target: &mut [u8], at: int, value: int) -> int {
+    let mut i = 0
+    while i < 8 {
+        target[(at + i) & 255] = u8((value >> (i * 8)) & 255)
+        i = i + 1
+    }
+    return at + 8
+}
+
+// ---------- observation emission (semicolon terminated key=value) ----------
+fn parity_emit_int(key: str, value: int) -> int {
+    print(key)
+    print("=")
+    print_int(value)
+    print(";")
+    return 0
+}
+fn parity_emit_field(prefix: str, field: str, value: int) -> int {
+    print(prefix)
+    print(".")
+    return parity_emit_int(field, value)
+}
+
+// ---------- fail-closed invariant mask ----------
+// A case returns the accumulated bit mask from main(), so a native defect is
+// readable from the child exit code alone; `check.<key>=0/1` rows carry which
+// invariant broke. Bit 31+ saturates to a distinct code instead of wrapping.
+fn parity_bit(bit: int) -> int {
+    if bit < 0 { return 2147483648 }
+    if bit > 31 { return 2147483648 }
+    let powers: [int;32] = [1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,
+        16384,32768,65536,131072,262144,524288,1048576,2097152,4194304,8388608,
+        16777216,33554432,67108864,134217728,268435456,536870912,1073741824,2147483648]
+    return powers[bit & 31]
+}
+fn parity_check(key: str, ok: bool, bit: int) -> int {
+    if ok {
+        let passed = parity_emit_field("check", key, 1)
+        return passed
+    }
+    let failed = parity_emit_field("check", key, 0)
+    return parity_bit(bit)
+}
+
+// ---------- normalized stat ----------
+// kind uses the shared FT_* codes (0 unknown, 1 fifo, 2 char, 4 dir, 6 block,
+// 8 regular, 10 link/reparse, 12 socket) so Linux and Windows rows compare.
+struct ParityStat {
+    extent: int,   // record size the provider claimed
+    kind: int,     // normalized FT_*
+    raw_type: int, // Linux st_mode & 07777 | Windows dwFileAttributes
+    size: int,
+    identity: int, // Linux st_ino | Windows classic 64-bit file index
+    volume: int,   // Linux st_dev | Windows volume serial (never equal; shape only)
+    links: int,
+    created: int,
+    accessed: int,
+    written: int,
+    tag: int,      // Windows reparse tag, always 0 on Linux
+    policy: int,   // Windows publication policy marker, always 0 on Linux
+    rdev: int,     // Linux st_rdev@40; Windows has no device number (0)
+}
+
+// Helper calls are hoisted into locals: B0 short-circuit `and` operands that
+// inline a loop accumulator currently trip E0901 (recorded for agent 1/5).
+fn parity_is_gwm1(bytes: &[u8], used: int) -> bool {
+    let magic = parity_dword256(bytes, 0)
+    let extent = parity_dword256(bytes, 4)
+    let sized = used == 64
+    return sized and magic == 0x314d5747 and extent == 64
+}
+fn parity_is_gwp1(bytes: &[u8], used: int) -> bool {
+    let magic = parity_dword256(bytes, 0)
+    let extent = parity_dword256(bytes, 4)
+    let sized = used == 72
+    return sized and magic == 0x31505747 and extent == 72
+}
+
+// Windows FILE_ATTRIBUTE_DIRECTORY (16) / _REPARSE_POINT (1024).
+fn parity_windows_kind(attributes: int, tag: int) -> int {
+    if (attributes & 1024) != 0 or tag != 0 { return 10 }
+    if (attributes & 16) != 0 { return 4 }
+    return 8
+}
+fn parity_linux_kind(mode: int) -> int {
+    return (mode >> 12) & 15
+}
+
+// Decode whichever documented record the provider produced. Fails closed with a
+// negative code instead of inventing defaults for an unknown or lying header.
+fn parity_stat(bytes: &[u8], used: int) -> Result[ParityStat, int] {
+    if parity_is_gwm1(bytes, used) {
+        let attributes = parity_dword256(bytes, 8)
+        return Ok(ParityStat::{extent:64,kind:parity_windows_kind(attributes,0),
+            raw_type:attributes,size:parity_word256(bytes,24),identity:parity_word256(bytes,16),
+            volume:parity_dword256(bytes,12),links:parity_dword256(bytes,32),
+            created:parity_word256(bytes,40),accessed:parity_word256(bytes,48),
+            written:parity_word256(bytes,56),tag:0,policy:1,rdev:0})
+    }
+    if parity_is_gwp1(bytes, used) {
+        let attributes = parity_dword256(bytes, 8)
+        let tag = parity_dword256(bytes, 64)
+        return Ok(ParityStat::{extent:72,kind:parity_windows_kind(attributes,tag),
+            raw_type:attributes,size:parity_word256(bytes,24),identity:parity_word256(bytes,16),
+            volume:parity_dword256(bytes,12),links:parity_dword256(bytes,32),
+            created:parity_word256(bytes,40),accessed:parity_word256(bytes,48),
+            written:parity_word256(bytes,56),tag:tag,policy:parity_dword256(bytes,68),rdev:0})
+    }
+    if used == 144 {
+        // Linux struct stat (x86-64): dev@0 ino@8 nlink@16 mode@24 uid@28 gid@32
+        // __pad0@36 rdev@40 size@48 blksize@56 blocks@64 atim@72 mtim@88 ctim@104.
+        let mode = parity_dword256(bytes, 24)
+        return Ok(ParityStat::{extent:144,kind:parity_linux_kind(mode),raw_type:mode & 4095,
+            size:parity_word256(bytes,48),identity:parity_word256(bytes,8),
+            volume:parity_word256(bytes,0),links:parity_word256(bytes,16),
+            created:parity_word256(bytes,104),accessed:parity_word256(bytes,72),
+            written:parity_word256(bytes,88),tag:0,policy:0,
+            rdev:parity_word256(bytes,40)})
+    }
+    return Err(-84)
+}
+
+// Emitted keys are the parity currency: the harness compares these per case.
+// Values that cannot be equal across hosts (inode numbers, volume ids, times)
+// are emitted but declared free in selfhost/tools/r1_compare_parity_model.json.
+// A rejected decode is a sentinel, never a guessed zero: the numeric fields go
+// negative so an accidental comparison against a real record fails closed.
+fn parity_fail_stat(code: int) -> ParityStat {
+    return ParityStat::{extent:0,kind:0,raw_type:0,size:code,identity:code,volume:0,
+        links:0,created:0,accessed:0,written:0,tag:0,policy:0,rdev:0}
+}
+fn parity_unknown_stat() -> ParityStat {
+    return parity_fail_stat(-84)
+}
+fn parity_stat_value(result: Result[ParityStat, int]) -> ParityStat {
+    match result {
+        Err(code) => { return parity_fail_stat(code) },
+        Ok(m) => {
+            if m.extent == 0 { return parity_fail_stat(-84) }
+            return m
+        },
+    }
+    return parity_fail_stat(-84)
+}
+fn parity_emit_value(prefix: str, m: ParityStat) -> int {
+    if m.extent == 0 { return parity_emit_field(prefix, "invalid", m.size) }
+    let mut has_identity = 0
+    if m.identity != 0 { has_identity = 1 }
+    let mut has_clock = 0
+    if m.created != 0 { has_clock = 1 }
+    parity_emit_field(prefix, "ok", 0)
+    parity_emit_field(prefix, "extent", m.extent)
+    parity_emit_field(prefix, "kind", m.kind)
+    parity_emit_field(prefix, "size", m.size)
+    parity_emit_field(prefix, "links", m.links)
+    parity_emit_field(prefix, "raw", m.raw_type)
+    parity_emit_field(prefix, "tag", m.tag)
+    parity_emit_field(prefix, "policy", m.policy)
+    parity_emit_field(prefix, "rdev", m.rdev)
+    parity_emit_field(prefix, "identity", has_identity)
+    return parity_emit_field(prefix, "epoch", has_clock)
+}
+fn parity_emit_stat(prefix: str, result: Result[ParityStat, int]) -> int {
+    match result {
+        Err(code) => { return parity_emit_field(prefix, "status", code) },
+        Ok(m) => {
+            parity_emit_field(prefix, "status", 0)
+            return parity_emit_value(prefix, m)
+        },
+    }
+    return parity_emit_field(prefix, "unreachable", -84)
+}
+
+// ---------- directory records ----------
+// Windows GWD1: one record per call, 24-byte header + UTF-8 name, "." and ".."
+// already filtered by the provider. Linux dirent64: a whole getdents batch per
+// call (d_ino@0, d_off@8, d_reclen@16, d_type@18, NUL d_name@19) and "." / ".."
+// are retained. Both reduce to the same order-independent aggregate.
+struct ParityDir {
+    calls: int,       // host_read_dir calls that returned a record
+    entries: int,     // records observed
+    dots: int,        // "."/".." records observed
+    name_bytes: int,  // sum of every name byte value (order independent)
+    name_length: int, // sum of name lengths
+    kinds: int,       // sum of normalized FT_* kinds
+    status: int,      // terminating status from host_read_dir
+}
+
+// Fold every record inside one returned buffer; returns the updated state.
+fn parity_dir_feed(state: ParityDir, buffer: &[u8], used: int) -> ParityDir {
+    let mut out = state
+    if used <= 0 { return out }
+    let mut at = 0
+    let mut guard = 0
+    while at < used {
+        guard = guard + 1
+        if guard > 512 { out.status = -84
+            return out }
+        if parity_dword4096(buffer, at) == 0x31445747 {
+            // GWD1: magic, total length @4, attributes @8, name length @12.
+            let length = parity_dword4096(buffer, at + 4)
+            if length < 25 or length > used - at { out.status = -84
+                return out }
+            let name_length = parity_dword4096(buffer, at + 12)
+            let attributes = parity_dword4096(buffer, at + 8)
+            out.entries = out.entries + 1
+            out.name_length = out.name_length + name_length
+            out.kinds = out.kinds + parity_windows_kind(attributes, 0)
+            let mut i = 0
+            while i < name_length {
+                let byte = parity_byte4096(buffer, at + 24 + i)
+                out.name_bytes = out.name_bytes + byte
+                i = i + 1
+            }
+            at = at + length
+        } else {
+            // Linux dirent64.
+            let reclen = i64(parity_byte4096(buffer, at + 16)) |
+                (i64(parity_byte4096(buffer, at + 17)) << 8)
+            if reclen < 19 or reclen > used - at { out.status = -84
+                return out }
+            let mut name_length = 0
+            while name_length < reclen - 19 {
+                if parity_byte4096(buffer, at + 19 + name_length) == 0 { break }
+                name_length = name_length + 1
+            }
+            if name_length == 0 { out.status = -84
+                return out }
+            let first = parity_byte4096(buffer, at + 19)
+            let second = parity_byte4096(buffer, at + 20)
+            let mut dot = 0
+            if name_length == 1 and first == 46 { dot = 1 }
+            if name_length == 2 and first == 46 and second == 46 { dot = 1 }
+            out.entries = out.entries + 1
+            out.dots = out.dots + dot
+            out.name_length = out.name_length + name_length
+            out.kinds = out.kinds + (parity_byte4096(buffer, at + 18) & 15)
+            let mut i = 0
+            while i < name_length {
+                out.name_bytes = out.name_bytes + parity_byte4096(buffer, at + 19 + i)
+                i = i + 1
+            }
+            at = at + reclen
+        }
+    }
+    return out
+}
+
+fn parity_dir_scan(dir_fd: int, limit: int) -> ParityDir {
+    let mut state = ParityDir::{calls:0,entries:0,dots:0,name_bytes:0,name_length:0,kinds:0,status:0}
+    let mut buffer: [u8;4096] = [u8(0);4096]
+    let mut rounds = 0
+    while rounds < limit {
+        let used = host_read_dir(dir_fd, &mut buffer)
+        if used < 0 { state.status = used
+            return state }
+        if used == 0 { state.status = 0
+            return state }
+        state.calls = state.calls + 1
+        state = parity_dir_feed(state, &buffer, used)
+        if state.status < 0 { return state }
+        rounds = rounds + 1
+    }
+    state.status = -110 // limit reached: never report a partial listing as complete
+    return state
+}
+
+fn parity_emit_dir(prefix: str, state: ParityDir) -> int {
+    parity_emit_field(prefix, "calls", state.calls)
+    parity_emit_field(prefix, "entries", state.entries)
+    parity_emit_field(prefix, "dots", state.dots)
+    parity_emit_field(prefix, "name_bytes", state.name_bytes)
+    parity_emit_field(prefix, "name_length", state.name_length)
+    parity_emit_field(prefix, "kinds", state.kinds)
+    return parity_emit_field(prefix, "status", state.status)
+}
+
+// ---------- environment records ----------
+// True when `entry` is "KEY=..." with exactly `key` before the separator.
+// Byte-exact by design: Windows environment keys are case-insensitive at the
+// OS layer, so a case-folding helper would hide the divergence we measure.
+fn parity_env_key(entry: str, key: str) -> bool {
+    let total = str_len(entry)
+    let wanted = str_len(key)
+    if wanted + 1 > total { return false }
+    let mut i = 0
+    let mut same = true
+    while i < wanted and same {
+        let a = str_byte_at(entry, i)
+        let b = str_byte_at(key, i)
+        if a != b { same = false }
+        i = i + 1
+    }
+    let sep = str_byte_at(entry, wanted)
+    return same and sep == 61
+}
+
+test "R1 parity decoder reads little-endian dwords and words" {
+    let mut bytes: [u8;256] = [u8(0);256]
+    let view: &mut [u8] = &mut bytes
+    bytes[0] = u8(71)
+    bytes[1] = u8(87)
+    bytes[2] = u8(77)
+    bytes[3] = u8(49)
+    bytes[4] = u8(64)
+    assert(parity_dword256(view, 0) == 0x314d5747)
+    assert(parity_dword256(view, 4) == 64)
+    let written = parity_put256(view, 24, -9223372036854775807)
+    assert(written == 32)
+    assert(parity_word256(view, 24) == -9223372036854775807)
+    assert(parity_byte256(view, 24) == 1)
+    assert(parity_byte256(view, 31) == 128)
+    assert(bytes[24] == u8(1) and bytes[31] == u8(128))
+}
+
+test "R1 parity decoder fails closed on unknown record magic" {
+    let mut bytes: [u8;256] = [u8(0);256]
+    let view: &mut [u8] = &mut bytes
+    assert(parity_stat(view, 64).is_err())
+    assert(parity_stat(view, 0).is_err())
+    bytes[0] = u8(71)
+    bytes[1] = u8(87)
+    bytes[2] = u8(77)
+    bytes[3] = u8(49)
+    // GWM1 magic with a lying extent must not be accepted.
+    assert(parity_stat(view, 64).is_err())
+    bytes[4] = u8(64)
+    assert(parity_is_gwm1(view, 64))
+    assert(not parity_is_gwp1(view, 64))
+    assert(not parity_is_gwm1(view, 72))
+}
+
+test "R1 parity decoder normalizes GWM1 identity and size" {
+    let mut bytes: [u8;256] = [u8(0);256]
+    let view: &mut [u8] = &mut bytes
+    bytes[0] = u8(71)
+    bytes[1] = u8(87)
+    bytes[2] = u8(77)
+    bytes[3] = u8(49)
+    bytes[4] = u8(64)
+    parity_put256(view, 16, 0xfedcba9801234567)
+    parity_put256(view, 24, 5368709137)
+    bytes[8] = u8(32)
+    bytes[32] = u8(2)
+    let decoded = parity_stat(view, 64).unwrap_or(ParityStat::{extent:0,kind:0,raw_type:0,size:-1,
+        identity:-1,volume:0,links:0,created:0,accessed:0,written:0,tag:0,policy:0,rdev:0})
+    assert(decoded.extent == 64 and decoded.kind == 8)
+    assert(decoded.size == 5368709137)
+    assert(decoded.identity == -81985531182627481)
+    assert(decoded.links == 2 and decoded.policy == 1)
+}
+
+test "R1 parity decoder reads Linux struct stat at documented offsets" {
+    let mut bytes: [u8;256] = [u8(0);256]
+    let view: &mut [u8] = &mut bytes
+    parity_put256(view, 0, 66309)
+    parity_put256(view, 8, 424242)
+    parity_put256(view, 16, 3)
+    bytes[24] = u8(164)
+    bytes[25] = u8(129)
+    parity_put256(view, 48, 1024)
+    let decoded = parity_stat(view, 144).unwrap_or(ParityStat::{extent:0,kind:0,raw_type:0,size:-1,
+        identity:-1,volume:0,links:0,created:0,accessed:0,written:0,tag:0,policy:0,rdev:0})
+    assert(decoded.extent == 144 and decoded.kind == 8)
+    assert(decoded.size == 1024 and decoded.identity == 424242 and decoded.links == 3)
+    assert(decoded.raw_type == 420 and decoded.tag == 0 and decoded.policy == 0)
+}
+
+test "R1 parity decoder folds Linux dirent64 batches and counts dots" {
+    let mut bytes: [u8;4096] = [u8(0);4096]
+    let view: &mut [u8] = &mut bytes
+    // Two dirent64 records of 24 bytes: "." then "a".
+    bytes[16] = u8(24)
+    bytes[18] = u8(4)
+    bytes[19] = u8(46)
+    bytes[24+16] = u8(24)
+    bytes[24+18] = u8(8)
+    bytes[24+19] = u8(97)
+    let mut state = ParityDir::{calls:0,entries:0,dots:0,name_bytes:0,name_length:0,kinds:0,status:0}
+    state = parity_dir_feed(state, view, 48)
+    assert(state.status == 0)
+    assert(state.entries == 2 and state.dots == 1)
+    assert(state.name_length == 2 and state.name_bytes == 143)
+    assert(state.kinds == 12)
+}
+
+test "R1 parity decoder folds GWD1 records without dots" {
+    let mut bytes: [u8;4096] = [u8(0);4096]
+    let view: &mut [u8] = &mut bytes
+    // One GWD1 record: magic, length 27, attributes 32, name length 3, "abc".
+    bytes[0] = u8(71)
+    bytes[1] = u8(87)
+    bytes[2] = u8(68)
+    bytes[3] = u8(49)
+    bytes[4] = u8(27)
+    bytes[8] = u8(32)
+    bytes[12] = u8(3)
+    bytes[24] = u8(97)
+    bytes[25] = u8(98)
+    bytes[26] = u8(99)
+    let mut state = ParityDir::{calls:0,entries:0,dots:0,name_bytes:0,name_length:0,kinds:0,status:0}
+    state = parity_dir_feed(state, view, 27)
+    assert(state.status == 0)
+    assert(state.entries == 1 and state.dots == 0)
+    assert(state.name_length == 3 and state.name_bytes == 97+98+99)
+    assert(state.kinds == 8)
+}
+
+// Sign of a host status code: the only comparison that survives the ABI
+// difference between raw -errno (Linux) and MAP_ERROR (Windows).
+fn parity_sign(value: int) -> int {
+    if value > 0 { return 1 }
+    if value < 0 { return -1 }
+    return 0
+}
+
+test "R1 parity invariant mask distinguishes pass fail and out-of-range bits" {
+    assert(parity_bit(0) == 1 and parity_bit(10) == 1024 and parity_bit(31) == 2147483648)
+    assert(parity_bit(32) == 2147483648 and parity_bit(-1) == 2147483648)
+    assert(parity_check("kept", true, 3) == 0)
+    assert(parity_check("broken", false, 3) == 8)
+    assert(parity_check("both", false, 0) == 1)
+}
+
+test "R1 parity stat value fails closed on short and unknown records" {
+    let empty: [u8;256] = [u8(0);256]
+    let view: &[u8] = &empty
+    let short = parity_stat_value(parity_stat(view, 0))
+    assert(short.extent == 0 and short.size == -84 and short.identity == -84)
+    let lying = parity_stat_value(parity_stat(view, 12))
+    assert(lying.extent == 0 and lying.kind == 0)
+    let blank = parity_unknown_stat()
+    assert(blank.extent == 0 and blank.size == -84)
+}
+
+test "R1 parity stat value keeps every field of a valid record" {
+    let mut bytes: [u8;256] = [u8(0);256]
+    let view: &mut [u8] = &mut bytes
+    bytes[0] = u8(71)
+    bytes[1] = u8(87)
+    bytes[2] = u8(77)
+    bytes[3] = u8(49)
+    bytes[4] = u8(64)
+    bytes[8] = u8(16)
+    parity_put256(view, 16, 424242)
+    parity_put256(view, 24, 1024)
+    bytes[32] = u8(2)
+    let decoded = parity_stat_value(parity_stat(view, 64))
+    assert(decoded.extent == 64 and decoded.kind == 4)
+    assert(decoded.size == 1024 and decoded.identity == 424242)
+    assert(decoded.links == 2 and decoded.policy == 1 and decoded.rdev == 0)
+}
+
+test "R1 parity environment matcher is byte exact and separator aware" {
+    assert(parity_env_key("AB=1", "AB"))
+    assert(not parity_env_key("AB=1", "AB="))
+    assert(not parity_env_key("AB", "AB"))
+    assert(not parity_env_key("ab=1", "AB"))
+    assert(not parity_env_key("ABC=1", "AB"))
+    assert(parity_env_key("A=", "A"))
+}
+
+test "R1 parity sign collapses host codes to polarity" {
+    assert(parity_sign(144) == 1 and parity_sign(3) == 1 and parity_sign(0) == 0)
+    assert(parity_sign(-2) == -1 and parity_sign(-5) == -1)
+}
