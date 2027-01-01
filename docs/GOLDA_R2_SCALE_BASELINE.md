@@ -47,19 +47,22 @@ python3 selfhost/tools/r2_limits_inventory.py --check
 python3 selfhost/tools/r2_limits_inventory.py --write --markdown docs/GOLDA_R2_LIMITS.md
 ```
 
-fingerprint учтённого набора строк: **`e670732381e97d7a`** (в `selfhost/r2/limits-inventory.json`,
-487 строк: mask 62 / table 338 / budget 87). История двух последних сдвигов — это и есть то, зачем
-ledger существует:
+fingerprint учтённого набора строк: **`35d43dea7ac88c3a`** (в `selfhost/r2/limits-inventory.json`,
+489 строк: mask 62 / table 340 / budget 87). История сдвигов ledger — это и есть то, зачем он
+существует:
 
 | head | rows | mask | table | budget | fingerprint | что добавилось |
 | --- | --- | --- | --- | --- | --- | --- |
 | до merge'а main | 484 | 62 | 337 | 85 | `5741923fcb70226e` | — |
 | после merge `#280` | 485 | 62 | 338 | 85 | `b70c0abb0d451fd0` | `selfhost/core/interner.gld:191` `let mut storage: [u8; 16]` |
-| этот head | 487 | 62 | 338 | 87 | `e670732381e97d7a` | 2 строки в `tests/r2_scale_gates_tests.rs`: тестовый компилятор-стенд-ин печатает настоящую формулировку `memory-place budget exceeded` |
+| этот head (после merge `#283`) | 489 | 62 | 340 | 87 | `35d43dea7ac88c3a` | `selfhost/core/native_tests.gld:214` `[int; 257]` и `:243` `[int; 65]` — новые фиксированные массивы из core |
+| предыдущий head | 487 | 62 | 338 | 87 | `e670732381e97d7a` | 2 строки в `tests/r2_scale_gates_tests.rs`: тестовый компилятор-стенд-ин печатает настоящую формулировку `memory-place budget exceeded` |
 
-Домены маски (62 сайта, 38 без границы рядом) и фиксированные ёмкости после merge'а не изменились;
-+2 в budget-семействе — тестовая строка, а не новый потолок B0, и это честно видно из diff'а
-строк (гейт печатает первые три отличия). Инвентарь на дереве, на котором снимались цифры §4, —
+Домены маски (62 сайта, 38 без границы рядом) не меняются ни на одном из трёх сдвигов — то есть
+ни один из приехавших в main файлов не добавил нового mask-домена; ёмкость 16 осталась 63 сайтами.
++2 в budget-семействе — тестовые строки стенд-ина, а не новые потолки B0; +2 в table — настоящие
+фиксированные массивы core (`[int; 257]`, `[int; 65]`). Всё это видно из diff'а строк: гейт печатает
+первые три отличия committed vs regenerated, а не только «перезапусти --write». Инвентарь на дереве, на котором снимались цифры §4, —
 `b70c0abb0d451fd0`.. Метод: скан `src/*.rs` + `runtime/**/*.gld` +
 `selfhost/**/*.gld`; строка попадает в отчёт только если литерал реально найден в указанной строке
 (`tests/r2_scale_gates_tests.rs::r2_limits_inventory_matches_sources` проверяет, что ledger не
@@ -190,7 +193,9 @@ walls + оценка роста) и `R2_SCALE_CELLS_dense|spread|tree`. Арте
 `R2_SCALE_SPARSE_DENSE_INPUTS`; на текущем head он переименован в `R2_SCALE_GROWTH_FIT`, потому что
 запись считает least-squares по всем пройденным rung'ам и добавляет стоимость отказа (§4.4).
 Инвентарь на дереве измерения: fingerprint `b70c0abb0d451fd0`, mask 62 / table 338 / budget 85,
-домен маски **128** (на текущем head — `e670732381e97d7a`, §2).
+домен маски **128** (на текущем head ledger уже `35d43dea7ac88c3a` — merge `#283` добавил два
+фиксированных массива в core, §2; на локацию стены это не влияет: она определяется budget'ом, а не
+таблицами ёмкостей).
 
 ### 4.1 Где стена (dense, все объекты в одной функции)
 

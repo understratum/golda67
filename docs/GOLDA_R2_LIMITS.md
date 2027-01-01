@@ -1,6 +1,6 @@
 # R2 limits inventory (B0 core, generated)
 
-schema: `golda.r2.limits-inventory.v1`  fingerprint: `e670732381e97d7a`  rows: mask 62 / table 338 / budget 87
+schema: `golda.r2.limits-inventory.v1`  fingerprint: `35d43dea7ac88c3a`  rows: mask 62 / table 340 / budget 87
 
 
 Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are fixed-width word sites (`1u128 << i`, `u64::MAX << i`, index shifts) recorded with the word width = the object domain and whether a bound was found within 3 lines; table rows are fixed-size arrays and usize consts = object capacity; budget rows are diagnostics whose text contains budget/limit + exceeded, recorded with every numeric guard on the site or the line above. Numbers are capacities and widths, not measurements of runtime cost. The runtime side is the contour harness selfhost/tools/r2_scale_contour.py (CI job r2-scale-contour), which turns these capacities into observed outcomes on the 127/1k/16k/64k ladder from selfhost/tools/r2_scale_gen.py; the gate of record for unproven fixed-width indices is selfhost/tools/r2_wrap_gates.py with selfhost/r2/wrap-gates.json.
@@ -110,6 +110,8 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `runtime/std_os_linux.gld` | 4963 | `info` | 128 |
 | `runtime/std_os_linux.gld` | 5083 | `record` | 56 |
 | `selfhost/core/interner.gld` | 191 | `storage` | 16 |
+| `selfhost/core/native_tests.gld` | 214 | `expected` | 257 |
+| `selfhost/core/native_tests.gld` | 243 | `expected` | 65 |
 | `selfhost/driver/artifact_copy.gld` | 10 | `storage` | 8192 |
 | `selfhost/driver/project_binding.gld` | 137 | `record` | 144 |
 | `selfhost/driver/project_binding.gld` | 201 | `raw` | 96 |
