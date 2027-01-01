@@ -180,33 +180,55 @@ header, slot records, and map word values. A map is therefore `bytes -> word`
   duplicate key, `set_remove` returns `0` or `1`, and `set_contains` returns
   `0` or `1`. Set duplicates and absent removals do not change the revision.
 - The header is `[owner, revision, used, active, slots, storage_cap, state_cap]`.
-  Each high-water slot record is `[offset, length, hash, value, status]`, with
-  status `0` empty, `1` active, or `2` tombstone. Removal leaves tombstones and
-  never moves or reclaims key bytes.
+  The declared record capacity is `(state_cap - 7) / 5`; `slots` is the
+  high-water mark (one past the highest nonzero-status record), so records may
+  be sparse. Each record is `[offset, length, hash, value, status]`, with status
+  `0` empty, `1` active, or `2` tombstone. Removal leaves tombstones and never
+  moves or reclaims key bytes.
 - Every successful overwrite, new insertion, removal, explicit grow, and
-  reinitialization bumps `revision`. All handle-mediated operations validate
-  owner, revision, metadata, capacities, index, and bounds before access. Stale
-  handles return `-116`;
-  foreign owners return `-18`; malformed state or capacity transitions return
-  `-22`; exhaustion returns `-12`; checked overflow returns `-75`.
+  reinitialization bumps `revision`. Handle-mediated operations validate
+  owner, revision, header/capacities, index, and every touched record before
+  access. Stale handles return `-116`; foreign owners return `-18`; malformed
+  state or capacity transitions return `-22`; exhaustion returns `-12`; checked
+  overflow returns `-75`. `container_self_check` performs the deeper
+  whole-container hash/range/duplicate validation for tests and shape changes;
+  ordinary operations do not perform pairwise whole-table scans.
 - `map_grow` and `set_grow` require larger slices over the same caller-owned
   backing arrays. They return a fresh root and invalidate every old handle.
   Passing a larger slice without grow is rejected rather than silently adopted.
-  Validation, overflow checks, and capacity checks precede the first write, so
-  storage or metadata exhaustion has no partial insertion.
+  If the record capacity changes, metadata is rehashed in place using only the
+  caller's arrays and one scratch record; key bytes stay in place and tombstones
+  become empty records. Validation, overflow checks, and capacity checks precede
+  the first write, so storage or metadata exhaustion has no partial insertion.
+
+### Complexity
+
+Ordinary handle-mediated operations do not rescan the whole container. Header
+and anchor checks are constant-time; a linear probe is O(record capacity) in
+the worst case, with expected constant probe length when the load is bounded
+and hashes are well distributed. Explicit `container_self_check`,
+reinitialization, and capacity-changing growth retain whole-container
+validation; pairwise overlap and duplicate checks can therefore be quadratic
+in the record count. The differential benchmark in
+`benchmarks/maps_sets_differential.py` measures the ordinary paths without that
+global validation tax.
 
 The hash is a deterministic polynomial hash (`131`, modulus `1000000007`).
-Lookup uses deterministic linear probing over the high-water slot count and
-records the first empty/tombstone slot. After a hash and length match, the full
-key is compared byte-for-byte; distinct colliding keys therefore never alias.
-The collision tests include a real polynomial-hash collision and remove/reinsert
-checks for both keys.
+Lookup uses deterministic linear probing over the declared record capacity;
+tombstones are skipped and an empty slot terminates the probe. The first
+insertion uses slot zero as an anchor, with an active-anchor comparison to keep
+that entry reachable without changing the normal probe order for other keys.
+After a hash and length match, the full key is compared byte-for-byte; distinct
+colliding keys therefore never alias. The collision tests include a real
+polynomial-hash collision and remove/reinsert checks for both keys.
 
 No borrowed views are exposed in this increment. `set_get` returns a
 revisioned handle, not a raw slice, and every handle-mediated access revalidates
-it after mutation. Caller-owned raw slices are not capabilities. As with other
-slice APIs, supplying larger slices over the *same* backing arrays is a caller
-contract; capacity checks do not prove pointer identity.
+its owner, revision, header, anchor, and touched records after mutation.
+`container_self_check` provides the explicit whole-container validation.
+Caller-owned raw slices are not capabilities. As with other slice APIs,
+supplying larger slices over the *same* backing arrays is a caller contract;
+capacity checks do not prove pointer identity.
 
 **TODO merge:** after Agent 6's Vec/builder/arenas foundation is merged, merge
 this transitional map/set storage API with that foundation. Do not introduce a

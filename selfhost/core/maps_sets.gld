@@ -4,7 +4,9 @@
 // metadata and word values live in the caller-owned int slice.
 //
 // Header (7 ints): owner, revision, used, active, slots, storage_cap, state_cap.
-// Each of the `slots` records has 5 ints: offset, length, hash, value, status.
+// The declared slot capacity is `(state_cap - 7) / 5`; each record has 5 ints:
+// offset, length, hash, value, status. `slots` is the high-water mark (one past
+// the highest nonzero-status record), so records may be sparse within the capacity.
 // status: 0 empty, 1 active, 2 tombstone. Removal never shifts or reclaims bytes.
 // Every structural mutation, including overwrite, remove, explicit grow, and
 // reinitialization, bumps revision. A root handle has index -1 and authorizes
@@ -35,6 +37,48 @@ struct SetHandle {
 struct SlotLookup {
     found: int,
     free: int,
+    // Whether `free` is an empty slot rather than a tombstone. This lets
+    // insertion reuse an empty slot and update the high-water mark correctly.
+    free_is_empty: int,
+}
+
+// Internal copy used only by the in-place growth rehash. It is never a borrowed
+// view into caller-owned storage.
+struct ContainerSlot {
+    offset: int,
+    length: int,
+    hash: int,
+    value: int,
+    status: int,
+}
+
+fn container_load_slot(state: &[int], index: int) -> ContainerSlot {
+    let at = 7 + index * 5
+    return ContainerSlot::{
+        offset: state[at],
+        length: state[at + 1],
+        hash: state[at + 2],
+        value: state[at + 3],
+        status: state[at + 4],
+    }
+}
+
+fn container_store_slot(state: &mut [int], index: int, slot: ContainerSlot) {
+    let at = 7 + index * 5
+    state[at] = slot.offset
+    state[at + 1] = slot.length
+    state[at + 2] = slot.hash
+    state[at + 3] = slot.value
+    state[at + 4] = slot.status
+}
+
+fn container_clear_slot(state: &mut [int], index: int) {
+    let at = 7 + index * 5
+    state[at] = 0
+    state[at + 1] = 0
+    state[at + 2] = 0
+    state[at + 3] = 0
+    state[at + 4] = 0
 }
 
 // Deterministic polynomial hash, not a cryptographic hash. The full key is
@@ -73,18 +117,28 @@ fn container_ranges_overlap(
     return true
 }
 
-// Structural metadata checks do not dereference byte storage. Active key ranges
-// must be disjoint, and empty/tombstone records must be fully cleared.
-fn container_valid_meta(state: &[int]) -> bool {
+// Constant-time header checks are used by ordinary operations. The deeper
+// pairwise checks below are retained only for explicit whole-container
+// validation at initialization, growth, and reinitialization.
+fn container_valid_header(state: &[int]) -> bool {
     if len(state) < 7 { return false }
     if state[0] <= 0 or state[1] < 0 or state[2] < 0 { return false }
     if state[3] < 0 or state[4] < 0 { return false }
     if state[5] < 0 or state[6] < 7 or state[6] > len(state) { return false }
     if state[2] > state[5] or state[3] > state[4] { return false }
     if state[4] > (state[6] - 7) / 5 { return false }
+    return true
+}
+
+// Structural metadata checks do not dereference byte storage. Active key ranges
+// must be disjoint, and empty/tombstone records must be fully cleared.
+fn container_valid_meta(state: &[int]) -> bool {
+    if not container_valid_header(state) { return false }
+    let capacity = (state[6] - 7) / 5
     let mut active = 0
+    let mut high_water = 0
     let mut empty_active = 0
-    for i in 0..state[4] {
+    for i in 0..capacity {
         let at = 7 + i * 5
         let status = state[at + 4]
         if status < 0 or status > 2 { return false }
@@ -115,18 +169,21 @@ fn container_valid_meta(state: &[int]) -> bool {
             if state[at] != 0 or state[at + 1] != 0 { return false }
             if state[at + 2] != 0 or state[at + 3] != 0 { return false }
         }
+        if status != 0 { high_water = i + 1 }
     }
-    return active == state[3]
+    return active == state[3] and high_water == state[4]
 }
 
-// This shape check is also used by container_grow before capacities are changed.
+// Whole-container validation is intentionally off the ordinary operation path.
+// It is used by container_grow/reinitialization and by container_self_check.
 // It validates hashes and rejects duplicate active keys as well as malformed
-// ranges. No operation can therefore silently accept corrupted metadata.
+// ranges; mutation-point probing maintains those invariants during normal use.
 fn container_valid_storage_shape(storage: &[u8], state: &[int]) -> bool {
     if not container_valid_meta(state) { return false }
     if state[5] > len(storage) or state[6] > len(state) { return false }
     if state[2] > len(storage) { return false }
-    for i in 0..state[4] {
+    let capacity = (state[6] - 7) / 5
+    for i in 0..capacity {
         let at = 7 + i * 5
         if state[at + 4] == 1 {
             let offset = state[at]
@@ -156,9 +213,23 @@ fn container_valid_storage_shape(storage: &[u8], state: &[int]) -> bool {
     return true
 }
 
+// Ordinary operations need only the constant-time header and exact-capacity
+// checks. Deep key/range validation is available through container_self_check.
+fn container_valid_storage_header(storage: &[u8], state: &[int]) -> bool {
+    if not container_valid_header(state) { return false }
+    if state[5] > len(storage) or state[6] > len(state) { return false }
+    if state[2] > len(storage) { return false }
+    return true
+}
+
 // Current operations require the exact capacities recorded at init/grow. A
 // caller must use map_grow/set_grow rather than silently resizing either slice.
 fn container_valid_storage(storage: &[u8], state: &[int]) -> bool {
+    if not container_valid_storage_header(storage, state) { return false }
+    return len(storage) == state[5] and len(state) == state[6]
+}
+
+fn container_self_check(storage: &[u8], state: &[int]) -> bool {
     if not container_valid_storage_shape(storage, state) { return false }
     return len(storage) == state[5] and len(state) == state[6]
 }
@@ -168,7 +239,7 @@ fn container_check_handle(
     handle: ContainerHandle,
     root_allowed: bool,
 ) -> int {
-    if not container_valid_meta(state) { return -22 }
+    if not container_valid_header(state) { return -22 }
     if handle.owner_id != state[0] { return -18 }
     if handle.revision != state[1] { return -116 }
     if root_allowed and handle.index == -1 { return 0 }
@@ -179,7 +250,7 @@ fn container_check_handle(
 }
 
 fn container_root_handle(state: &[int]) -> Result[ContainerHandle, int] {
-    if not container_valid_meta(state) { return Err(-22) }
+    if not container_valid_header(state) { return Err(-22) }
     return Ok(ContainerHandle::{
         owner_id: state[0],
         revision: state[1],
@@ -215,9 +286,10 @@ fn container_init(
     return 0
 }
 
-// Probe over the high-water slot count, not the current capacity. Lookup scans
-// every such slot, so growing metadata cannot make an existing key unreachable
-// and never requires rehash. Probe order is deterministic for the current slots.
+// Probe over the declared slot capacity. Empty records beyond the high-water
+// mark therefore terminate the probe, while tombstones are skipped. Growth
+// rehashes in place so changing the capacity cannot make an existing key
+// unreachable.
 fn container_probe_index(hash: int, step: int, slots: int) -> int {
     if slots <= 0 { return -1 }
     let base = hash % slots
@@ -226,29 +298,104 @@ fn container_probe_index(hash: int, step: int, slots: int) -> int {
     return base + step
 }
 
+// Slot zero belongs to every wraparound probe sequence. Checking this anchor
+// is constant-time and catches malformed cleared records even when an early
+// probe terminates before reaching them; it is not a whole-table validation.
+fn container_valid_anchor(storage: &[u8], state: &[int]) -> bool {
+    let capacity = (state[6] - 7) / 5
+    if capacity == 0 { return true }
+    let at = 7
+    let status = state[at + 4]
+    if status == 0 or status == 2 {
+        if state[at] != 0 or state[at + 1] != 0 { return false }
+        if state[at + 2] != 0 or state[at + 3] != 0 { return false }
+        return true
+    }
+    if status != 1 { return false }
+    let offset = state[at]
+    let length = state[at + 1]
+    if offset < 0 or length < 0 { return false }
+    if offset > state[2] or length > state[2] - offset { return false }
+    if offset > len(storage) or length > len(storage) - offset { return false }
+    let candidate = storage.slice(offset, offset + length)
+    return container_hash_bytes(candidate) == state[at + 2]
+}
+
+fn container_slot_zero_match(
+    storage: &[u8],
+    state: &[int],
+    key: &[u8],
+    hash: int,
+) -> bool {
+    if state[11] != 1 { return false }
+    if state[9] != hash or state[8] != len(key) { return false }
+    let offset = state[7]
+    let length = state[8]
+    let candidate = storage.slice(offset, offset + length)
+    return container_bytes_equal(candidate, key)
+}
+
 fn container_find_slot(
     storage: &[u8],
     state: &[int],
     key: &[u8],
 ) -> Result[SlotLookup, int] {
     if not container_valid_storage(storage, state) { return Err(-22) }
-    let slots = state[4]
+    if not container_valid_anchor(storage, state) { return Err(-22) }
+    let slots = (state[6] - 7) / 5
     let mut found = -1
     let mut free = -1
+    let mut free_is_empty = 0
     if slots == 0 {
-        return Ok(SlotLookup::{found: -1, free: -1})
+        return Ok(SlotLookup::{found: -1, free: -1, free_is_empty: 0})
     }
     let hash = container_hash_bytes(key)
+    if state[4] == 0 {
+        if state[11] != 0 { return Err(-22) }
+        return Ok(SlotLookup::{found: -1, free: 0, free_is_empty: 1})
+    }
+    // The first insertion uses slot zero as its anchor. Checking an active
+    // anchor here also keeps that entry reachable without changing the normal
+    // hash-based probe order for every other record.
+    if container_slot_zero_match(storage, state, key, hash) {
+        return Ok(SlotLookup::{found: 0, free: -1, free_is_empty: 0})
+    }
     for step in 0..slots {
         let slot = container_probe_index(hash, step, slots)
         let at = 7 + slot * 5
         let status = state[at + 4]
-        if status != 1 {
-            if free < 0 { free = slot }
+        if status == 0 {
+            if state[at] != 0 or state[at + 1] != 0 { return Err(-22) }
+            if state[at + 2] != 0 or state[at + 3] != 0 { return Err(-22) }
+            if free < 0 {
+                free = slot
+                free_is_empty = 1
+            }
+            return Ok(SlotLookup::{
+                found: -1,
+                free: free,
+                free_is_empty: free_is_empty,
+            })
+        }
+        if status == 2 {
+            if state[at] != 0 or state[at + 1] != 0 { return Err(-22) }
+            if state[at + 2] != 0 or state[at + 3] != 0 { return Err(-22) }
+            if free < 0 {
+                free = slot
+                free_is_empty = 0
+            }
         } else {
-            if state[at + 2] == hash and state[at + 1] == len(key) {
-                let offset = state[at]
-                let candidate = storage.slice(offset, offset + len(key))
+            if status != 1 { return Err(-22) }
+            let offset = state[at]
+            let length = state[at + 1]
+            if offset < 0 or length < 0 { return Err(-22) }
+            if offset > state[2] or length > state[2] - offset { return Err(-22) }
+            if offset > len(storage) or length > len(storage) - offset { return Err(-22) }
+            let candidate = storage.slice(offset, offset + length)
+            // Validate the touched record before treating a hash mismatch as
+            // an absent key. This preserves fail-closed corrupt-hash behavior.
+            if container_hash_bytes(candidate) != state[at + 2] { return Err(-22) }
+            if state[at + 2] == hash and length == len(key) {
                 if container_bytes_equal(candidate, key) {
                     found = slot
                     break
@@ -256,7 +403,11 @@ fn container_find_slot(
             }
         }
     }
-    return Ok(SlotLookup::{found: found, free: free})
+    return Ok(SlotLookup::{
+        found: found,
+        free: free,
+        free_is_empty: free_is_empty,
+    })
 }
 
 fn container_value(
@@ -267,7 +418,15 @@ fn container_value(
     let checked = container_check_handle(state, handle, false)
     if checked != 0 { return Err(checked) }
     if not container_valid_storage(storage, state) { return Err(-22) }
+    if not container_valid_anchor(storage, state) { return Err(-22) }
     let at = 7 + handle.index * 5
+    let offset = state[at]
+    let length = state[at + 1]
+    if offset < 0 or length < 0 { return Err(-22) }
+    if offset > state[2] or length > state[2] - offset { return Err(-22) }
+    if offset > len(storage) or length > len(storage) - offset { return Err(-22) }
+    let candidate = storage.slice(offset, offset + length)
+    if container_hash_bytes(candidate) != state[at + 2] { return Err(-22) }
     return Ok(state[at + 3])
 }
 
@@ -321,7 +480,7 @@ fn container_insert(
     let checked = container_check_handle(state, handle, true)
     if checked != 0 { return Err(checked) }
     let lookup = container_find_slot(storage, state, key)
-    let mut result = SlotLookup::{found: -1, free: -1}
+    let mut result = SlotLookup::{found: -1, free: -1, free_is_empty: 0}
     match lookup {
         Err(error) => { return Err(error) },
         Ok(value) => { result = value },
@@ -349,14 +508,15 @@ fn container_insert(
     if len(key) > 9223372036854775807 - state[2] { return Err(-75) }
     let needed = state[2] + len(key)
     if needed > len(storage) { return Err(-12) }
-    let slots = state[4]
-    let max_slots = (len(state) - 7) / 5
-    let mut index = result.free
-    if index < 0 {
-        if slots >= max_slots { return Err(-12) }
-        if slots == 9223372036854775807 { return Err(-75) }
-        index = slots
+    let max_slots = (state[6] - 7) / 5
+    let index = result.free
+    if index < 0 { return Err(-12) }
+    if index >= max_slots { return Err(-22) }
+    let mut new_high_water = state[4]
+    if result.free_is_empty == 1 and index >= new_high_water {
+        new_high_water = index + 1
     }
+    if state[3] >= new_high_water { return Err(-22) }
     if state[3] == 9223372036854775807 { return Err(-75) }
     let new_revision = state[1] + 1
     let offset = state[2]
@@ -372,7 +532,7 @@ fn container_insert(
     state[at + 4] = 1
     state[2] = needed
     state[3] = state[3] + 1
-    if result.free < 0 { state[4] = slots + 1 }
+    state[4] = new_high_water
     state[1] = new_revision
     return Ok(ContainerHandle::{
         owner_id: state[0],
@@ -390,7 +550,7 @@ fn container_remove(
     let checked = container_check_handle(state, handle, true)
     if checked != 0 { return Err(checked) }
     let lookup = container_find_slot(storage, state, key)
-    let mut result = SlotLookup::{found: -1, free: -1}
+    let mut result = SlotLookup::{found: -1, free: -1, free_is_empty: 0}
     match lookup {
         Err(error) => { return Err(error) },
         Ok(value) => { result = value },
@@ -410,9 +570,144 @@ fn container_remove(
     return Ok(Some(old_value))
 }
 
+// During growth only, a record hash word temporarily stores
+// `destination * 1000000007 + hash`, and a status word stores a one-bit
+// destination marker as `3 * marker + original_status`. Both encodings are
+// reversible and are removed before the container is published.
+fn container_rehash_destinations(
+    state: &mut [int],
+    old_capacity: int,
+    new_capacity: int,
+) -> int {
+    if new_capacity <= 0 { return -22 }
+    if new_capacity > 9223372036854775807 / 1000000007 { return -75 }
+    let mut i = old_capacity
+    while i < new_capacity {
+        state[7 + i * 5 + 4] = 0
+        i = i + 1
+    }
+    i = 0
+    while i < old_capacity {
+        let at = 7 + i * 5
+        if state[at + 4] % 3 == 1 {
+            let mut slot = container_load_slot(state, i)
+            let hash = slot.hash % 1000000007
+            let mut destination = -1
+            let mut step = 0
+            while step < new_capacity {
+                let candidate = container_probe_index(hash, step, new_capacity)
+                let marker_at = 7 + candidate * 5 + 4
+                if state[marker_at] / 3 == 0 {
+                    destination = candidate
+                    break
+                }
+                step = step + 1
+            }
+            if destination < 0 { return -22 }
+            slot.hash = destination * 1000000007 + hash
+            container_store_slot(state, i, slot)
+            let destination_at = 7 + destination * 5 + 4
+            state[destination_at] = 3 + state[destination_at] % 3
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn container_rehash_prepare(state: &mut [int], capacity: int) {
+    let mut i = 0
+    while i < capacity {
+        let at = 7 + i * 5
+        state[at + 4] = state[at + 4] % 3
+        if state[at + 4] != 1 { container_clear_slot(state, i) }
+        i = i + 1
+    }
+}
+
+// Move records whose destinations are empty. Once no such move remains, the
+// unsettled records form cycles; one scratch record breaks each cycle and the
+// predecessor walk rotates it into place. Every destination is unique, so this
+// uses no auxiliary array and no recursion.
+fn container_rehash_move(state: &mut [int], capacity: int) -> int {
+    while true {
+        let mut moved = 0
+        let mut i = 0
+        while i < capacity {
+            let at = 7 + i * 5
+            if state[at + 4] == 1 {
+                let destination = state[at + 2] / 1000000007
+                if destination < 0 or destination >= capacity { return -22 }
+                let destination_at = 7 + destination * 5 + 4
+                if destination != i and state[destination_at] != 1 {
+                    let slot = container_load_slot(state, i)
+                    container_clear_slot(state, i)
+                    container_store_slot(state, destination, slot)
+                    moved = 1
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if moved == 0 { break }
+    }
+    while true {
+        let mut source = -1
+        let mut i = 0
+        while i < capacity {
+            let at = 7 + i * 5
+            if state[at + 4] == 1 {
+                let destination = state[at + 2] / 1000000007
+                if destination < 0 or destination >= capacity { return -22 }
+                if destination != i {
+                    source = i
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if source < 0 { break }
+        let scratch = container_load_slot(state, source)
+        let destination = scratch.hash / 1000000007
+        if destination < 0 or destination >= capacity { return -22 }
+        container_clear_slot(state, source)
+        let mut hole = source
+        while hole != destination {
+            let mut predecessor = -1
+            let mut j = 0
+            while j < capacity {
+                let at = 7 + j * 5
+                if state[at + 4] == 1 {
+                    if state[at + 2] / 1000000007 == hole {
+                        predecessor = j
+                        break
+                    }
+                }
+                j = j + 1
+            }
+            if predecessor < 0 { return -22 }
+            let next = container_load_slot(state, predecessor)
+            container_clear_slot(state, predecessor)
+            container_store_slot(state, hole, next)
+            hole = predecessor
+        }
+        container_store_slot(state, hole, scratch)
+    }
+    return 0
+}
+
+fn container_rehash_finish(state: &mut [int], capacity: int) {
+    let mut i = 0
+    while i < capacity {
+        let at = 7 + i * 5
+        if state[at + 4] == 1 { state[at + 2] = state[at + 2] % 1000000007 }
+        i = i + 1
+    }
+}
+
 // The caller supplies larger slices over the same backing arrays. Capacity
 // fields make an ungrown resize fail closed; grow itself invalidates all old
-// handles by bumping revision. No key bytes or entries are moved.
+// handles by bumping revision. Key bytes stay in place; metadata is rehashed
+// only when the declared record capacity changes.
 fn container_grow(
     storage: &mut [u8],
     state: &mut [int],
@@ -427,6 +722,24 @@ fn container_grow(
     if len(storage) == old_storage_cap and len(state) == old_state_cap { return Err(-22) }
     if state[1] == 9223372036854775807 { return Err(-75) }
     let new_revision = state[1] + 1
+    let old_capacity = (old_state_cap - 7) / 5
+    let new_capacity = (len(state) - 7) / 5
+    if new_capacity > old_capacity {
+        let destinations = container_rehash_destinations(state, old_capacity, new_capacity)
+        if destinations != 0 { return Err(destinations) }
+        container_rehash_prepare(state, new_capacity)
+        let moved = container_rehash_move(state, new_capacity)
+        if moved != 0 { return Err(moved) }
+        container_rehash_finish(state, new_capacity)
+        // Tombstones are reclaimed as empty records by the shape change.
+        let mut high_water = 0
+        let mut i = 0
+        while i < new_capacity {
+            if state[7 + i * 5 + 4] != 0 { high_water = i + 1 }
+            i = i + 1
+        }
+        state[4] = high_water
+    }
     state[5] = len(storage)
     state[6] = len(state)
     state[1] = new_revision
@@ -778,6 +1091,53 @@ fn set_contains_root(
 ) -> int {
     let root = require_set_root(state)
     return set_contains(storage, state, root, key).unwrap_or(-1)
+}
+
+fn probe_order_regression() -> int {
+    // Both layouts are valid and pass the explicit whole-container check. The
+    // empty key hashes to slot zero: a tombstone there must be skipped to reach
+    // the active record in slot one, while an empty slot must terminate first.
+    let mut storage: [u8; 1] = [u8(0); 1]
+    let mut state: [int; 17] = [0; 17]
+    assert(map_init((&mut storage).slice(0, 1), (&mut state).slice(0, 17), 7) == 0)
+    let source: [u8; 1] = [u8(0)]
+    let empty_key = (&source).slice(0, 0)
+    state[3] = 1
+    state[4] = 2
+    state[11] = 2
+    state[15] = 42
+    state[16] = 1
+    assert(container_self_check((&storage).slice(0, 1), (&state).slice(0, 17)))
+    let root = require_root((&state).slice(0, 17))
+    let found = map_get((&storage).slice(0, 1), (&state).slice(0, 17), root, empty_key)
+    assert(found.is_ok())
+    let maybe = found.unwrap_or(Option::[int]::None)
+    assert(maybe.is_some() and maybe.unwrap_or(-1) == 42)
+
+    // Reinitialize to clear the old records, then use key [1] at slot one. Its
+    // hash is one, so it remains reachable while the empty key stops at slot 0.
+    assert(map_init((&mut storage).slice(0, 1), (&mut state).slice(0, 17), 7) == 0)
+    storage[0] = 1
+    state[2] = 1
+    state[3] = 1
+    state[4] = 2
+    state[12] = 0
+    state[13] = 1
+    state[14] = 1
+    state[15] = 42
+    state[16] = 1
+    assert(container_self_check((&storage).slice(0, 1), (&state).slice(0, 17)))
+    let empty_root = require_root((&state).slice(0, 17))
+    let absent = map_get((&storage).slice(0, 1), (&state).slice(0, 17), empty_root, empty_key)
+    assert(absent.is_ok())
+    let absent_maybe = absent.unwrap_or(Option::[int]::None)
+    assert(absent_maybe.is_none())
+    let one_key = (&storage).slice(0, 1)
+    let present = map_get((&storage).slice(0, 1), (&state).slice(0, 17), empty_root, one_key)
+    assert(present.is_ok())
+    let present_maybe = present.unwrap_or(Option::[int]::None)
+    assert(present_maybe.is_some() and present_maybe.unwrap_or(-1) == 42)
+    return 0
 }
 
 test "map insert get and contains" {
@@ -1134,12 +1494,14 @@ test "explicit growth preserves entries" {
         (&mut storage).slice(0, 4), (&mut state).slice(0, 12), &first, 10,
     ) == 0)
     assert(grow_map_ok((&mut storage).slice(0, 32), (&mut state).slice(0, 52)) == 0)
+    assert(container_self_check((&storage).slice(0, 32), (&state).slice(0, 52)))
     assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &first) == 10)
     assert(insert_map_value(
         (&mut storage).slice(0, 32), (&mut state).slice(0, 52), &second, 20,
     ) == 0)
     assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &first) == 10)
     assert(get_map_value_root((&storage).slice(0, 32), (&state).slice(0, 52), &second) == 20)
+    assert(container_self_check((&storage).slice(0, 32), (&state).slice(0, 52)))
 }
 
 test "explicit growth invalidates old entry handles" {
@@ -1221,16 +1583,20 @@ test "malformed state and short metadata fail closed" {
     assert(map_init((&mut storage).slice(0, 16), (&mut state).slice(0, 17), 7) == 0)
     let key: [u8; 1] = [u8(65)]
     assert(insert_map_value((&mut storage).slice(0, 16), (&mut state).slice(0, 17), &key, 10) == 0)
+    assert(container_self_check((&storage).slice(0, 16), (&state).slice(0, 17)))
     let mut short: [int; 6] = [0; 6]
     assert(map_init((&mut storage).slice(0, 16), (&mut short).slice(0, 6), 7) == -22)
     assert(map_root_handle((&short).slice(0, 6)).is_err())
     // Corrupt the stored hash after a valid insertion. Lookup must reject the
     // state before reading a key or returning a value.
     state[9] = state[9] + 1
+    assert(not container_self_check((&storage).slice(0, 16), (&state).slice(0, 17)))
     let root = require_root((&state).slice(0, 17))
     assert(option_int_error(map_get(
         (&storage).slice(0, 16), (&state).slice(0, 17), root, &key,
     )) == -22)
+
+    assert(probe_order_regression() == 0)
 }
 
 test "storage exhaustion is transactional" {
