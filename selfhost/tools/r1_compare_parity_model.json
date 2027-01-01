@@ -27,7 +27,9 @@
     "open() on a directory": "POSIX open() succeeds on a directory (fd 3) and only the subsequent read fails with EISDIR (-21); CreateFileW refuses without backup semantics, so the Windows leg takes the check.dir-not-openable branch. Both branches assert the same guarantee: directory bytes are never readable as file contents.",
     "transfer cap": "The Windows templates cap one WriteFile/ReadFile at 65536 bytes and report a short transfer; Linux forwards the request (70000 in one call, measured). check.write.loop-completes / check.read.loop-completes are the parity claim: a caller loop reaches the true total on both hosts.",
     "errno mapping": "Windows status codes are normalized to negative errno through MAP_ERROR (2/3 -> -2, 5 -> -13, 6 -> -9, 123 -> -22, 267 -> -20, 80/183 -> -17, default -5); Linux returns raw -errno. Codes therefore agree where Windows has an equivalent condition and differ (but never become positive) elsewhere.",
-    "form polarity triple": "The probe collapses each step's host code to -1/0/+1 and packs the triple, so the cross-host claim is about the accepted/rejected shape of a name form, not about which errno came back. 42 = created+known+removed, 0 = all three refused, 3 = a descriptor that would not close."
+    "form polarity triple": "The probe collapses each step's host code to -1/0/+1 and packs the triple, so the cross-host claim is about the accepted/rejected shape of a name form, not about which errno came back. 42 = created+known+removed, 0 = all three refused, 3 = a descriptor that would not close.",
+    "committed stack without probe": "Golda enters a frame with one `sub rsp, imm` and emits no __chkstk/guard-page probe, so an image may only touch stack the loader already committed: the emitted PE sets SizeOfStackCommit equal to SizeOfStackReserve (2 MiB) instead of a 64 KiB commit. A frame deeper than the reservation is still STATUS_ACCESS_VIOLATION, and the process loses its buffered stdout with it - this is why the file-transfer-cap registry entry reported 'no emitted values for O0' rather than a probe mask.",
+    "one buffer per record provider": "Each stat-like provider writes its own record shape (Linux struct stat 144, GWM1 64, GWP1 72). The invariant is read by decoding each record from the buffer that provider filled, and by requiring the decoded header extent to equal the byte count the provider returned. Reusing one buffer for two providers makes the second write destroy the first record, which reads as a provider defect (extent=0) while the record was valid; identity-fd-vs-path decodes inside the call for exactly that reason."
   },
   "cases": {
     "path-stat-shape": {
@@ -688,8 +690,7 @@
             144
           ],
           "windows": [
-            64,
-            72
+            64
           ]
         },
         "lstat.used": {
@@ -697,7 +698,6 @@
             144
           ],
           "windows": [
-            64,
             72
           ]
         },
@@ -706,7 +706,6 @@
             144
           ],
           "windows": [
-            64,
             72
           ]
         },
@@ -715,13 +714,12 @@
             144
           ],
           "windows": [
-            0
+            64
           ]
         }
       },
       "reason": [
-        "record extent",
-        "descriptor record undecodable on Windows"
+        "record extent"
       ],
       "free": [
         "mask.total"
@@ -1281,31 +1279,25 @@
       "windows": "ExitProcess(102) / ExitProcess(103)",
       "windows_basis": "MAP_ERROR fatal branches in windows_memory/file/context/directory providers",
       "relation": "shape"
+    },
+    {
+      "boundary": "no-replace rename where source and target name the same file (identical or case-variant name)",
+      "primitive": "host_rename_new",
+      "linux": "-17",
+      "linux_basis": "measured (identity-rename: renameat2(AT_FDCWD, src, dst, RENAME_NOREPLACE) on (dst, dst) -> EEXIST)",
+      "windows": "-17",
+      "windows_basis": "provider refuses before mutating: lstrcmpiW over both converted wide paths -> -17 EEXIST (runtime/host/windows_path_x86.s, PATH op 1); MoveFileExW(flags=0) itself succeeds on that input, which was the registered defect",
+      "relation": "identical"
+    },
+    {
+      "boundary": "mkdir with a POSIX mode: 0..511 accepted, above 511 or negative invalid",
+      "primitive": "host_mkdir",
+      "linux": "0 / -22",
+      "linux_basis": "measured (path-remove-kind-matrix: mkdir(path, 0o700) creates the name and mkdir again returns -17)",
+      "windows": "0 / -22",
+      "windows_basis": "documented: PATH op 3 range-checks 511 then passes edx=0 to CreateDirectoryW, so the mode is masked out rather than refused (-95) or forwarded as FILE_ATTRIBUTE_* bits; the directory inherits the parent DACL and no POSIX permission bits are applied",
+      "relation": "same sign; mode bits are not portable"
     }
   ],
-  "expected_defects": {
-    "file-transfer-cap": {
-      "owner": "Windows file/metadata primitives (A4 zone; src/windows_file_x86.rs + runtime/host/windows_file*)",
-      "finding": "Native Windows process image crashes with STATUS_ACCESS_VIOLATION (0xC0000005, exit -1073741819) *after* the >64 KiB write phase succeeds: the R1_PARITY_DETAIL annotation shows check.create=1, write.single=65536, write.total=70000 written in 2 calls, check.write.loop-completes=1, check.close=1 and check.reopen=1 - so the split write path is fine and the crash lands in the read phase that follows (the emitted tail stops at read.to...). The same source completes on Linux with a single 70000-byte call and a short count on the shim path. Earlier wording blamed the request size itself; the native data narrows it to the read. The tier-0 image loses its whole buffered stdout on the access violation, so the comparator sees no emitted keys for O0 while tier 2 reaches the read phase; that asymmetry is a property of the crash, not of the model.",
-      "handoff": "agent 7 -> A4: reproduce with selfhost/tests/windows/cases/file-transfer-cap.gld on a Windows host and bisect the read path (single >64 KiB host_read against the reopened file). The gate annotation now carries the emitted probe values, so no artifact download is needed. Delete this entry once the mask is 0."
-    },
-    "identity-rename": {
-      "owner": "Windows path primitives (A3 zone; runtime/host/windows_path* + src/windows_path_x86.rs)",
-      "finding": "host_rename_new(dst,dst) succeeds on native Windows, while Linux renameat2(RENAME_NOREPLACE) returns -17 EEXIST. The no-replace contract therefore does not reject a self-rename on Windows. Native mask 256 = probe 'rename.conflict.negative' only; every other identity probe (identity.preserved, source.vacated) passes on Windows, so the no-replace contract holds for real collisions and only the self-rename is accepted. Measured on Windows: rename.conflict=0 where Linux returns -17 EEXIST, so the polarity of the result changes and not only its code - which is why this is a registered defect instead of an errno-mapping rule. The registry names rename.conflict as the key this defect explains.",
-      "handoff": "agent 7 -> A3: either document self-rename as a legal no-op on both hosts (then the case assertion changes) or reject it in the provider.",
-      "keys": [
-        "rename.conflict"
-      ]
-    },
-    "path-remove-kind-matrix": {
-      "owner": "Windows path primitives (A3 zone)",
-      "finding": "host_mkdir(path, 0o700) is refused natively on Windows (the POSIX mode reaches dwFlagsAndAttributes, which only accepts attribute bits), while mode 0 succeeds. The suite already carries a case named no-posix-mode, so the intended contract is that the mode is ignored. Native mask after the cleanup-probe repair is 3072 = exactly probes 'mkdir-mode-448' and 'mkdir-mode-448-visible': the mkdir is refused and nothing appears under that name.",
-      "handoff": "agent 7 -> A3: mask the POSIX mode out before CreateDirectoryW, or state in the contract that only 0 is portable."
-    },
-    "endian-real-extent": {
-      "owner": "Windows record layout (A2 zone; selfhost/tests/windows/parity_record.gld + the native stat writers in runtime/host/windows_*)",
-      "finding": "Native host_fstat(fd) returns a 64-byte record that the shared parity decoder rejects: extent.descriptor=0 (fail-closed on an unknown/short record) even though fstat.used=64 and the call itself succeeded. host_lstat of the same file yields a decodable 72-byte record (extent.value=72), and on Linux both paths return the same 144-byte record. So the descriptor path has no normalized record on Windows. Part of this mask is also a harness assumption: probe 'extent.known' allows {144,64} while this model documents the Windows set as {64,72} - the case body must be widened to {144,64,72} on the next Linux regeneration (needs a Rust toolchain; the extra emission keys are in selfhost/tools/parity_mask_truncation_fix.py notes).",
-      "handoff": "agent 7 -> A2: dump the 64-byte fstat record from a native run (the R1_PARITY_DETAIL annotation now carries the emitted probe values) and either make the descriptor path publish a decodable record or document that fstat is path-equivalent only. Delete this entry once extent.descriptor decodes on Windows."
-    }
-  }
+  "expected_defects": {}
 }

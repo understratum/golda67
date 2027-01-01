@@ -85,11 +85,11 @@
 | directory | `directory-namespace` | `file` | `3` | PENDING | free | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `mask.total` | `0` | PENDING | free | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `offset` | `2` | PENDING | free | descriptor numbering; errno mapping |
-| endian | `endian-real-extent` | `extent.descriptor` | `144` | PENDING | documented set {'linux': [144], 'windows': [0]} | record extent; descriptor record undecodable on Windows |
-| endian | `endian-real-extent` | `extent.value` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
-| endian | `endian-real-extent` | `fstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
-| endian | `endian-real-extent` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
-| endian | `endian-real-extent` | `mask.total` | `0` | PENDING | free | record extent; descriptor record undecodable on Windows |
+| endian | `endian-real-extent` | `extent.descriptor` | `144` | PENDING | documented set {'linux': [144], 'windows': [64]} | record extent |
+| endian | `endian-real-extent` | `extent.value` | `144` | PENDING | documented set {'linux': [144], 'windows': [72]} | record extent |
+| endian | `endian-real-extent` | `fstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64]} | record extent |
+| endian | `endian-real-extent` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [72]} | record extent |
+| endian | `endian-real-extent` | `mask.total` | `0` | PENDING | free | record extent |
 | endian | `endian-synthetic-records` | `mask.total` | `0` | PENDING | free |  |
 | endian | `endian-timestamp-shape` | `clock.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `clock.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
@@ -266,6 +266,8 @@
 | directory iteration granularity and dot filtering | `host_read_dir` | one getdents batch per call, '.' and '..' retained (calls=1, entries=6, dots=2) | one GWD1 record per call, dots pre-filtered (dots=0) (pending native) | shape |
 | open() on a directory | `host_open` | succeeds (fd 3); host_read then fails -21 EISDIR | refused before the handle is created (pending native) | shape |
 | fatal cleanup inside a Windows provider | `any Windows host call` | n/a (raw -errno, caller recovers) | ExitProcess(102) / ExitProcess(103) (pending native) | shape |
+| no-replace rename where source and target name the same file (identical or case-variant name) | `host_rename_new` | -17 | -17 (pending native) | identical |
+| mkdir with a POSIX mode: 0..511 accepted, above 511 or negative invalid | `host_mkdir` | 0 / -22 | 0 / -22 (pending native) | same sign; mode bits are not portable |
 
 
 ## D. documented divergence reasons
@@ -284,3 +286,5 @@
 - **transfer cap**: The Windows templates cap one WriteFile/ReadFile at 65536 bytes and report a short transfer; Linux forwards the request (70000 in one call, measured). check.write.loop-completes / check.read.loop-completes are the parity claim: a caller loop reaches the true total on both hosts.
 - **errno mapping**: Windows status codes are normalized to negative errno through MAP_ERROR (2/3 -> -2, 5 -> -13, 6 -> -9, 123 -> -22, 267 -> -20, 80/183 -> -17, default -5); Linux returns raw -errno. Codes therefore agree where Windows has an equivalent condition and differ (but never become positive) elsewhere.
 - **form polarity triple**: The probe collapses each step's host code to -1/0/+1 and packs the triple, so the cross-host claim is about the accepted/rejected shape of a name form, not about which errno came back. 42 = created+known+removed, 0 = all three refused, 3 = a descriptor that would not close.
+- **committed stack without probe**: Golda enters a frame with one `sub rsp, imm` and emits no __chkstk/guard-page probe, so an image may only touch stack the loader already committed: the emitted PE sets SizeOfStackCommit equal to SizeOfStackReserve (2 MiB) instead of a 64 KiB commit. A frame deeper than the reservation is still STATUS_ACCESS_VIOLATION, and the process loses its buffered stdout with it - this is why the file-transfer-cap registry entry reported 'no emitted values for O0' rather than a probe mask.
+- **one buffer per record provider**: Each stat-like provider writes its own record shape (Linux struct stat 144, GWM1 64, GWP1 72). The invariant is read by decoding each record from the buffer that provider filled, and by requiring the decoded header extent to equal the byte count the provider returned. Reusing one buffer for two providers makes the second write destroy the first record, which reads as a provider defect (extent=0) while the record was valid; identity-fd-vs-path decodes inside the call for exactly that reason.

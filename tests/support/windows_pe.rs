@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 //! Temporary independent PE parser / instruction-level fault instrumentation.
-// The fixed KERNEL32 table includes WaitForMultipleObjects and the three Find* APIs.
-pub const KERNEL32_IMPORT_COUNT: usize = 33;
+// The fixed KERNEL32 table includes WaitForMultipleObjects, the three Find* APIs and
+// lstrcmpiW (used by __rt_host_rename_new to refuse a self-rename before mutating).
+pub const KERNEL32_IMPORT_COUNT: usize = 34;
 
 pub fn u16_at(b: &[u8], p: usize) -> usize { u16::from_le_bytes(b[p..p+2].try_into().unwrap()) as usize }
 pub fn u32_at(b: &[u8], p: usize) -> usize { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) as usize }
@@ -48,6 +49,12 @@ pub fn imports(b: &[u8]) -> Vec<(String, usize)> {
     assert_eq!(u64_at(b,ilt+terminator),0);
     assert_eq!(u64_at(b,iat+terminator),0);
     out
+}
+// The optional-header stack pair. Golda frames are entered without a probe sequence,
+// so SizeOfStackCommit has to cover the whole reservation a deep frame can reach.
+pub fn stack_sizes(b: &[u8]) -> (usize, usize) {
+    let opt = u32_at(b, 0x3c) + 24;
+    (u64_at(b, opt + 72) as usize, u64_at(b, opt + 80) as usize)
 }
 // Instrument only emitted call sites in TEST images. No DLL/production helper
 // replacement: xor eax,eax+nops emulates a FALSE/NULL WinAPI return at that call.

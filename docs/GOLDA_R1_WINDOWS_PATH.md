@@ -82,15 +82,25 @@ MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS). На rename **оба** input
 проверяются до allocation/mutation. Лимиты: 131068 input bytes, до 32766 UTF-16
 units; фактические Windows path/provider limits могут быть строже.
 
-- `host_mkdir(path, 0)` → CreateDirectoryW с default inherited DACL. Nonzero
-  mode в пределах 0..511: -95; недопустимый/full-width mode: -22. POSIX
-  permissions не игнорируются с ложным успехом. `host_chmod` остаётся E0902.
+- `host_mkdir(path, mode)` → CreateDirectoryW с default inherited DACL. Mode в
+  пределах 0..511 принимается и **маскируется до нуля**: `dwFlagsAndAttributes` —
+  attribute word, а не permission word, и передача 0o700 дала бы
+  FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_ARCHIVE. Mode >511/отрицательный: -22
+  (как Linux mkdir(2)). POSIX permissions на Windows не применяются и не
+  эмулируются — каталог наследует DACL родителя; измеряется "создан и виден",
+  не биты mode. `host_chmod` остаётся E0902.
 - `host_remove(path, 0)` → DeleteFileW; flag 1 → RemoveDirectoryW; другие,
   включая high-bit значения, -22. Нет recursion, chmod/readonly обхода или
   принудительного удаления nonempty directories. Junction удаляется как junction,
   не как дерево назначения.
 - `host_rename_new(source, destination)` → MoveFileExW **flags=0**. Нет
   REPLACE_EXISTING, COPY_ALLOWED, fallback copy/delete или legacy replace rename.
+  Self-rename (источник и цель — одно имя, в любом регистре) отказывает **-17**
+  до всякой мутации: `lstrcmpiW` по обоим сконвертированным wide-путям, тот же код,
+  который возвращает Linux `renameat2(..., RENAME_NOREPLACE)`. Не покрыто: 8.3
+  aliases и имена, отличающиеся trailing dot/space; лингвистическое сравнение
+  lstrcmpiW может посчитать равными и некоторые Unicode-нормализации (отказ —
+  fail closed).
   Collision: -17; cross-volume: -18; sharing violation: -16; прочие неизвестные
   ошибки: -5. Отдельные -2/-13/-20/-28/-36/-39/-84/-95 также нормализуются явно.
 - `windows_publication_finish` закрывает staging fd **один раз**, затем делает
@@ -113,9 +123,14 @@ Linux ABI, 144-byte stat, mkdir permissions и rename semantics не измен�
 
 ## Проверки и воспроизведение
 
-[`windows_path_tests.rs`](../tests/windows_path_tests.rs) создаёт **208 images**:
-26 cases × O0–O3 × normal/diagnostic. Из них **48 native-eligible**, остальные
-160 — raw/fault scenarios только для инструментированного стенда.
+[`windows_path_tests.rs`](../tests/windows_path_tests.rs) создаёт **224 images**:
+28 cases × O0–O3 × normal/diagnostic. Из них **48 native-eligible**, остальные
+176 — raw/fault scenarios только для инструментированного стенда. Два новых
+случая — `self_rename` и `case_self_rename`: no-replace publication отказывает
+`-17` на имени, которое указывает на тот же файл (тот же код или другой регистр),
+и стенд проверяет, что до этого отказа не было ни одной мутации. `bounds`
+добавил `host_mkdir(...,448)==0`, повтор `-17` и `host_mkdir(...,511)==0` с
+последующим удалением, а стенд явно утверждает `dwFlagsAndAttributes == 0`.
 
 Независимый [`CPU/WinAPI стенд`](../tests/support/windows_path_emulate.py) проверяет
 high HANDLE/volume/index/FILETIME bits, >4 GiB metadata size без большой allocation,
