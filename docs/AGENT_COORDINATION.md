@@ -4960,3 +4960,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   фиксирует coordinator до среза. Очередь:
   #285 флип уже в полёте (head 1d06914,
   CI идёт), #288 checks ещё pending.
+- 2027-01-01: A4 @overflow_*/@wrap_* СМЕРЖЕН
+  #285 `c0e052b` (head 1d06914; coordinator
+  прочитал полный diff 757 строк и дождался
+  21/21). Флип фазы A корректен по скоупу:
+  add/sub/mul raw-ядра @wrap_* - spec в
+  ref/vm, struct-receipt пины Unsupported
+  сохранены с измеренной причиной. A7
+  resync-план этапа 1 подтверждён точным;
+  этап 2 гейтится мержом #282. СИГНАЛ A1
+  выдан: resync #288 на актуальный main +
+  счётчик строки 101 тем же коммитом.
