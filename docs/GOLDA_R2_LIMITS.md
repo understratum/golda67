@@ -1,6 +1,6 @@
 # R2 limits inventory (B0 core, generated)
 
-schema: `golda.r2.limits-inventory.v1`  fingerprint: `b70c0abb0d451fd0`  rows: mask 62 / table 338 / budget 85
+schema: `golda.r2.limits-inventory.v1`  fingerprint: `e670732381e97d7a`  rows: mask 62 / table 338 / budget 87
 
 
 Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are fixed-width word sites (`1u128 << i`, `u64::MAX << i`, index shifts) recorded with the word width = the object domain and whether a bound was found within 3 lines; table rows are fixed-size arrays and usize consts = object capacity; budget rows are diagnostics whose text contains budget/limit + exceeded, recorded with every numeric guard on the site or the line above. Numbers are capacities and widths, not measurements of runtime cost. The runtime side is the contour harness selfhost/tools/r2_scale_contour.py (CI job r2-scale-contour), which turns these capacities into observed outcomes on the 127/1k/16k/64k ladder from selfhost/tools/r2_scale_gen.py; the gate of record for unproven fixed-width indices is selfhost/tools/r2_wrap_gates.py with selfhost/r2/wrap-gates.json.
@@ -12,7 +12,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 - mask sites 62, of which **38** have no bound within 3 lines (the ±6-line window used by `r2_wrap_gates.py` is the gate of record)
 - fixed capacity histogram (capacity: sites): 16: 63, 144: 32, 4096: 30, 64: 27, 32: 23, 512: 15, 256: 15, 128: 10
 - **63** fixed-size collections of 16 elements (the R1-GROW row: `ArrayList.items: [int; 16]` and friends)
-- named budget diagnostics (24 shown of 85): SIMD origin-transfer budget exceeded; aggregate field fact budget exceeded; aggregate field snapshot budget exceeded; aggregate snapshot memory budget exceeded; allocation payload-state budget exceeded; borrow-state memory budget exceeded; combined borrow/byte-state memory budget exceeded; compile-time resource budget exceeded; dynamic interprocedural heap-state budget exceeded; effect summary work limit exceeded; fresh allocation object budget exceeded; graph construction budget exceeded
+- named budget diagnostics (24 shown of 87): SIMD origin-transfer budget exceeded; aggregate field fact budget exceeded; aggregate field snapshot budget exceeded; aggregate snapshot memory budget exceeded; allocation payload-state budget exceeded; borrow-state memory budget exceeded; combined borrow/byte-state memory budget exceeded; compile-time resource budget exceeded; dynamic interprocedural heap-state budget exceeded; effect summary work limit exceeded; fresh allocation object budget exceeded; graph construction budget exceeded
 
 
 ## Mask sites without a nearby bound (silent-wrap candidates)
@@ -490,3 +490,5 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/sir_verify.rs` | 517 | verification CFG body-count limit exceeded | - |
 | `src/sir_verify.rs` | 520 | verification CFG body-count limit exceeded | - |
 | `src/sir_verify.rs` | 528 | verification CFG work/depth limit exceeded | - |
+| `tests/r2_scale_gates_tests.rs` | 146 | memory-place budget exceeded | - |
+| `tests/r2_scale_gates_tests.rs` | 148 | memory-place budget exceeded | - |

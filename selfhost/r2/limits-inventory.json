@@ -1,11 +1,11 @@
 {
   "counts": {
-    "budget": 85,
+    "budget": 87,
     "mask": 62,
     "mask_unbounded": 38,
     "table": 338
   },
-  "fingerprint": "b70c0abb0d451fd0",
+  "fingerprint": "e670732381e97d7a",
   "headline": {
     "capacity_hist": {
       "16": 63,
@@ -4480,6 +4480,24 @@
       "file": "src/sir_verify.rs",
       "group": "rust",
       "line": 528,
+      "values": []
+    },
+    {
+      "code": "echo \\\"error[E0901]: resource lifetime in \\\\`ladder\\\\`: memory-place budget exceeded\\\" >&2; exit 1; fi ;;\\n\\",
+      "diagnostic": "memory-place budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_scale_gates_tests.rs",
+      "group": "rust",
+      "line": 146,
+      "values": []
+    },
+    {
+      "code": "echo \\\"error[E0901]: resource lifetime in \\\\`ladder\\\\`: memory-place budget exceeded\\\" >&2; exit 1; fi ;;\\n\\",
+      "diagnostic": "memory-place budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_scale_gates_tests.rs",
+      "group": "rust",
+      "line": 148,
       "values": []
     }
   ],
