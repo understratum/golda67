@@ -1,0 +1,219 @@
+// R2 packed byte builder: eight bytes per OwnedBuf word, little-endian within
+// each word.  Capacity and all arithmetic are checked in bytes; storage size is
+// checked separately in words.  No unchecked cast or pointer reinterpretation
+// is used, and the actual buffer length is checked before packed access.
+
+import "storage.gld"
+
+struct R2BuilderHandle {
+    owner: int,
+    revision: int,
+    index: int,
+}
+
+fn r2_builder_handle(state: &[int], index: int) -> R2BuilderHandle {
+    if len(state) < R2_STATE_WORDS {
+        return R2BuilderHandle::{ owner: -1, revision: -1, index: -1 }
+    }
+    return R2BuilderHandle::{ owner: state[2], revision: state[3], index: index }
+}
+
+fn r2_bytes_to_words(bytes: int) -> int {
+    if bytes < 0 { return -1 }
+    return r2_words_for_bytes(bytes)
+}
+
+// Check the metadata/actual-storage relation for a byte builder.  Capacity is
+// in bytes, while OwnedBuf length is in words.
+fn r2_builder_storage_valid(actual_words: int, state: &[int]) -> bool {
+    if !r2_live(state) { return false }
+    if state[0] < 0 or state[1] < 0 or state[0] > state[1] { return false }
+    let words = r2_bytes_to_words(state[1])
+    return words >= 0 and actual_words == words
+}
+
+// Pack one existing byte through an owner+revision handle.  `state[4]` receives
+// the packed word and the storage owner is returned unchanged.  Invalid offsets/errors
+// leave storage unchanged and set state[5] to a negative code.
+fn r2_builder_pack(storage: OwnedBuf, state: &mut [int], handle: R2BuilderHandle, value: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    if !r2_builder_storage_valid(buf_len(storage), state) or value < 0 or value > 255 or handle.index < 0 or handle.index >= state[0] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let byte_index = handle.index
+    let word_index = byte_index / 8
+    let offset = byte_index - word_index * 8
+    let shift = offset * 8
+    let mask = 255 << shift
+    let old_word = buf_read(storage, word_index, 0)
+    let packed = (old_word & (~mask)) | (value << shift)
+    buf_write(storage, word_index, packed)
+    state[4] = packed
+    state[5] = R2_OK
+    return storage
+}
+
+fn r2_builder_unpack(storage: OwnedBuf, state: &mut [int], handle: R2BuilderHandle) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_live(state) or handle.owner != state[2] or handle.revision != state[3] {
+        state[4] = -1
+        state[5] = R2_ERR_STALE
+        return storage
+    }
+    if !r2_builder_storage_valid(buf_len(storage), state) or handle.index < 0 or handle.index >= state[0] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let byte_index = handle.index
+    let word_index = byte_index / 8
+    let offset = byte_index - word_index * 8
+    let shift = offset * 8
+    let value = (buf_read(storage, word_index, 0) >> shift) & 255
+    state[4] = value
+    state[5] = R2_OK
+    return storage
+}
+
+// Internal append operation.  The caller has already checked the new byte's
+// arithmetic and, after a resize, the actual storage extent.  At a word boundary
+// the old word is replaced by zero; otherwise the preceding packed bytes are
+// preserved.  This function deliberately does not use state[0] as a bounds
+// check: state[0] still names the old length while an append is in progress.
+fn r2_builder_append_word(storage: OwnedBuf, state: &mut [int], value: int) -> OwnedBuf {
+    let old_len = state[0]
+    let word_index = old_len / 8
+    let offset = old_len - word_index * 8
+    if old_len < 0 or offset < 0 or offset > 7 or word_index < 0 or word_index >= buf_len(storage) {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let shift = offset * 8
+    let mask = 255 << shift
+    let old_word = if offset == 0 { 0 } else { buf_read(storage, word_index, 0) }
+    let packed = (old_word & (~mask)) | (value << shift)
+    buf_write(storage, word_index, packed)
+    state[4] = old_len
+    state[5] = R2_OK
+    return storage
+}
+
+// Initialize a byte builder.  `bytes` is the checked byte capacity.  The state
+// remains length-zero, so all bytes must be pushed before they are readable.
+// Every allocated word is explicitly zeroed; no uninitialized packed tail is
+// exposed through unpack.
+fn r2_builder_init(owner_id: int, bytes: int, state: &mut [int]) -> OwnedBuf {
+    r2_require_state(state)
+    assert(state[6] != R2_LIFE_LIVE)
+    if bytes < 0 {
+        return r2_init_storage(owner_id, -1, 0, 8, state)
+    }
+    let words = r2_bytes_to_words(bytes)
+    if words < 0 {
+        return r2_init_storage(owner_id, -1, -1, 8, state)
+    }
+    let storage = r2_init_storage(owner_id, words, bytes, 8, state)
+    if state[5] == R2_OK {
+        let mut i = 0
+        while i < words {
+            buf_write(storage, i, 0)
+            i = i + 1
+        }
+    }
+    return storage
+}
+
+// Append one byte, growing the checked byte capacity and allocating enough
+// words for it (capacity may grow within an already allocated word).  On
+// successful growth the revision advances and old handles fail closed.  A
+// failed growth preserves the original contents and permits a retry; exhaustion
+// is returned to the caller, never converted to len += 1.
+fn r2_builder_push(storage: OwnedBuf, state: &mut [int], value: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_builder_storage_valid(buf_len(storage), state) or value < 0 or value > 255 {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    let old_len = state[0]
+    let old_bytes = state[1]
+    let next_len = r2_checked_add(old_len, 1)
+    if next_len < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    if old_len < old_bytes {
+        let next = r2_builder_append_word(storage, state, value)
+        if state[5] == R2_OK { state[0] = next_len }
+        return next
+    }
+    let next_bytes = r2_checked_growth(old_bytes, next_len)
+    if next_bytes <= old_bytes or next_bytes < next_len {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let next_words = r2_bytes_to_words(next_bytes)
+    let next_word_bytes = r2_checked_mul(next_words, 8)
+    if next_words <= 0 or next_word_bytes < 0 or next_word_bytes < next_bytes {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let next_revision = r2_checked_add(state[3], 1)
+    if next_revision < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        // Metadata is retired; the returned owner is still live and must be freed.
+        state[6] = R2_LIFE_FREED
+        return storage
+    }
+    let mut status: [int; 1] = [0]
+    let next = try_resize_buf(storage, next_words, &mut status)
+    state[3] = next_revision
+    if status[0] == R2_OK {
+        let packed = r2_builder_append_word(next, state, value)
+        if state[5] == R2_OK {
+            state[0] = next_len
+            state[1] = next_bytes
+            state[4] = old_len
+            state[5] = R2_OK
+        } else {
+            // The resize succeeded but the append did not.  Keep the new owner
+            // usable with its old length and the new capacity; never claim that
+            // the byte was appended.
+            state[0] = old_len
+            state[1] = next_bytes
+            state[4] = -1
+        }
+        return packed
+    }
+    state[0] = old_len
+    state[1] = old_bytes
+    state[4] = -1
+    state[5] = status[0]
+    return next
+}
+
+fn r2_builder_len(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[0]
+}
+
+fn r2_builder_capacity(state: &[int]) -> int {
+    if !r2_live(state) { return -1 }
+    return state[1]
+}
+
+fn r2_builder_free(storage: OwnedBuf, state: &mut [int]) -> int {
+    return r2_free(storage, state)
+}
