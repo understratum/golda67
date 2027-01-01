@@ -40,7 +40,7 @@
 | path | `path-trailing-dot` | 19 | 4 | 8 | 7 | linux 0 / PENDING |
 | process | `process-argv-contract` | 6 | 3 | 3 | 0 | linux 0 / PENDING |
 | process | `process-missing-image` | 3 | 2 | 1 | 0 | linux 0 / PENDING |
-| process | `process-not-an-image` | 7 | 5 | 1 | 1 | linux 0 / PENDING |
+| process | `process-not-an-image` | 7 | 5 | 0 | 2 | linux 0 / PENDING |
 
 ## B. keys that are deliberately not equal across hosts
 
@@ -200,6 +200,7 @@
 | path | `path-trailing-dot` | `spaced.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-trailing-dot` | `spaced.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | process | `process-not-an-image` | `run` | `-13` | PENDING | polarity | errno mapping |
+| process | `process-not-an-image` | `run.empty-path` | `-2` | PENDING | polarity | errno mapping |
 
 
 ## C. primitives and normalized status codes

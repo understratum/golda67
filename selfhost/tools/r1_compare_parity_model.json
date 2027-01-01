@@ -1000,7 +1000,8 @@
     "process-not-an-image": {
       "zone": "process",
       "polarity": [
-        "run"
+        "run",
+        "run.empty-path"
       ],
       "reason": [
         "errno mapping"
