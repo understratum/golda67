@@ -4828,3 +4828,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (аннотации читаются через API). Далее A1:
   ассерты по измеренному исходу + строка
   X-3 + PR; src/ не тронут.
+- 2027-01-01: A4 фаза A шаг 1 выполнен:
+  merge-sync #285 на main 4f31881, head
+  d99d3b6, partition 164 --check OK,
+  MERGEABLE (CI перезапущен). Флип пинов
+  по-прежнему невозможен: #278 coordinator
+  лично сверил - 21/21 на head a164680, но
+  CONFLICTING/DIRTY с базой c2e4627.
+  Порядок: resync #278 силами A2 (union
+  partition, новый head + CI) -> coordinator
+  review + мерж #278 -> сигнал A4 -> флип
+  pin-блока add/sub/mul. Фаза B кодом -
+  только после мержа #285.
