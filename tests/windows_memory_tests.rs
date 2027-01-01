@@ -75,6 +75,7 @@ fn windows_memory_pe_layout_and_import_relocations_are_independent_of_payload() 
         assert_eq!(u16_at(&b,pe+4),0x8664); assert_eq!(u16_at(&b,pe+24),0x20b);
         let names=imports(&b).into_iter().map(|(n,_)|n).collect::<Vec<_>>();
         assert_eq!(names,["GetStdHandle","WriteFile","ReadFile","ExitProcess","QueryPerformanceCounter","CreateFileA","CloseHandle","VirtualAlloc","VirtualFree","GetLastError","MultiByteToWideChar","CreateFileW","GetCommandLineW","GetEnvironmentStringsW","FreeEnvironmentStringsW","WideCharToMultiByte","GetFileType","GetFileInformationByHandle","SetFilePointerEx","SetFileInformationByHandle","CreateDirectoryW","DeleteFileW","RemoveDirectoryW","MoveFileExW","GetFileInformationByHandleEx","WaitForSingleObject","GetExitCodeProcess","CreateProcessW","WaitForMultipleObjects","FindFirstFileW","FindNextFileW","FindClose","DuplicateHandle","lstrcmpiW"]);
+        assert_eq!(stack_sizes(&b),(0x200000,0x200000),"committed stack must cover the reservation");
         let (_,raw,_)=section(&b,b".rdata");
         assert!(b[raw..raw+1024].windows(13).any(|x|x==b"VirtualAlloc\0"));
         assert_eq!(image.exit,if image.name.starts_with("short_status"){102}else if image.name.contains("fatal"){103}else{0});

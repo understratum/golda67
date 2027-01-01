@@ -50,6 +50,12 @@ pub fn imports(b: &[u8]) -> Vec<(String, usize)> {
     assert_eq!(u64_at(b,iat+terminator),0);
     out
 }
+// The optional-header stack pair. Golda frames are entered without a probe sequence,
+// so SizeOfStackCommit has to cover the whole reservation a deep frame can reach.
+pub fn stack_sizes(b: &[u8]) -> (usize, usize) {
+    let opt = u32_at(b, 0x3c) + 24;
+    (u64_at(b, opt + 72) as usize, u64_at(b, opt + 80) as usize)
+}
 // Instrument only emitted call sites in TEST images. No DLL/production helper
 // replacement: xor eax,eax+nops emulates a FALSE/NULL WinAPI return at that call.
 pub fn refuse_calls(b: &mut [u8], name: &str, selected: &[usize]) {
