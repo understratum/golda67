@@ -1,0 +1,351 @@
+import "vector.gld"
+import "byte_builder.gld"
+import "arena.gld"
+
+fn arithmetic_edges() -> int {
+    assert(r2_checked_add(0, 0) == 0)
+    assert(r2_checked_add(9223372036854775807, 1) < 0)
+    assert(r2_checked_add(-1, 0) < 0)
+    assert(r2_checked_mul(9223372036854775807, 2) < 0)
+    assert(r2_checked_mul(0, 9223372036854775807) == 0)
+    assert(r2_checked_growth(0, 1) == 8)
+    assert(r2_checked_growth(8, 9) == 16)
+    assert(r2_checked_growth(9, 10) == 18)
+    assert(r2_checked_growth(9223372036854775807, 9223372036854775807) == 9223372036854775807)
+    assert(r2_checked_growth(9223372036854775806, 9223372036854775807) == 9223372036854775807)
+    assert(r2_checked_align_up(3, 2) == 4)
+    assert(r2_checked_align_up(3, 3) < 0)
+    assert(r2_checked_align_up(9223372036854775807, 2) < 0)
+    assert(r2_words_for_bytes(0) == 0)
+    assert(r2_words_for_bytes(1) == 1)
+    assert(r2_words_for_bytes(8) == 1)
+    assert(r2_words_for_bytes(9) == 2)
+    assert(r2_words_for_bytes(-1) < 0)
+    assert(r2_words_for_bytes(9223372036854775807) > 0)
+    return 0
+}
+
+fn vector_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_vec_init(100, black_box(1), &mut state)
+    assert(state[5] == 0)
+    storage = r2_vec_push(storage, &mut state, 42)
+    let old_handle = r2_vec_handle(&state, 0)
+    storage = r2_vec_push(storage, &mut state, 43)
+    assert(r2_vec_len(&state) == 2)
+    storage = r2_vec_get(storage, &mut state, old_handle)
+    assert(state[5] == R2_ERR_STALE)
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == 0 and state[4] == 43)
+    storage = r2_vec_set(storage, &mut state, current, 44)
+    assert(state[5] == 0 and state[4] == 44)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[4] == 44)
+    let bad = r2_vec_handle(&state, 99)
+    storage = r2_vec_get(storage, &mut state, bad)
+    assert(state[5] == R2_ERR_BOUNDS)
+    assert(r2_vec_free(storage, &mut state) == 0)
+
+    // Reinitialization after free advances revision, even with the same owner id.
+    let mut reused = r2_vec_init(100, black_box(1), &mut state)
+    assert(state[5] == 0 and state[3] == 2)
+    reused = r2_vec_get(reused, &mut state, current)
+    assert(state[5] == R2_ERR_STALE)
+    reused = r2_vec_push(reused, &mut state, 77)
+    let fresh = r2_vec_handle(&state, 0)
+    reused = r2_vec_get(reused, &mut state, fresh)
+    assert(state[5] == 0 and state[4] == 77)
+    assert(r2_vec_free(reused, &mut state) == 0)
+    return 0
+}
+
+fn builder_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_builder_init(200, black_box(8), &mut state)
+    assert(state[5] == 0)
+    let mut i = 0
+    while i < 8 {
+        storage = r2_builder_push(storage, &mut state, 65 + i * 17)
+        i = i + 1
+    }
+    let old_handle = r2_builder_handle(&state, 0)
+    storage = r2_builder_push(storage, &mut state, 255)
+    assert(r2_builder_len(&state) == 9)
+    storage = r2_builder_unpack(storage, &mut state, old_handle)
+    assert(state[5] == R2_ERR_STALE)
+    i = 0
+    while i < 9 {
+        let h = r2_builder_handle(&state, i)
+        storage = r2_builder_unpack(storage, &mut state, h)
+        assert(state[5] == 0)
+        if i < 8 {
+            assert(state[4] == 65 + i * 17)
+        } else {
+            assert(state[4] == 255)
+        }
+        i = i + 1
+    }
+    // Rewrite every packed position, including both sides of a word boundary.
+    i = 0
+    while i < 9 {
+        let h = r2_builder_handle(&state, i)
+        storage = r2_builder_pack(storage, &mut state, h, 200 + i)
+        assert(state[5] == 0)
+        storage = r2_builder_unpack(storage, &mut state, h)
+        assert(state[5] == 0 and state[4] == 200 + i)
+        i = i + 1
+    }
+    assert(r2_builder_free(storage, &mut state) == 0)
+    let mut reused = r2_builder_init(200, black_box(1), &mut state)
+    reused = r2_builder_unpack(reused, &mut state, old_handle)
+    assert(state[5] == R2_ERR_STALE)
+    reused = r2_builder_push(reused, &mut state, 91)
+    let fresh = r2_builder_handle(&state, 0)
+    reused = r2_builder_unpack(reused, &mut state, fresh)
+    assert(state[5] == 0 and state[4] == 91)
+    assert(r2_builder_free(reused, &mut state) == 0)
+    return 0
+}
+
+fn arena_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_arena_init(300, black_box(4), black_box(2), &mut state)
+    assert(state[5] == 0)
+    storage = r2_arena_alloc(storage, &mut state, black_box(2))
+    assert(state[5] == 0 and state[4] == 0 and r2_arena_used(&state) == 2)
+    let first = r2_arena_handle(&state, state[4], 2)
+    storage = r2_arena_set(storage, &mut state, first, 0, 42)
+    assert(state[5] == 0)
+    storage = r2_arena_set(storage, &mut state, first, 1, 43)
+    assert(state[5] == 0)
+    storage = r2_arena_get(storage, &mut state, first, 0)
+    assert(state[5] == 0 and state[4] == 42)
+    storage = r2_arena_get(storage, &mut state, first, 1)
+    assert(state[5] == 0 and state[4] == 43)
+    storage = r2_arena_alloc(storage, &mut state, black_box(2))
+    assert(state[5] == 0 and state[4] == 2)
+    // Alignment is already satisfied; the next word cannot fit in four words.
+    storage = r2_arena_alloc(storage, &mut state, black_box(1))
+    assert(state[5] == R2_ERR_NOMEM and r2_arena_used(&state) == 4)
+    storage = r2_arena_clear(storage, &mut state)
+    assert(state[5] == 0 and r2_arena_used(&state) == 0)
+    storage = r2_arena_get(storage, &mut state, first, 0)
+    assert(state[5] == R2_ERR_STALE)
+    storage = r2_arena_alloc(storage, &mut state, black_box(2))
+    assert(state[5] == 0 and state[4] == 0)
+    let fresh = r2_arena_handle(&state, state[4], 2)
+    storage = r2_arena_set(storage, &mut state, fresh, 0, 99)
+    storage = r2_arena_get(storage, &mut state, fresh, 0)
+    assert(state[5] == 0 and state[4] == 99)
+    assert(r2_arena_free(storage, &mut state) == 0)
+    let mut reused = r2_arena_init(300, black_box(4), black_box(2), &mut state)
+    reused = r2_arena_get(reused, &mut state, fresh, 0)
+    assert(state[5] == R2_ERR_STALE)
+    assert(r2_arena_free(reused, &mut state) == 0)
+    return 0
+}
+
+fn allocation_failures() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let invalid = r2_vec_init(400, black_box(-1), &mut state)
+    assert(state[5] == R2_ERR_BOUNDS and buf_len(invalid) == 0)
+    assert(r2_vec_free(invalid, &mut state) == 0)
+    let retry = r2_vec_init(400, black_box(1), &mut state)
+    assert(state[5] == 0)
+    assert(r2_vec_free(retry, &mut state) == 0)
+    let mut negative_owner_state: [int; 8] = [0; 8]
+    let negative_owner = r2_vec_init(-1, black_box(1), &mut negative_owner_state)
+    assert(negative_owner_state[5] == R2_ERR_BOUNDS and buf_len(negative_owner) == 0)
+    assert(r2_vec_free(negative_owner, &mut negative_owner_state) == 0)
+
+    // Linux returns -12 for this refusal; the contract only requires a negative
+    // diagnosable status and a valid empty owner, not a particular errno.
+    let mut huge_state: [int; 8] = [0; 8]
+    let huge = r2_vec_init(401, black_box(576460752303423488), &mut huge_state)
+    assert(huge_state[5] < 0 and buf_len(huge) == 0)
+    assert(r2_vec_free(huge, &mut huge_state) == 0)
+    return 0
+}
+
+fn negative_handles() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut vec = r2_vec_init(800, black_box(1), &mut state)
+    vec = r2_vec_push(vec, &mut state, 42)
+    let forged_vec = R2VecHandle::{ owner: state[2] + 1, revision: state[3], index: 0 }
+    vec = r2_vec_get(vec, &mut state, forged_vec)
+    assert(state[5] == R2_ERR_STALE)
+    let outside_vec = r2_vec_handle(&state, 1)
+    vec = r2_vec_get(vec, &mut state, outside_vec)
+    assert(state[5] == R2_ERR_BOUNDS)
+    assert(r2_vec_free(vec, &mut state) == 0)
+
+    let mut builder_state: [int; 8] = [0; 8]
+    let mut builder = r2_builder_init(801, black_box(8), &mut builder_state)
+    builder = r2_builder_push(builder, &mut builder_state, 65)
+    let byte = r2_builder_handle(&builder_state, 0)
+    builder = r2_builder_pack(builder, &mut builder_state, byte, 256)
+    assert(builder_state[5] == R2_ERR_BOUNDS)
+    builder = r2_builder_pack(builder, &mut builder_state, byte, -1)
+    assert(builder_state[5] == R2_ERR_BOUNDS)
+    let outside_byte = r2_builder_handle(&builder_state, 1)
+    builder = r2_builder_unpack(builder, &mut builder_state, outside_byte)
+    assert(builder_state[5] == R2_ERR_BOUNDS)
+    assert(r2_builder_free(builder, &mut builder_state) == 0)
+
+    let mut arena_state: [int; 8] = [0; 8]
+    let mut arena = r2_arena_init(802, black_box(2), black_box(1), &mut arena_state)
+    arena = r2_arena_alloc(arena, &mut arena_state, black_box(1))
+    let slot = r2_arena_handle(&arena_state, arena_state[4], 1)
+    let forged_arena = R2ArenaHandle::{ owner: arena_state[2] + 1, revision: arena_state[3], index: 0, words: 1 }
+    arena = r2_arena_get(arena, &mut arena_state, forged_arena, 0)
+    assert(arena_state[5] == R2_ERR_STALE)
+    arena = r2_arena_get(arena, &mut arena_state, slot, 1)
+    assert(arena_state[5] == R2_ERR_BOUNDS)
+    let outside_arena = r2_arena_handle(&arena_state, 0, 2)
+    arena = r2_arena_get(arena, &mut arena_state, outside_arena, 0)
+    assert(arena_state[5] == R2_ERR_BOUNDS)
+    assert(r2_arena_free(arena, &mut arena_state) == 0)
+    return 0
+}
+
+fn property_vector() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut expected: [int; 257] = [0; 257]
+    let mut storage = r2_vec_init(600, black_box(1), &mut state)
+    let mut seed = black_box(123456789)
+    let mut i = 0
+    while i < 257 {
+        seed = wrapping_add(wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+        let value = mod_or(seed & 9223372036854775807, 2001, 0) - 1000
+        if i >= 0 and i < 257 {
+            expected[i] = value
+            storage = r2_vec_push(storage, &mut state, value)
+        }
+        i = i + 1
+    }
+    assert(r2_vec_len(&state) == 257)
+    i = 0
+    while i < 257 {
+        if i >= 0 and i < 257 {
+            let h = r2_vec_handle(&state, i)
+            storage = r2_vec_get(storage, &mut state, h)
+            assert(state[5] == 0 and state[4] == expected[i])
+        }
+        i = i + 1
+    }
+    assert(r2_vec_free(storage, &mut state) == 0)
+    return 0
+}
+
+fn property_builder() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut expected: [int; 65] = [0; 65]
+    let mut storage = r2_builder_init(700, black_box(1), &mut state)
+    let mut seed = black_box(987654321)
+    let mut i = 0
+    while i < 65 {
+        seed = wrapping_add(wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+        let value = mod_or(seed & 9223372036854775807, 256, 0)
+        if i >= 0 and i < 65 {
+            expected[i] = value
+            storage = r2_builder_push(storage, &mut state, value)
+        }
+        i = i + 1
+    }
+    assert(r2_builder_len(&state) == 65)
+    i = 0
+    while i < 65 {
+        if i >= 0 and i < 65 {
+            let h = r2_builder_handle(&state, i)
+            storage = r2_builder_unpack(storage, &mut state, h)
+            assert(state[5] == 0 and state[4] == expected[i])
+        }
+        i = i + 1
+    }
+    assert(r2_builder_free(storage, &mut state) == 0)
+    return 0
+}
+
+fn large_vector() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_vec_init(500, black_box(1), &mut state)
+    let mut i = 0
+    while i < 9000 {
+        storage = r2_vec_push(storage, &mut state, i * 37 - 9001)
+        i = i + 1
+    }
+    assert(r2_vec_len(&state) == 9000 and buf_len(storage) >= 9000)
+    i = 0
+    while i < 9000 {
+        let h = r2_vec_handle(&state, i)
+        storage = r2_vec_get(storage, &mut state, h)
+        assert(state[5] == 0 and state[4] == i * 37 - 9001)
+        i = i + 1
+    }
+    assert(r2_vec_free(storage, &mut state) == 0)
+    return 0
+}
+
+fn large_builder() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_builder_init(701, black_box(1), &mut state)
+    let mut i = 0
+    while i < 70000 {
+        storage = r2_builder_push(storage, &mut state, i & 255)
+        i = i + 1
+    }
+    assert(r2_builder_len(&state) == 70000 and buf_len(storage) >= 8750)
+    let indices: [int; 8] = [0, 1, 7, 8, 9, 65535, 65536, 69999]
+    let mut at = 0
+    while at < 8 {
+        if at >= 0 and at < 8 {
+            let index = indices[at]
+            let h = r2_builder_handle(&state, index)
+            storage = r2_builder_unpack(storage, &mut state, h)
+            assert(state[5] == 0 and state[4] == (index & 255))
+        }
+        at = at + 1
+    }
+    assert(r2_builder_free(storage, &mut state) == 0)
+    return 0
+}
+
+test "R2 checked arithmetic edges" {
+    assert(arithmetic_edges() == 0)
+}
+test "R2 Vec growth invalidation reuse and negative handles" {
+    assert(vector_semantics() == 0)
+    assert(negative_handles() == 0)
+}
+test "R2 packed byte builder growth invalidation and reuse" {
+    assert(builder_semantics() == 0)
+}
+test "R2 typed arena alignment exhaustion and invalidation" {
+    assert(arena_semantics() == 0)
+}
+test "R2 allocation failures are diagnosable" {
+    assert(allocation_failures() == 0)
+}
+test "R2 deterministic random Vec and builder properties" {
+    assert(property_vector() == 0)
+    assert(property_builder() == 0)
+}
+test "R2 native buffers exceed 64 KiB" {
+    assert(large_vector() == 0)
+    assert(large_builder() == 0)
+}
+
+fn main() -> int {
+    assert(arithmetic_edges() == 0)
+    assert(vector_semantics() == 0)
+    assert(builder_semantics() == 0)
+    assert(arena_semantics() == 0)
+    assert(allocation_failures() == 0)
+    assert(negative_handles() == 0)
+    assert(property_vector() == 0)
+    assert(property_builder() == 0)
+    assert(large_vector() == 0)
+    assert(large_builder() == 0)
+    return 0
+}
