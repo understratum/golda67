@@ -1,0 +1,151 @@
+// R2 transitional storage primitives.
+//
+// Golda's linear OwnedBuf cannot be returned from a resize helper inside a
+// nested aggregate without retiring its descriptor generation.  The R2 core
+// therefore keeps the owner as a separate linear value and keeps its metadata
+// in an explicit, caller-owned int slice.  This is deliberate, not a raw
+// pointer escape: every access still goes through the checked host primitives.
+//
+// State layout (eight initialized words):
+//   0 len/used, 1 capacity in the container's unit, 2 logical owner id,
+//   3 revision, 4 last result, 5 last error, 6 lifecycle,
+//   7 auxiliary element width (or bytes per word for a byte builder).
+// Lifecycle: 0 uninitialized, 1 live, 2 freed/retired.  A reinit after free
+// advances revision, so an old owner+revision handle cannot become valid via
+// allocator reuse (ABA).  Callers must provide a unique logical owner id for
+// each independently owned vector/builder/arena (owner ids are nonnegative)
+// and must not reinitialize a live state without first freeing its owner.
+// `r2_init_storage` asserts that
+// precondition rather than silently abandoning a live linear owner.
+
+const R2_STATE_WORDS: int = 8
+const R2_OK: int = 0
+const R2_ERR_BOUNDS: int = -22
+const R2_ERR_STALE: int = -61
+const R2_ERR_NOMEM: int = -12
+const R2_ERR_OVERFLOW: int = -75
+const R2_LIFE_EMPTY: int = 0
+const R2_LIFE_LIVE: int = 1
+const R2_LIFE_FREED: int = 2
+
+// Local checked arithmetic keeps this transitional core independent of the
+// fixed word/ticket helpers in std.heap.  These helpers have the same explicit
+// negative-on-invalid/overflow contract and do not allocate or prove capacity.
+fn r2_checked_add(a: int, b: int) -> int {
+    if a < 0 or b < 0 { return -1 }
+    if a > 9223372036854775807 - b { return -1 }
+    return a + b
+}
+
+fn r2_checked_mul(a: int, b: int) -> int {
+    if a < 0 or b < 0 { return -1 }
+    if a == 0 or b == 0 { return 0 }
+    if a > div_or(9223372036854775807, b, 0) { return -1 }
+    return a * b
+}
+
+fn r2_checked_growth(current: int, required: int) -> int {
+    if current < 0 or required < 0 { return -1 }
+    if required <= current { return current }
+    let doubled = r2_checked_mul(current, 2)
+    if doubled < 0 { return required }
+    let base = if doubled > 8 { doubled } else { 8 }
+    if base > required { return base }
+    return required
+}
+
+fn r2_is_power_of_two(n: int) -> bool {
+    return n > 0 and (n & (n - 1)) == 0
+}
+
+fn r2_checked_align_up(n: int, alignment: int) -> int {
+    if n < 0 or not r2_is_power_of_two(alignment) { return -1 }
+    let mask = alignment - 1
+    let sum = r2_checked_add(n, mask)
+    if sum < 0 { return -1 }
+    return sum & (~mask)
+}
+
+fn r2_words_for_bytes(bytes: int) -> int {
+    if bytes < 0 { return -1 }
+    let q = div_or(bytes, 8, 0)
+    if (bytes & 7) == 0 { return q }
+    // q is at most MAX_I64/8, so this increment cannot overflow.
+    return q + 1
+}
+
+fn r2_require_state(state: &[int]) {
+    // A short metadata slice is a programmer error, not an allocator error.
+    // The checked trap is preferable to writing outside the caller's array.
+    assert(len(state) >= R2_STATE_WORDS)
+}
+
+fn r2_live(state: &[int]) -> bool {
+    if len(state) < R2_STATE_WORDS { return false }
+    return state[2] >= 0 and state[3] >= 0 and state[6] == R2_LIFE_LIVE and state[0] >= 0 and state[1] >= 0 and state[0] <= state[1]
+}
+
+// Fallible word allocation.  In particular, never use alloc_buf here: its
+// exhaustion policy is fail-stop exit 103, whereas R2 requires a diagnosable
+// error returned to the caller.  The returned owner is always the one to use,
+// including on error; an empty owner is freeable and needs no mapping.
+fn r2_alloc_words(words: int, status: &mut [int]) -> OwnedBuf {
+    if words < 0 {
+        status[0] = R2_ERR_BOUNDS
+        return empty_buf()
+    }
+    if words == 0 {
+        status[0] = R2_OK
+        return empty_buf()
+    }
+    let empty = empty_buf()
+    return try_resize_buf(empty, words, status)
+}
+
+// Initialize storage and metadata transactionally from the caller's perspective.
+// `capacity` is expressed in the container's units (words for Vec/arena, bytes
+// for ByteBuilder); `words` is the actual OwnedBuf word count.  On failure the
+// returned empty/unchanged owner must still be consumed with r2 free operations.
+fn r2_init_storage(owner_id: int, words: int, capacity: int, auxiliary: int, state: &mut [int]) -> OwnedBuf {
+    r2_require_state(state)
+    assert(state[6] != R2_LIFE_LIVE)
+    let old_lifecycle = state[6]
+    let next_revision = if old_lifecycle == R2_LIFE_EMPTY { 0 } else { r2_checked_add(state[3], 1) }
+    if next_revision < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        state[6] = R2_LIFE_FREED
+        return empty_buf()
+    }
+    if owner_id < 0 or words < 0 or capacity < 0 {
+        state[0] = 0
+        state[1] = 0
+        state[2] = owner_id
+        state[3] = next_revision
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        state[6] = R2_LIFE_FREED
+        state[7] = auxiliary
+        return empty_buf()
+    }
+    let mut status: [int; 1] = [0]
+    let storage = r2_alloc_words(words, &mut status)
+    state[0] = 0
+    state[1] = if status[0] == R2_OK { capacity } else { 0 }
+    state[2] = owner_id
+    state[3] = next_revision
+    state[4] = -1
+    state[5] = status[0]
+    state[6] = if status[0] == R2_OK { R2_LIFE_LIVE } else { R2_LIFE_FREED }
+    state[7] = auxiliary
+    return storage
+}
+
+fn r2_free(storage: OwnedBuf, state: &mut [int]) -> int {
+    r2_require_state(state)
+    state[4] = -1
+    state[5] = R2_OK
+    state[6] = R2_LIFE_FREED
+    free_buf(storage)
+    return R2_OK
+}
