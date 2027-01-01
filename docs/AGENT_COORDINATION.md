@@ -4864,3 +4864,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   новые PR: #286 (A5 Budget шаг 1), #287
   (interner converge на byte builder), #288
   (A1 X-3 измеренные пины по N).
+- 2027-01-01: A1 X-3 ИЗМЕРЕН каналом аннотаций
+  (run 53203125505): N<=63 ok, N>=64 compile_err
+  E0901 fail-closed. Тест-пин #288 принят
+  coordinator (diff прочитан). НО ledger-
+  посылка A1 опровергнута по коду: guard
+  sir_regions.rs:260 - внутри fn verify (:213),
+  в том же цикле ДО сдвига :271; любой SIR
+  входящий в verify получает Err. X-3 -> ✅,
+  A1 правит только две ledger-строки. Мерж
+  #288 - после #285 (+resync на свежий main;
+  merge-tree vs 9b03ecd сейчас чист).
