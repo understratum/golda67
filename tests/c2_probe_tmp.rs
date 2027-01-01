@@ -84,15 +84,6 @@ fn sir_column(src: &str) -> String {
     }
 }
 
-fn measure(family: &str, n: usize, src: &str) {
-    let tag = format!("{family}_{n}");
-    let sir = sir_column(src);
-    let o0 = native(src, &format!("{tag}_o0"), OptTier::O0);
-    let o2 = native(src, &format!("{tag}_o2"), OptTier::O2);
-    let r = reference_main(src);
-    println!("C2M {family} N={n} sir={sir} | O0={o0} | O2={o2} | ref={r}");
-}
-
 fn unary_chain(n: usize) -> String {
     format!(
         "fn f() -> int {{\n    return {}black_box(1)\n}}\nfn main() {{ println(f()) }}\n",
@@ -135,15 +126,68 @@ fn nested_calls(n: usize) -> String {
     )
 }
 
-#[test]
-fn c2_depth_measurement() {
-    // 8 MiB stack, like the CLI main thread (test threads default to 2 MiB).
-    std::thread::Builder::new()
-        .stack_size(8 << 20)
-        .spawn(run_all)
-        .expect("spawn")
-        .join()
-        .expect("measurement thread");
+
+fn code_of(e: &str) -> String {
+    if let Some(i) = e.find("error[E") {
+        return e[i + 6..].chars().take(5).collect();
+    }
+    e.chars().take(40).collect()
+}
+
+fn expected(family: &str, n: usize) -> i64 {
+    match family {
+        "unary" => if n % 2 == 0 { 1 } else { -1 },
+        "add_chain" => n as i64,
+        _ => 1,
+    }
+}
+
+/// One label per (N, column): sir / O0 / ref.  Columns are only evaluated when
+/// the previous column succeeded, so a compile failure is not re-measured.
+fn labels(family: &str, n: usize, src: &str) -> (String, String, String) {
+    let sir = match golda::compile_to_sir_with_tier(src, OptTier::O0) {
+        Ok(_) => "OK".to_string(),
+        Err(e) => format!("E:{}", code_of(&short(&e))),
+    };
+    if sir != "OK" {
+        return (sir, "-".into(), "-".into());
+    }
+    let o0 = {
+        let r = native(src, &format!("{family}_{n}_o0"), OptTier::O0);
+        if let Some(v) = r.strip_prefix("RUN ") {
+            if v.trim() == expected(family, n).to_string() { "RUN:ok".into() }
+            else { format!("RUN:WRONG({})", v.trim()) }
+        } else {
+            format!("E:{}", code_of(&r))
+        }
+    };
+    let rf = {
+        let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("sir");
+        let mut fuel = 5_000_000usize;
+        match evaluate(&p, "f", &[], &mut fuel) {
+            Ok(Value::Int(i)) if i == expected(family, n) => "VAL:ok".to_string(),
+            Ok(Value::Int(i)) => format!("VAL:WRONG({i})"),
+            Ok(other) => format!("VAL:{other:?}"),
+            Err(e) => format!("ERR:{e:?}"),
+        }
+    };
+    (sir, o0, rf)
+}
+
+fn compress(col: &[(usize, String)]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < col.len() {
+        let start = col[i].0;
+        let label = col[i].1.clone();
+        let mut j = i;
+        while j + 1 < col.len() && col[j + 1].1 == label {
+            j += 1;
+        }
+        out.push_str(&format!("{}-{}={};", start, col[j].0, label));
+        i = j + 1;
+    }
+    out
 }
 
 fn run_all() {
@@ -156,10 +200,29 @@ fn run_all() {
         ("calls", nested_calls),
     ];
     for (name, gen) in families {
-        for n in (250..=260).chain(508..=514) {
+        let mut sir_c = Vec::new();
+        let mut o0_c = Vec::new();
+        let mut ref_c = Vec::new();
+        for n in 1..=520usize {
             let src = gen(n);
-            measure(name, n, &src);
+            let (a, b, c) = labels(name, n, &src);
+            sir_c.push((n, a));
+            o0_c.push((n, b));
+            ref_c.push((n, c));
         }
+        println!("C2R {name} sir: {}", compress(&sir_c));
+        println!("C2R {name} O0: {}", compress(&o0_c));
+        println!("C2R {name} ref: {}", compress(&ref_c));
     }
-    let _ = Value::Void;
+}
+
+#[test]
+fn c2_depth_measurement() {
+    // 8 MiB stack, like the CLI main thread (test threads default to 2 MiB).
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(run_all)
+        .expect("spawn")
+        .join()
+        .expect("measurement thread");
 }
