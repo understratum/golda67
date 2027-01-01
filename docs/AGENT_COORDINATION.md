@@ -4988,3 +4988,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   committed grow; failed grow публично
   транзакционен (owners rebind везде);
   auto-growth нет; record append батчем.
+- 2027-01-01: A4 фаза B ВЫДАНА (#285 смержен
+  c0e052b; отчёт A4 по флипу получен после
+  мержа и уже учтён - head 1d06914): прогоны
+  P8-контура против настоящих интерфейсов
+  core (#283+#280+#278, гейт «после #283»
+  открыт): REQ-C1..C11 смаппить на фактический
+  API; дифференциальные прогоны модель #279
+  vs Golda-core по ногам native O0/O2,
+  oracle_vm, reference_eval (struct-return
+  gap - по измеренным пинам фазы A);
+  расхождения - находки с репро, src/ в
+  фазе B не трогать; ledger не трогать.
