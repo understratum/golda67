@@ -1,3 +1,4 @@
+import "project_budget.gld"
 import "project_heap.gld"
 import "project_diagnostic.gld"
 import "../../runtime/host/linux_clock.gld"
@@ -12,8 +13,11 @@ fn main() -> int {
             return 1 },
         Ok(now) => { start = now },
     }
-    let initial: [int; 4] = [64, 65536, 262144, 4096]
-    let limits: [int; 4] = [4096, 1048576, 16777216, 65536]
+    // Both vectors come from the single Budget owner instead of a per-file literal.
+    let mut initial: [int; 4] = [0; 4]
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_initial(&mut initial) == 0)
+    assert(project_budget_fill_limits(&mut limits) == 0)
     match project_bundle_heap(host_arg_at(1), 1, &initial, &limits) {
         Err(error) => { eprintln("project bundle failed")
             project_error_number(error)
