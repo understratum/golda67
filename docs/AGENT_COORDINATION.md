@@ -4677,3 +4677,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Волна 1 открыта PR #278(A2) #279(A4)
   #280(A3) #281(A5) #282(A7) #283(A6);
   ревью - от фундаментов (A6/A3/A2).
+- 2027-01-01: A3 interner СМЕРЖЕН #280
+  `d6161d4` (head baf21d1, +581, 5 файлов;
+  coordinator diff прочитан полностью,
+  21/21). selfhost/core/interner.gld:
+  nominal Id, handles owner+revision+index,
+  дедуп по байтам, транзакционный intern
+  (проверки -12/-75 до записей, revision
+  guard от wrap), malformed metadata
+  отклоняется полной ревалидацией цепочки;
+  7 Golda-тестов O0-O3 + Rust harness
+  (nominal E0100 compile-fail). Граница
+  записана честно: raw StringView.data
+  lifetime checker не инвалидирует после
+  мутации (probe доказан), handle-пути
+  fail-closed; полный D3 scope-capability
+  НЕ закрыт - трекается далее. TODO merge
+  с A6 storage после его мержа (#283).
+  Очередь: #283 A6, #278 A2, #279 A4,
+  #281 A5, #282 A7.
