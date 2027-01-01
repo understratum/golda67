@@ -1,3 +1,4 @@
+import "project_budget.gld"
 import "project_driver_run.gld"
 
 // Checked status stream on stderr; no source/binary payload on stdout.
@@ -32,8 +33,11 @@ fn project_driver_main(arguments: &mut [u8]) -> int {
             match host_argv_append(arguments, used, host_arg_at(i)) { Err(error) => { return 64 }, Ok(end) => { used = end }, }
         }
     }
-    let initial: [int; 4] = [64, 65536, 262144, 4096]
-    let limits: [int; 4] = [4096, 1048576, 16777216, 65536]
+    // Both vectors come from the single Budget owner instead of a per-file literal.
+    let mut initial: [int; 4] = [0; 4]
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_initial(&mut initial) == 0)
+    assert(project_budget_fill_limits(&mut limits) == 0)
     let mut report: [int; 5] = [0, 0, 0, 0, -1]
     let prepared = if snapshot {
         project_driver_snapshot(host_arg_at(2), host_arg_at(3), host_arg_at(4), host_arg_at(5), host_arg_at(6), &initial, &limits, 2, &mut report)
