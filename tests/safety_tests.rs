@@ -275,7 +275,10 @@ fn iterative_verifier_enforces_depth_width_and_visit_budgets() {
     let mut e=SirExpr::Int(1);
     for _ in 0..300 { e=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(e) }; }
     p.funcs[0].body=vec![SirStmt::Return(Some(e))];
-    assert!(verify_program(&p).unwrap_err().title.contains("depth"));
+    // Input-driven verifier depth exhaustion is the E0905 resource class.
+    let e=verify_program(&p).unwrap_err();
+    assert_eq!(e.code,"E0905","{e:?}");
+    assert!(e.label.contains("depth"),"{e:?}");
     let mut p=simple();
     p.funcs[0].body=vec![SirStmt::Expr(SirExpr::Int(0));100];
     assert!(verify_program_with_limits(&p,VerificationLimits { max_nodes:20,max_depth:256 }).is_err());
@@ -355,12 +358,25 @@ fn unsupported_x86_runtime_intrinsic_never_returns_first_argument() {
 #[test]
 fn oracle_limits_expression_statement_depth_and_frame_allocation() {
     let mut p=simple();
+    // D2 (Agent-4): depth ceilings aligned to the verifier canon
+    // 256 (was 64 -- this pin asserted ResourceLimit at depth
+    // 128). Depth 128 now computes; depth 300 still fails with
+    // explicit ResourceLimit (the safety property this pin
+    // guards: bounded, explicit, no crash/hang).
     let mut expr=SirExpr::Int(0);
     for _ in 0..128 { expr=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(expr) }; }
+    p.funcs[0].body=vec![SirStmt::Return(Some(expr))];
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Ok(Value::Int(0)));
+    let mut expr=SirExpr::Int(0);
+    for _ in 0..300 { expr=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(expr) }; }
     p.funcs[0].body=vec![SirStmt::Return(Some(expr))];
     assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
     let mut body=vec![SirStmt::Return(Some(SirExpr::Int(0)))];
     for _ in 0..128 { body=vec![SirStmt::If { cond:SirExpr::Bool(true),then_body:body,else_body:vec![] }]; }
+    p.funcs[0].body=body;
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Ok(Value::Int(0)));
+    let mut body=vec![SirStmt::Return(Some(SirExpr::Int(0)))];
+    for _ in 0..300 { body=vec![SirStmt::If { cond:SirExpr::Bool(true),then_body:body,else_body:vec![] }]; }
     p.funcs[0].body=body;
     assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
     let local=p.funcs[0].locals[0].clone();

@@ -171,16 +171,23 @@ fn mulhi_const_fold_native_and_reference_match_spec() {
 }
 
 #[test]
-fn mulhi_runtime_reference_eval_is_unsupported_pin() {
-    // Measured gap: reference_eval does not evaluate runtime mul_hi64/umul_hi64.
-    // Native is pinned against the spec above; this pins the reference gap so
-    // that any change is noticed and the pin table updated.
-    let (fns, _) = mulhi_fns(true, false);
+fn mulhi_runtime_reference_eval_matches_spec_pin() {
+    // Agent-4 follow-up (was: `..._is_unsupported_pin` -- measured
+    // gap: reference_eval did not evaluate runtime mul_hi64).
+    // The gap is now implemented per spec #272; this pin flips
+    // expectation from Unsupported to the spec values (the old
+    // pin's own comment reserved exactly this update). Native
+    // O0-O3 == spec is pinned above; here runtime reference_eval
+    // must equal the same spec table over all 121 pairs.
+    let (fns, expected) = mulhi_fns(true, true);
     let src = program(&fns);
     let p = golda::compile_to_sir_with_tier(&src, OptTier::O0).expect("compile");
-    let mut fuel = 1_000_000usize;
-    let err = evaluate(&p, &fns[0].0, &[], &mut fuel).expect_err("runtime umulhi unsupported");
-    assert!(format!("{err:?}").contains("Unsupported"), "got {err:?}");
+    for ((name, _), want) in fns.iter().zip(expected.iter()) {
+        let mut fuel = 1_000_000usize;
+        let got = evaluate(&p, name, &[], &mut fuel)
+            .unwrap_or_else(|e| panic!("runtime mulhi {name}: {e:?}"));
+        assert_eq!(got, Value::Int(want.parse::<i64>().unwrap()), "{name}");
+    }
 }
 
 #[test]

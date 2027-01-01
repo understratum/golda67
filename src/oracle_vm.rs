@@ -28,8 +28,12 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             functions: 4096, instructions: 1_000_000, preparation_tasks: 1_000_000,
-            nesting: 256, locals_per_frame: 4096, frames: 64,
-            live_locals: 64 * 4096, values: 65_536, symbol_bytes: 1024 * 1024,
+            // D2 (Agent-4): frames aligned to canon 256 (was 64);
+            // nesting 257 so expr/stmt prepare boundaries land
+            // at 256 (add-chain) -- was 256 (boundary 255).
+            // live_locals scales with frames as before.
+            nesting: 257, locals_per_frame: 4096, frames: 256,
+            live_locals: 256 * 4096, values: 65_536, symbol_bytes: 1024 * 1024,
         }
     }
 }
@@ -335,7 +339,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Task::Stmt(s, depth, loops) => {
-                    if depth > self.limits.nesting { return Err(EvalError::ResourceLimit); }
+                    if depth + 1 >= self.limits.nesting { return Err(EvalError::ResourceLimit); }
                     self.emit(Op::Tick)?;
                     let next = depth + 1;
                     match s {
@@ -949,7 +953,7 @@ pub fn compare_call(baseline: &PreparedProgram, candidate: &PreparedProgram, nam
 }
 
 fn fp_arity(op:crate::stdlib::StdFn)->Option<usize>{
-    use crate::stdlib::StdFn::*;Some(match op{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,Fma=>3,_=>return None})
+    use crate::stdlib::StdFn::*;Some(match op{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign|MulHi64|UMulHi64=>2,Fma=>3,_=>return None})
 }
 fn float_bits(v:Value)->Result<u64,EvalError>{match v{Value::FloatBits(b)=>Ok(b),_=>Err(EvalError::Type)}}
 fn fp_checked(x:f64)->Result<Value,EvalError>{if x.is_nan(){Err(EvalError::Unsupported)}else{Ok(Value::FloatBits(x.to_bits()))}}
@@ -964,6 +968,8 @@ fn fp_binary(op:BinOp,a:u64,b:u64)->Result<Value,EvalError>{
 // or production optimization/lowering. NaN arithmetic payloads stay unknown.
 fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
     use crate::stdlib::StdFn::*;
+    if op==MulHi64{let x=int_value(a[0].clone())?;let y=int_value(a[1].clone())?;return Ok(Value::Int(((x as i128*y as i128)>>64) as i64));}
+    if op==UMulHi64{let x=int_value(a[0].clone())?;let y=int_value(a[1].clone())?;return Ok(Value::Int((((x as u64 as u128)*(y as u64 as u128))>>64) as u64 as i64));}
     if op==BlackBox{return Ok(a[0].clone());}
     if op==BitsToFloat{return Ok(Value::FloatBits(int_value(a[0].clone())? as u64));}
     if op==IntToFloat{return Ok(Value::FloatBits((int_value(a[0].clone())? as f64).to_bits()));}
@@ -1048,13 +1054,13 @@ fn fp_tag(op: crate::stdlib::StdFn) -> u8 {
     use crate::stdlib::StdFn::*;
     match op { BlackBox=>0, FloatToBits=>1, BitsToFloat=>2, IntToFloat=>3, FloatToInt=>4, Fsqrt=>5,
         RsqrtFast=>6, Fabs=>7, Ffloor=>8, Fceil=>9, Ftrunc=>10, Fround=>11, Fmin=>12, Fmax=>13,
-        Copysign=>14, Fma=>15, _=>255 }
+        Copysign=>14, Fma=>15, MulHi64=>16, UMulHi64=>17, _=>255 }
 }
 fn fp_from_tag(t: u8) -> Result<crate::stdlib::StdFn, EvalError> {
     use crate::stdlib::StdFn::*;
     Ok(match t { 0=>BlackBox,1=>FloatToBits,2=>BitsToFloat,3=>IntToFloat,4=>FloatToInt,5=>Fsqrt,
         6=>RsqrtFast,7=>Fabs,8=>Ffloor,9=>Fceil,10=>Ftrunc,11=>Fround,12=>Fmin,13=>Fmax,
-        14=>Copysign,15=>Fma, _=>return Err(EvalError::Unsupported) })
+        14=>Copysign,15=>Fma,16=>MulHi64,17=>UMulHi64, _=>return Err(EvalError::Unsupported) })
 }
 fn err_tag(e: &EvalError) -> u8 {
     match e { EvalError::Unsupported=>0, EvalError::Uninitialized=>1, EvalError::Type=>2, EvalError::Bounds=>3,
