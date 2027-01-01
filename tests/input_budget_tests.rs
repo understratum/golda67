@@ -27,6 +27,29 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn check_bundles_local_imports_at_every_tier() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("selfhost/r0/fixtures/module_import.gld");
+    for tier in ["O0", "O1", "O2", "O3"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_golda"))
+            .current_dir(&root)
+            .arg("check")
+            .arg("--no-color")
+            .arg(format!("-{tier}"))
+            .arg(&source)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "tier {tier}\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn oversized_embed_bytes_is_a_cli_diagnostic_not_a_panic() {
     let dir = TempDir::new();
     let embedded = dir.0.join("oversized.bin");
