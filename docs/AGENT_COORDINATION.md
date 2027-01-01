@@ -5019,3 +5019,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   путях; appends только после preflight
   capacity; LIFE_FREED: -75, owner free,
   metadata retired, далее -61. A3 на hold.
+- 2027-01-01: #287 (A6 interner converge)
+  СМЕРЖЕН `7a2e018` (head 091207a, 21/21
+  exact-head; coordinator прочитал полный
+  diff 1762 строки; merge-tree vs main
+  чист). Interner - один packed byte_builder
+  owner, records 8-byte LE len + payload,
+  metadata 16 слов; StringView - descriptor
+  без raw slice (known_limitation #280
+  закрыто), view_byte ревалидирует; коды
+  -18/-116/-22/-12/-75 сохранены. Foundation:
+  r2_builder_reserve - транзакционный
+  preflight (failed reserve не трогает
+  revision/capacity/owner; push bump'ает
+  revision до resize, reserve - нет) -
+  закрывает preflight A3 для keys owner.
+  src/: `-` в import-whitelist + bundled
+  source для CLI check, бюджеты применены,
+  регрессия покрыта - принят. Очередь:
+  #288 -> #282 -> #284. A6 срез 3 выдан:
+  foundation consumer audit, design-only.
