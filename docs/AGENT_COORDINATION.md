@@ -4480,3 +4480,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   count в p1) обновить на E0905,
   список — в body; exact-head 21/21.
   D2/D3 остаются пакетом A4.
+- 2027-01-01: A2 срез 3 СМЕРЖЕН #273
+  `f16960a` (head 592339b, 5 файлов;
+  coordinator: 21/21 exact head лично,
+  обе дельты прочитаны полностью).
+  ВСЕ превышения бюджетов
+  VerificationLimits в sir_verify.rs
+  (structural + target-capability,
+  суммарно 28 сайтов) — E0905 через
+  resource_diagnostic, тексты
+  сообщений сохранены; структурные и
+  capability-семантические E0901 не
+  тронуты. Холд b4284db снят. Границы
+  глубины запинены (unary 254/255,
+  add 256/257, if 255/256, calls
+  255/256, native O0/O2). Срезы A2
+  завершены целиком (1, 1b, 1c, 2, 3);
+  D2/D3 — пакет A4 (#276 открыт).
+  Осталось: #276 A4 D2/D3, #275 A7
+  defect-fix, #263 A1 последним.
