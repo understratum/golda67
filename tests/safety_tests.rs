@@ -358,12 +358,25 @@ fn unsupported_x86_runtime_intrinsic_never_returns_first_argument() {
 #[test]
 fn oracle_limits_expression_statement_depth_and_frame_allocation() {
     let mut p=simple();
+    // D2 (Agent-4): depth ceilings aligned to the verifier canon
+    // 256 (was 64 -- this pin asserted ResourceLimit at depth
+    // 128). Depth 128 now computes; depth 300 still fails with
+    // explicit ResourceLimit (the safety property this pin
+    // guards: bounded, explicit, no crash/hang).
     let mut expr=SirExpr::Int(0);
     for _ in 0..128 { expr=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(expr) }; }
+    p.funcs[0].body=vec![SirStmt::Return(Some(expr))];
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Ok(Value::Int(0)));
+    let mut expr=SirExpr::Int(0);
+    for _ in 0..300 { expr=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(expr) }; }
     p.funcs[0].body=vec![SirStmt::Return(Some(expr))];
     assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
     let mut body=vec![SirStmt::Return(Some(SirExpr::Int(0)))];
     for _ in 0..128 { body=vec![SirStmt::If { cond:SirExpr::Bool(true),then_body:body,else_body:vec![] }]; }
+    p.funcs[0].body=body;
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Ok(Value::Int(0)));
+    let mut body=vec![SirStmt::Return(Some(SirExpr::Int(0)))];
+    for _ in 0..300 { body=vec![SirStmt::If { cond:SirExpr::Bool(true),then_body:body,else_body:vec![] }]; }
     p.funcs[0].body=body;
     assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
     let local=p.funcs[0].locals[0].clone();

@@ -28,8 +28,12 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             functions: 4096, instructions: 1_000_000, preparation_tasks: 1_000_000,
-            nesting: 256, locals_per_frame: 4096, frames: 64,
-            live_locals: 64 * 4096, values: 65_536, symbol_bytes: 1024 * 1024,
+            // D2 (Agent-4): frames aligned to canon 256 (was 64);
+            // nesting 257 so expr/stmt prepare boundaries land
+            // at 256 (add-chain) -- was 256 (boundary 255).
+            // live_locals scales with frames as before.
+            nesting: 257, locals_per_frame: 4096, frames: 256,
+            live_locals: 256 * 4096, values: 65_536, symbol_bytes: 1024 * 1024,
         }
     }
 }
@@ -335,7 +339,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Task::Stmt(s, depth, loops) => {
-                    if depth > self.limits.nesting { return Err(EvalError::ResourceLimit); }
+                    if depth + 1 >= self.limits.nesting { return Err(EvalError::ResourceLimit); }
                     self.emit(Op::Tick)?;
                     let next = depth + 1;
                     match s {
