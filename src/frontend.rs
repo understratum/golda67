@@ -1176,6 +1176,94 @@ impl SinglePassCompiler {
     }
 
     /// Wraps an integer/float `SirExpr` to match a Zig arbitrary-bitwidth `BitInt` (`i1..i64`, `u1..u64`) or `f32`.
+    /// Width-aware bit intrinsics for narrow `BitInt` operands (R1 slice 1).
+    ///
+    /// The SIR primitives `Lzcnt/Tzcnt/Popcnt/Bswap/ReverseBits` act on the full
+    /// 64-bit word. For an operand of width `n` (1..=63) the lowering masks the
+    /// operand to its `n` bits and corrects the 64-bit result:
+    /// - clz:  `lzcnt64(x & m) - (64 - n)`
+    /// - ctz:  `tzcnt64((x & m) | 2^n)` (zero maps to `n`)
+    /// - popcnt: `popcnt64(x & m)` (signed negatives count their `n`-bit pattern)
+    /// - bswap / bit_reverse: `((op64(x & m)) >> (64 - n)) & m`, sign-extended
+    ///   from bit `n-1` for signed operands.
+    /// SIR node semantics are unchanged; parity follows from the construction.
+    fn narrow_bit_intrinsic_sir(func: StdFn, operand: SirExpr, bits: u8, signed: bool) -> SirExpr {
+        let n = bits as u32;
+        let mask = ((1u64 << n) - 1) as i64;
+        let bin = |op: BinOp, lhs: SirExpr, rhs: SirExpr| SirExpr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::full_i64(),
+        };
+        let masked = bin(BinOp::BitAnd, operand, SirExpr::Int(mask));
+        match func {
+            StdFn::Clz => bin(
+                BinOp::Sub,
+                SirExpr::Lzcnt(Box::new(masked)),
+                SirExpr::Int((64 - n) as i64),
+            ),
+            StdFn::Ctz => SirExpr::Tzcnt(Box::new(bin(
+                BinOp::BitOr,
+                masked,
+                SirExpr::Int((1u64 << n) as i64),
+            ))),
+            StdFn::Popcnt => SirExpr::Popcnt(Box::new(masked)),
+            _ => {
+                let wide = match func {
+                    StdFn::Bswap => SirExpr::Bswap(Box::new(masked)),
+                    _ => SirExpr::StdCall {
+                        func: StdFn::ReverseBits,
+                        args: vec![masked],
+                    },
+                };
+                let shifted = bin(BinOp::Shr, wide, SirExpr::Int((64 - n) as i64));
+                let narrowed = bin(BinOp::BitAnd, shifted, SirExpr::Int(mask));
+                if signed {
+                    let sign = SirExpr::Int((1u64 << (n - 1)) as i64);
+                    bin(
+                        BinOp::Sub,
+                        bin(BinOp::BitXor, narrowed, sign.clone()),
+                        sign,
+                    )
+                } else {
+                    narrowed
+                }
+            }
+        }
+    }
+
+    /// Comptime counterpart of `narrow_bit_intrinsic_sir`; same width rules.
+    fn narrow_bit_intrinsic_fold(func: StdFn, value: i64, bits: u8, signed: bool) -> i64 {
+        let n = bits as u32;
+        let mask = (1u64 << n) - 1;
+        let u = (value as u64) & mask;
+        match func {
+            StdFn::Clz => (u.leading_zeros() as i64) - (64 - n as i64),
+            StdFn::Ctz => {
+                if u == 0 {
+                    n as i64
+                } else {
+                    u.trailing_zeros() as i64
+                }
+            }
+            StdFn::Popcnt => u.count_ones() as i64,
+            _ => {
+                let wide = match func {
+                    StdFn::Bswap => u.swap_bytes(),
+                    _ => u.reverse_bits(),
+                };
+                let r = (wide >> (64 - n)) & mask;
+                if signed && (r >> (n - 1)) & 1 == 1 {
+                    (r | !mask) as i64
+                } else {
+                    r as i64
+                }
+            }
+        }
+    }
+
     fn wrap_sir_to_type(expr: SirExpr, target_ty: &Type) -> SirExpr {
         match target_ty {
             Type::BitInt {
@@ -16009,13 +16097,29 @@ impl SinglePassCompiler {
                     "bit_reverse" => StdFn::ReverseBits,
                     _ => StdFn::Abs,
                 };
-                let folded = match e.comptime.as_ref() {
-                    Some(value) => self.eval_std_comptime(sfn, std::slice::from_ref(value), span)?,
-                    None => None,
+                // Narrow BitInt operands (width 1..=63) use the width-aware
+                // lowering (R1 slice 1); int and 64-bit operands are unchanged.
+                let narrow = match (&e.ty, sfn) {
+                    (Type::BitInt { signed, bits }, StdFn::Clz | StdFn::Ctz | StdFn::Popcnt | StdFn::Bswap | StdFn::ReverseBits)
+                        if *bits >= 1 && *bits < 64 =>
+                    {
+                        Some((*signed, *bits))
+                    }
+                    _ => None,
+                };
+                let folded = match (e.comptime.as_ref(), narrow) {
+                    (Some(ComptimeVal::Int(v)), Some((signed, bits))) => Some(ComptimeVal::Int(
+                        Self::narrow_bit_intrinsic_fold(sfn, *v, bits, signed),
+                    )),
+                    (Some(value), _) => self.eval_std_comptime(sfn, std::slice::from_ref(value), span)?,
+                    (None, _) => None,
                 };
                 if let Some(cv) = folded {
                     let sir = self.comptime_val_to_sir(&cv)?;
                     ExprOut::simple(sir, self.comptime_val_to_type(&cv, span)?, Some(cv))
+                } else if let Some((signed, bits)) = narrow {
+                    let sir = Self::narrow_bit_intrinsic_sir(sfn, e.sir, bits, signed);
+                    ExprOut::simple(sir, Type::int(), None)
                 } else {
                     let sir = match sfn {
                         StdFn::Clz => SirExpr::Lzcnt(Box::new(e.sir)),
@@ -22569,3 +22673,1156 @@ mod phase3_parser_budget_tests {
 #[cfg(test)]
 #[path = "frontend_typed_ids_tests.rs"]
 mod typed_ids_site_tests;
+
+/// Pure source-side project graph construction.
+///
+/// This module deliberately has no filesystem, process, or OS-metadata API.
+/// A host loader supplies each opened file's identity and raw path spelling;
+/// the graph supplies deterministic ordering and a declaration-ready source
+/// bundle.  In particular, identities are not hashes of path strings.
+pub mod source_graph {
+    use super::SinglePassCompiler;
+    use crate::ast::{CompiledProgram, OptTier, TargetOs};
+    use crate::cpu::CpuFeatures;
+    use crate::diag::Diagnostic;
+    use crate::lexer::{Lexer, TokenKind};
+    use crate::span::Span;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Identity of one opened source file.
+    ///
+    /// Linux supplies `(st_dev, st_ino)`.  A Windows adapter supplies
+    /// `(volume_serial, file_index)` in the same two full-width words.  The
+    /// second field is therefore an inode or file index, not a path hash.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+    pub struct SourceModuleIdentity {
+        pub device: u64,
+        pub inode: u64,
+    }
+
+    impl SourceModuleIdentity {
+        pub const fn new(device: u64, inode: u64) -> Self {
+            Self { device, inode }
+        }
+    }
+
+    /// One explicit declaration-source record.
+    ///
+    /// The source must contain exactly one top-level function prototype (for
+    /// example, `fn f(x: int) -> int;`).  Definitions, multiple declarations,
+    /// imports, and other top-level items are rejected rather than being
+    /// silently interpreted as declaration metadata.
+    #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+    pub struct SourceDeclaration {
+        pub source: String,
+    }
+
+    impl SourceDeclaration {
+        pub fn new(source: impl Into<String>) -> Self {
+            Self {
+                source: source.into(),
+            }
+        }
+    }
+
+    /// One caller-supplied source observation.
+    ///
+    /// `path` is an opaque, non-NUL byte spelling.  It is not canonicalized and
+    /// need not be UTF-8.  `source` is strict UTF-8 and must not contain NUL.
+    /// Quoted local imports are discovered from the source; `std` imports are
+    /// left for the ordinary frontend module loader.  `declarations` are
+    /// optional explicit prototype records; source declarations remain the
+    /// ordinary R1 declaration path.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SourceModuleInput {
+        pub identity: SourceModuleIdentity,
+        pub path: Vec<u8>,
+        pub source: String,
+        pub declarations: Vec<SourceDeclaration>,
+    }
+
+    impl SourceModuleInput {
+        pub fn new(
+            identity: SourceModuleIdentity,
+            path: impl AsRef<[u8]>,
+            source: impl Into<String>,
+        ) -> Self {
+            Self {
+                identity,
+                path: path.as_ref().to_vec(),
+                source: source.into(),
+                declarations: Vec::new(),
+            }
+        }
+
+        pub fn with_declarations(
+            identity: SourceModuleIdentity,
+            path: impl AsRef<[u8]>,
+            source: impl Into<String>,
+            declarations: Vec<SourceDeclaration>,
+        ) -> Self {
+            Self {
+                identity,
+                path: path.as_ref().to_vec(),
+                source: source.into(),
+                declarations,
+            }
+        }
+    }
+
+    /// A deduplicated module in deterministic compilation order.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SourceModule {
+        pub identity: SourceModuleIdentity,
+        /// The deterministic first spelling retained for bundle/diagnostics.
+        pub path: Vec<u8>,
+        /// Explicit declaration records preceding the module source.
+        pub declarations: Vec<SourceDeclaration>,
+        /// Declaration records followed by source with local imports replaced
+        /// by one LF each.
+        pub source: String,
+        /// Resolved dependency identities, in source import order.
+        pub dependencies: Vec<SourceModuleIdentity>,
+    }
+
+    impl SourceModule {
+        pub fn path_bytes(&self) -> &[u8] {
+            &self.path
+        }
+    }
+
+    /// A validated, identity-deduplicated project graph.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SourceModuleGraph {
+        modules: BTreeMap<SourceModuleIdentity, SourceModule>,
+        order: Vec<SourceModuleIdentity>,
+        entry: SourceModuleIdentity,
+    }
+
+    #[derive(Debug)]
+    struct MutableRecord {
+        original_source: String,
+        compilation_source: String,
+        declarations: Vec<SourceDeclaration>,
+        imports: Vec<Vec<u8>>,
+        spellings: BTreeSet<Vec<u8>>,
+    }
+
+    #[derive(Debug)]
+    struct ScannedModule {
+        compilation_source: String,
+        imports: Vec<Vec<u8>>,
+    }
+
+    fn source_span(start: usize, end: usize) -> Span {
+        Span::new(
+            u32::try_from(start).unwrap_or(u32::MAX),
+            u32::try_from(end).unwrap_or(u32::MAX),
+        )
+    }
+
+    fn graph_error(
+        code: &'static str,
+        title: impl Into<String>,
+        start: usize,
+        end: usize,
+        label: impl Into<String>,
+    ) -> Diagnostic {
+        Diagnostic::error(code, title, source_span(start, end), label)
+    }
+
+    /// Validate only the declaration-record shape with a lexer.  Type and
+    /// contract semantics are deliberately deferred to the ordered bundle:
+    /// a prototype may legitimately mention a type declared in another module.
+    fn validate_declaration_record(declaration: &SourceDeclaration) -> Result<(), Diagnostic> {
+        let source = &declaration.source;
+        if source.is_empty() || source.as_bytes().contains(&0) {
+            return Err(graph_error(
+                "E0016",
+                "invalid declaration record",
+                0,
+                source.len(),
+                "declaration source must be non-empty strict UTF-8 without NUL",
+            ));
+        }
+        let invalid = |title: &str, label: &str| {
+            graph_error("E0112", title, 0, source.len(), label)
+        };
+        let mut lexer = Lexer::new(source);
+        let mut kind = lexer.next_token()?.kind;
+        loop {
+            match kind {
+                TokenKind::Pure | TokenKind::IrqSafe | TokenKind::Async => {
+                    kind = lexer.next_token()?.kind;
+                }
+                TokenKind::Comptime => {
+                    if lexer.next_token()?.kind != TokenKind::Fn {
+                        return Err(invalid(
+                            "declaration record is not a function prototype",
+                            "comptime declaration records must contain a function prototype",
+                        ));
+                    }
+                    kind = TokenKind::Fn;
+                }
+                TokenKind::Fn => break,
+                _ => {
+                    return Err(invalid(
+                        "declaration record is not a function prototype",
+                        "supply one named function prototype",
+                    ));
+                }
+            }
+        }
+        if !matches!(lexer.next_token()?.kind, TokenKind::Ident(_)) {
+            return Err(invalid(
+                "declaration record has no function name",
+                "supply a named function prototype",
+            ));
+        }
+
+        let mut parentheses = 0usize;
+        let mut brackets = 0usize;
+        let mut terminated = false;
+        loop {
+            let token = lexer.next_token()?;
+            if token.kind == TokenKind::Eof {
+                break;
+            }
+            if terminated {
+                if token.kind != TokenKind::Semi {
+                    return Err(invalid(
+                        "declaration record contains multiple top-level items",
+                        "supply one function prototype per record",
+                    ));
+                }
+                continue;
+            }
+            match token.kind {
+                TokenKind::LBrace | TokenKind::RBrace => {
+                    return Err(invalid(
+                        "declaration record must contain only a prototype",
+                        "function bodies and brace blocks are not declaration records",
+                    ));
+                }
+                TokenKind::LParen => {
+                    parentheses = parentheses.checked_add(1).ok_or_else(|| {
+                        invalid("declaration record nesting overflow", "parenthesis nesting is too deep")
+                    })?;
+                }
+                TokenKind::RParen => {
+                    if parentheses == 0 {
+                        return Err(invalid(
+                            "declaration record has unmatched `)`",
+                            "close every parameter and contract parenthesis",
+                        ));
+                    }
+                    parentheses -= 1;
+                }
+                TokenKind::LBracket => {
+                    brackets = brackets.checked_add(1).ok_or_else(|| {
+                        invalid("declaration record nesting overflow", "bracket nesting is too deep")
+                    })?;
+                }
+                TokenKind::RBracket => {
+                    if brackets == 0 {
+                        return Err(invalid(
+                            "declaration record has unmatched `]`",
+                            "close every array and generic bracket",
+                        ));
+                    }
+                    brackets -= 1;
+                }
+                TokenKind::Semi if parentheses == 0 && brackets == 0 => {
+                    terminated = true;
+                }
+                _ => {}
+            }
+        }
+        if !terminated || parentheses != 0 || brackets != 0 {
+            return Err(invalid(
+                "declaration record is not a complete prototype",
+                "end one prototype with a top-level semicolon and balanced delimiters",
+            ));
+        }
+        Ok(())
+    }
+
+    fn declaration_source(declarations: &[SourceDeclaration]) -> String {
+        let mut output = String::new();
+        for declaration in declarations {
+            output.push_str(&declaration.source);
+            // A final LF is synthetic module separation, just as it is for a
+            // source module, and prevents a trailing comment from consuming
+            // the following declaration or module.
+            output.push('\n');
+        }
+        output
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum NamespaceClass {
+        Function,
+        Other,
+    }
+
+    /// Return the symbol introduced by the current top-level parser item.
+    /// This is called only at an item boundary, never while a declaration
+    /// header is being parsed, so const generics and macro tokens are not
+    /// misclassified as declarations.
+    fn current_namespace_declaration(
+        compiler: &SinglePassCompiler,
+    ) -> Result<Option<(String, NamespaceClass)>, Diagnostic> {
+        let mut lookahead = compiler.lexer.clone();
+        let first = lookahead.next_token()?;
+        let (class, name) = match first.kind {
+            TokenKind::Fn => (NamespaceClass::Function, lookahead.next_token()?),
+            TokenKind::Const | TokenKind::Struct | TokenKind::Enum | TokenKind::Trait
+            | TokenKind::Macro => (NamespaceClass::Other, lookahead.next_token()?),
+            TokenKind::Pure | TokenKind::IrqSafe | TokenKind::Async => {
+                let mut next = lookahead.next_token()?;
+                while matches!(
+                    next.kind,
+                    TokenKind::Pure | TokenKind::IrqSafe | TokenKind::Async
+                ) {
+                    next = lookahead.next_token()?;
+                }
+                if next.kind != TokenKind::Fn {
+                    return Ok(None);
+                }
+                (NamespaceClass::Function, lookahead.next_token()?)
+            }
+            TokenKind::Comptime => {
+                let next = lookahead.next_token()?;
+                match next.kind {
+                    TokenKind::Fn => {
+                        (NamespaceClass::Function, lookahead.next_token()?)
+                    }
+                    TokenKind::Ident(name) => {
+                        return Ok(Some((name, NamespaceClass::Other)));
+                    }
+                    TokenKind::Const => {
+                        (NamespaceClass::Other, lookahead.next_token()?)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let TokenKind::Ident(name) = name.kind else {
+            return Ok(None);
+        };
+        Ok(Some((name, class)))
+    }
+
+    fn function_symbol_exists(compiler: &SinglePassCompiler, name: &str) -> bool {
+        compiler.fn_sigs.contains_key(name)
+            || compiler.generic_fns.contains_key(name)
+            || compiler.funcs.iter().any(|function| function.name == name)
+    }
+
+    fn other_symbol_exists(compiler: &SinglePassCompiler, name: &str) -> bool {
+        compiler.consts.contains_key(name)
+            || compiler.struct_names.contains(name)
+            || compiler.generic_structs.contains_key(name)
+            || compiler.generic_enums.contains_key(name)
+            || compiler.adts.contains_key(name)
+            || compiler.enums.iter().any(|enumeration| enumeration.name == name)
+            || compiler.macros.contains_key(name)
+            || compiler.traits.contains_key(name)
+    }
+
+    /// Check collisions against the parser's real ledger before each top-level
+    /// item.  Repeated function declarations remain legal and are checked by
+    /// the existing signature/definition ledger; every non-function definition
+    /// is unique in the shared project namespace.
+    fn check_namespace_collision(compiler: &SinglePassCompiler) -> Result<(), Diagnostic> {
+        let Some((name, class)) = current_namespace_declaration(compiler)? else {
+            return Ok(());
+        };
+        let other = other_symbol_exists(compiler, &name);
+        let function = function_symbol_exists(compiler, &name);
+        let conflict = match class {
+            NamespaceClass::Function => other,
+            NamespaceClass::Other => other || function,
+        };
+        if conflict {
+            return Err(Diagnostic::error(
+                "E0112",
+                format!("conflicting project symbol `{name}`"),
+                compiler.lexer.clone().next_token()?.span,
+                "symbol names share one namespace across all package files",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Escaping is for diagnostics only.  It is never used as identity or as a
+    /// replacement for the original byte spelling.
+    fn path_text(path: &[u8]) -> String {
+        let mut text = String::from("b\"");
+        for &byte in path {
+            match byte {
+                b' '..=b'~' if byte != b'"' && byte != b'\\' => text.push(byte as char),
+                _ => text.push_str(&format!("\\x{byte:02x}")),
+            }
+        }
+        text.push('"');
+        text
+    }
+
+    fn validate_spelling(path: &[u8]) -> Result<(), Diagnostic> {
+        if path.is_empty() {
+            return Err(graph_error(
+                "E0016",
+                "source module path is empty",
+                0,
+                0,
+                "supply a non-empty opened-file spelling",
+            ));
+        }
+        if path.contains(&0) {
+            return Err(graph_error(
+                "E0016",
+                "source module path contains NUL",
+                0,
+                0,
+                "path spellings are non-NUL byte strings",
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+    }
+
+    fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
+        if keyword.len() > bytes.len().saturating_sub(at) {
+            return false;
+        }
+        let end = at + keyword.len();
+        if &bytes[at..end] != keyword {
+            return false;
+        }
+        if at > 0 && (is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'.') {
+            return false;
+        }
+        end == bytes.len() || !is_ident_byte(bytes[end])
+    }
+
+    fn skip_line_comment(bytes: &[u8], mut at: usize) -> usize {
+        while at < bytes.len() && bytes[at] != b'\n' {
+            at += 1;
+        }
+        at
+    }
+
+    fn skip_block_comment(bytes: &[u8], start: usize) -> Result<usize, Diagnostic> {
+        let mut at = start + 2;
+        let mut depth = 1usize;
+        while at < bytes.len() {
+            if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'*') {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    graph_error(
+                        "E0011",
+                        "block comment nesting overflow",
+                        start,
+                        bytes.len(),
+                        "unterminated or excessively nested comment",
+                    )
+                })?;
+                at += 2;
+            } else if bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/') {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Ok(at);
+                }
+            } else {
+                at += 1;
+            }
+        }
+        Err(graph_error(
+            "E0011",
+            "unterminated block comment",
+            start,
+            bytes.len(),
+            "close the nested block comment",
+        ))
+    }
+
+    fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Result<usize, Diagnostic> {
+        let mut at = start + 1;
+        while at < bytes.len() {
+            if bytes[at] == b'\\' {
+                if at + 1 >= bytes.len() {
+                    break;
+                }
+                at += 2;
+            } else if bytes[at] == quote {
+                return Ok(at + 1);
+            } else {
+                at += 1;
+            }
+        }
+        Err(graph_error(
+            "E0011",
+            "unterminated quoted literal",
+            start,
+            bytes.len(),
+            "close the string or character literal",
+        ))
+    }
+
+    // Trivia before an import path may include comments and newlines.  After
+    // the path only horizontal trivia is consumed, so a trailing comment is
+    // preserved rather than becoming part of the import identity.
+    fn skip_import_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Diagnostic> {
+        loop {
+            while at < bytes.len()
+                && matches!(bytes[at], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'/') {
+                at = skip_line_comment(bytes, at);
+            } else if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'*') {
+                at = skip_block_comment(bytes, at)?;
+            } else {
+                return Ok(at);
+            }
+        }
+    }
+
+    fn skip_horizontal(bytes: &[u8], mut at: usize) -> usize {
+        while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\r') {
+            at += 1;
+        }
+        at
+    }
+
+    enum ImportDirective {
+        Local { path: Vec<u8>, end: usize },
+        Standard,
+    }
+
+    fn parse_import(bytes: &[u8], start: usize) -> Result<ImportDirective, Diagnostic> {
+        let after_keyword = start + b"import".len();
+        let path_at = skip_import_trivia(bytes, after_keyword)?;
+        if path_at >= bytes.len() {
+            return Err(graph_error(
+                "E0016",
+                "import has no module specifier",
+                start,
+                bytes.len(),
+                "use a quoted local path or a std import",
+            ));
+        }
+        if bytes[path_at] == b'"' {
+            let path_start = path_at + 1;
+            let mut cursor = path_start;
+            while cursor < bytes.len() && bytes[cursor] != b'"' {
+                match bytes[cursor] {
+                    b'\\' => {
+                        return Err(graph_error(
+                            "E0016",
+                            "local import escapes are not supported",
+                            start,
+                            cursor + 1,
+                            "use a literal quoted UTF-8 path without escape sequences",
+                        ));
+                    }
+                    0..=31 => {
+                        return Err(graph_error(
+                            "E0016",
+                            "local import contains a control byte",
+                            start,
+                            cursor + 1,
+                            "path literals cannot contain control bytes",
+                        ));
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            if cursor >= bytes.len() {
+                return Err(graph_error(
+                    "E0016",
+                    "unterminated local import path",
+                    start,
+                    bytes.len(),
+                    "close the quoted path",
+                ));
+            }
+            if cursor == path_start {
+                return Err(graph_error(
+                    "E0016",
+                    "local import path is empty",
+                    start,
+                    cursor + 1,
+                    "supply a non-empty quoted path",
+                ));
+            }
+            let path = bytes[path_start..cursor].to_vec();
+            cursor += 1;
+            let mut end = skip_horizontal(bytes, cursor);
+            if end < bytes.len() && bytes[end] == b';' {
+                end += 1;
+            } else if end < bytes.len()
+                && bytes[end] != b'\n'
+                && bytes[end] != b'/'
+            {
+                return Err(graph_error(
+                    "E0016",
+                    "expected `;` or newline after local import",
+                    start,
+                    end + 1,
+                    "separate the import from the following token",
+                ));
+            }
+            return Ok(ImportDirective::Local { path, end });
+        }
+        if keyword_at(bytes, path_at, b"std") {
+            return Ok(ImportDirective::Standard);
+        }
+        Err(graph_error(
+            "E0016",
+            "unsupported bare local import",
+            start,
+            path_at,
+            "use `import \"relative/file.gld\"` or `import std...`",
+        ))
+    }
+
+    /// Scan source text without performing path lookup or filesystem I/O.
+    /// Local imports are replaced by LF; all other bytes are retained.
+    fn scan_module_source(source: &str) -> Result<ScannedModule, Diagnostic> {
+        let bytes = source.as_bytes();
+        let mut output = Vec::with_capacity(bytes.len());
+        let mut imports = Vec::new();
+        let mut at = 0usize;
+        let mut copied = 0usize;
+        let mut brace_depth = 0usize;
+        while at < bytes.len() {
+            if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'/') {
+                at = skip_line_comment(bytes, at);
+                continue;
+            }
+            if bytes.get(at) == Some(&b'/') && bytes.get(at + 1) == Some(&b'*') {
+                at = skip_block_comment(bytes, at)?;
+                continue;
+            }
+            match bytes[at] {
+                b'"' => {
+                    at = skip_quoted(bytes, at, b'"')?;
+                    continue;
+                }
+                b'\'' => {
+                    at = skip_quoted(bytes, at, b'\'')?;
+                    continue;
+                }
+                b'{' => {
+                    brace_depth = brace_depth.checked_add(1).ok_or_else(|| {
+                        graph_error(
+                            "E0011",
+                            "brace nesting overflow",
+                            at,
+                            at + 1,
+                            "source nesting is too deep",
+                        )
+                    })?;
+                    at += 1;
+                    continue;
+                }
+                b'}' => {
+                    if brace_depth == 0 {
+                        return Err(graph_error(
+                            "E0011",
+                            "unmatched closing brace",
+                            at,
+                            at + 1,
+                            "remove the unmatched `}`",
+                        ));
+                    }
+                    brace_depth -= 1;
+                    at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if brace_depth == 0 && keyword_at(bytes, at, b"import") {
+                match parse_import(bytes, at)? {
+                    ImportDirective::Standard => {
+                        // Leave the standard directive untouched.  Continuing
+                        // after the keyword also scans any trailing comments.
+                        at += b"import".len();
+                    }
+                    ImportDirective::Local { path, end } => {
+                        output.extend_from_slice(&bytes[copied..at]);
+                        output.push(b'\n');
+                        imports.push(path);
+                        at = end;
+                        copied = end;
+                    }
+                }
+                continue;
+            }
+            at += 1;
+        }
+        if brace_depth != 0 {
+            return Err(graph_error(
+                "E0011",
+                "unclosed brace in source module",
+                bytes.len().saturating_sub(1),
+                bytes.len(),
+                "close every top-level brace before loading dependencies",
+            ));
+        }
+        output.extend_from_slice(&bytes[copied..]);
+        let compilation_source = String::from_utf8(output).map_err(|_| {
+            graph_error(
+                "E0011",
+                "source module rewriting produced invalid UTF-8",
+                0,
+                bytes.len(),
+                "source must remain strict UTF-8",
+            )
+        })?;
+        Ok(ScannedModule {
+            compilation_source,
+            imports,
+        })
+    }
+
+    fn join_path(parent: &[u8], specifier: &[u8]) -> Vec<u8> {
+        // Path resolution is intentionally byte-wise and does not collapse
+        // `.`/`..`, resolve symlinks, or normalize separators.  The A5/A7
+        // adapter supplies native absolute spellings when required.
+        if specifier.first() == Some(&b'/') {
+            return specifier.to_vec();
+        }
+        let prefix = parent
+            .iter()
+            .rposition(|byte| *byte == b'/')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let mut joined = Vec::with_capacity(prefix + specifier.len());
+        joined.extend_from_slice(&parent[..prefix]);
+        joined.extend_from_slice(specifier);
+        joined
+    }
+
+    #[derive(Clone, Debug)]
+    struct ResolvedEdge {
+        identity: SourceModuleIdentity,
+        /// Exact path spelling used to discover this edge.  If this is the
+        /// first observation of the target, it becomes the target's retained
+        /// spelling and therefore its relative dependency base.
+        spelling: Vec<u8>,
+    }
+
+    fn resolve_dependency(
+        parent_spelling: &[u8],
+        specifier: &[u8],
+        path_identities: &BTreeMap<Vec<u8>, SourceModuleIdentity>,
+    ) -> Result<ResolvedEdge, Diagnostic> {
+        // Relative imports always use the retained first spelling.  Aliases
+        // are valid target spellings in `path_identities`, but they must not
+        // silently move the importer's dependency base to another directory.
+        let candidate = join_path(parent_spelling, specifier);
+        if let Some(identity) = path_identities.get(&candidate) {
+            return Ok(ResolvedEdge {
+                identity: *identity,
+                spelling: candidate,
+            });
+        }
+        Err(graph_error(
+            "E0016",
+            "source module dependency was not supplied",
+            0,
+            0,
+            format!(
+                "no opened-file record matches import {} relative to {}",
+                path_text(specifier),
+                path_text(parent_spelling)
+            ),
+        ))
+    }
+
+    fn prepare_module(
+        identity: SourceModuleIdentity,
+        discovered_spelling: Vec<u8>,
+        records: &BTreeMap<SourceModuleIdentity, MutableRecord>,
+        path_identities: &BTreeMap<Vec<u8>, SourceModuleIdentity>,
+        retained: &mut BTreeMap<SourceModuleIdentity, Vec<u8>>,
+        edges: &mut BTreeMap<SourceModuleIdentity, Vec<ResolvedEdge>>,
+    ) -> Result<(), Diagnostic> {
+        // The first discovery wins.  Later aliases never change either the
+        // displayed spelling or the base used for relative imports.
+        if !retained.contains_key(&identity) {
+            retained.insert(identity, discovered_spelling);
+        }
+        if edges.contains_key(&identity) {
+            return Ok(());
+        }
+        let parent_spelling = retained
+            .get(&identity)
+            .cloned()
+            .expect("prepare_module retains the entry/discovery spelling");
+        let record = records.get(&identity).ok_or_else(|| {
+            graph_error(
+                "E0016",
+                "internal module graph missing record",
+                0,
+                0,
+                "resolved dependency is absent from the source records",
+            )
+        })?;
+        let mut resolved = Vec::new();
+        for specifier in &record.imports {
+            let edge = resolve_dependency(&parent_spelling, specifier, path_identities)?;
+            if !resolved.iter().any(|old: &ResolvedEdge| old.identity == edge.identity) {
+                resolved.push(edge);
+            }
+        }
+        edges.insert(identity, resolved);
+        Ok(())
+    }
+
+    impl SourceModuleGraph {
+        /// Build a graph from caller-supplied opened-file records.
+        ///
+        /// Records are grouped by full identity.  Repeated observations of an
+        /// identity must have identical source bytes and declaration records;
+        /// a path spelling may not denote two identities.  The input must be
+        /// exactly the entry's reachable package closure: unrelated records
+        /// are rejected rather than silently skipping their symbol checks.
+        /// Traversal follows import source order and emits DFS postorder; gray
+        /// cycles and black diamond edges are not pushed twice.  The first
+        /// discovery spelling is retained for each node and is also its
+        /// relative dependency base.  When the caller supplies only an entry
+        /// identity, its lexicographically first spelling is used as the
+        /// deterministic entry discovery spelling.
+        pub fn build(
+            inputs: Vec<SourceModuleInput>,
+            entry: SourceModuleIdentity,
+        ) -> Result<Self, Diagnostic> {
+            Self::build_inner(inputs, entry, None)
+        }
+
+        fn build_inner(
+            mut inputs: Vec<SourceModuleInput>,
+            entry: SourceModuleIdentity,
+            entry_spelling: Option<Vec<u8>>,
+        ) -> Result<Self, Diagnostic> {
+            // Do not let caller/filesystem enumeration choose either the
+            // first validation diagnostic or the identity-only entry fallback.
+            inputs.sort_by(|left, right| {
+                left.identity
+                    .cmp(&right.identity)
+                    .then_with(|| left.path.cmp(&right.path))
+                    .then_with(|| left.source.cmp(&right.source))
+                    .then_with(|| left.declarations.cmp(&right.declarations))
+            });
+            let mut records: BTreeMap<SourceModuleIdentity, MutableRecord> = BTreeMap::new();
+            let mut path_identities: BTreeMap<Vec<u8>, SourceModuleIdentity> = BTreeMap::new();
+            for input in inputs {
+                validate_spelling(&input.path)?;
+                for declaration in &input.declarations {
+                    validate_declaration_record(declaration)?;
+                }
+                if input.source.as_bytes().contains(&0) {
+                    return Err(graph_error(
+                        "E0016",
+                        "source module contains NUL",
+                        0,
+                        0,
+                        "source input must be strict UTF-8 without NUL",
+                    ));
+                }
+                let scanned = scan_module_source(&input.source)?;
+                if let Some(previous) = path_identities.get(&input.path) {
+                    if *previous != input.identity {
+                        return Err(graph_error(
+                            "E0112",
+                            "source path identity substitution",
+                            0,
+                            0,
+                            format!(
+                                "path {} is associated with more than one identity",
+                                path_text(&input.path)
+                            ),
+                        ));
+                    }
+                } else {
+                    path_identities.insert(input.path.clone(), input.identity);
+                }
+                if let Some(record) = records.get_mut(&input.identity) {
+                    if record.original_source != input.source
+                        || record.declarations != input.declarations
+                    {
+                        return Err(graph_error(
+                            "E0112",
+                            "conflicting source or declarations for module identity",
+                            0,
+                            0,
+                            "the same opened-file identity supplied different source or declaration records",
+                        ));
+                    }
+                    record.spellings.insert(input.path.clone());
+                } else {
+                    records.insert(
+                        input.identity,
+                        MutableRecord {
+                            original_source: input.source,
+                            compilation_source: scanned.compilation_source,
+                            declarations: input.declarations,
+                            imports: scanned.imports,
+                            spellings: BTreeSet::from([input.path]),
+                        },
+                    );
+                }
+            }
+            if !records.contains_key(&entry) {
+                return Err(graph_error(
+                    "E0016",
+                    "entry source module was not supplied",
+                    0,
+                    0,
+                    "entry identity must occur in the caller-supplied records",
+                ));
+            }
+            let entry_spelling = match entry_spelling {
+                Some(spelling) => {
+                    validate_spelling(&spelling)?;
+                    spelling
+                }
+                None => records
+                    .get(&entry)
+                    .and_then(|record| record.spellings.iter().next())
+                    .cloned()
+                    .expect("entry record has a path spelling"),
+            };
+
+            let mut retained: BTreeMap<SourceModuleIdentity, Vec<u8>> = BTreeMap::new();
+            let mut edges: BTreeMap<SourceModuleIdentity, Vec<ResolvedEdge>> = BTreeMap::new();
+            prepare_module(
+                entry,
+                entry_spelling,
+                &records,
+                &path_identities,
+                &mut retained,
+                &mut edges,
+            )?;
+
+            // Iterative DFS avoids making graph depth depend on Rust call-stack
+            // capacity.  Colors are 0=white, 1=gray, 2=black.  A node is
+            // prepared when first discovered, so its retained spelling is the
+            // exact spelling of the edge which reached it.
+            let mut colors: BTreeMap<SourceModuleIdentity, u8> = BTreeMap::new();
+            let mut stack: Vec<(SourceModuleIdentity, usize)> = Vec::new();
+            let mut order = Vec::new();
+            colors.insert(entry, 1);
+            stack.push((entry, 0));
+            while let Some((identity, next)) = stack.last().copied() {
+                let next_edge = {
+                    let Some(module_edges) = edges.get(&identity) else {
+                        return Err(graph_error(
+                            "E0016",
+                            "internal module graph missing node",
+                            0,
+                            0,
+                            "resolved dependency is absent from the edge table",
+                        ));
+                    };
+                    module_edges.get(next).cloned()
+                };
+                if let Some(edge) = next_edge {
+                    stack.last_mut().expect("stack is nonempty").1 += 1;
+                    if colors.get(&edge.identity).copied().unwrap_or(0) == 0 {
+                        prepare_module(
+                            edge.identity,
+                            edge.spelling,
+                            &records,
+                            &path_identities,
+                            &mut retained,
+                            &mut edges,
+                        )?;
+                        colors.insert(edge.identity, 1);
+                        stack.push((edge.identity, 0));
+                    }
+                } else {
+                    colors.insert(identity, 2);
+                    order.push(identity);
+                    stack.pop();
+                }
+            }
+
+            // A package is the entry's reachable closure.  Silently ignoring
+            // an unrelated supplied record would also skip its declaration
+            // checks, so fail closed instead of publishing a partial package.
+            if let Some(identity) = records
+                .keys()
+                .find(|identity| !retained.contains_key(identity))
+            {
+                let spelling = records
+                    .get(identity)
+                    .and_then(|record| record.spellings.iter().next())
+                    .cloned()
+                    .unwrap_or_default();
+                return Err(graph_error(
+                    "E0016",
+                    "supplied source module is outside the entry package",
+                    0,
+                    0,
+                    format!(
+                        "module {} is not reachable from the entry; supply exactly the loaded package closure",
+                        path_text(&spelling)
+                    ),
+                ));
+            }
+
+            let mut modules = BTreeMap::new();
+            for (identity, record) in &records {
+                let path = retained
+                    .get(identity)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        record
+                            .spellings
+                            .iter()
+                            .next()
+                            .cloned()
+                            .expect("every record has a path spelling")
+                    });
+                let dependencies = edges
+                    .get(identity)
+                    .map(|edges| edges.iter().map(|edge| edge.identity).collect())
+                    .unwrap_or_default();
+                let mut source = declaration_source(&record.declarations);
+                source.push_str(&record.compilation_source);
+                modules.insert(
+                    *identity,
+                    SourceModule {
+                        identity: *identity,
+                        path,
+                        declarations: record.declarations.clone(),
+                        source,
+                        dependencies,
+                    },
+                );
+            }
+            Ok(Self {
+                modules,
+                order,
+                entry,
+            })
+        }
+
+        /// Build using an exact raw entry-path spelling instead of an identity.
+        pub fn build_from_path(
+            inputs: Vec<SourceModuleInput>,
+            entry_path: impl AsRef<[u8]>,
+        ) -> Result<Self, Diagnostic> {
+            let entry_path = entry_path.as_ref();
+            validate_spelling(entry_path)?;
+            let mut identities = BTreeSet::new();
+            for input in &inputs {
+                if input.path == entry_path {
+                    identities.insert(input.identity);
+                }
+            }
+            if identities.len() != 1 {
+                return Err(graph_error(
+                    if identities.is_empty() { "E0016" } else { "E0112" },
+                    "entry path does not identify exactly one module",
+                    0,
+                    0,
+                    format!("entry path {}", path_text(entry_path)),
+                ));
+            }
+            let entry = *identities.iter().next().expect("one entry identity");
+            Self::build_inner(inputs, entry, Some(entry_path.to_vec()))
+        }
+
+        pub fn entry(&self) -> SourceModuleIdentity {
+            self.entry
+        }
+
+        pub fn order(&self) -> &[SourceModuleIdentity] {
+            &self.order
+        }
+
+        pub fn module(
+            &self,
+            identity: SourceModuleIdentity,
+        ) -> Option<&SourceModule> {
+            self.modules.get(&identity)
+        }
+
+        pub fn ordered_modules(&self) -> Vec<&SourceModule> {
+            self.order
+                .iter()
+                .map(|identity| {
+                    self.modules
+                        .get(identity)
+                        .expect("DFS order contains only validated modules")
+                })
+                .collect()
+        }
+
+        /// Concatenate modules in deterministic DFS postorder.  A final LF after
+        /// every module prevents a trailing comment from consuming the next
+        /// module.  Local imports have already been removed; std imports remain.
+        pub fn bundle(&self) -> String {
+            let mut bundle = String::new();
+            for identity in &self.order {
+                if let Some(module) = self.modules.get(identity) {
+                    bundle.push_str(&module.source);
+                    bundle.push('\n');
+                }
+            }
+            bundle
+        }
+
+        fn validate_namespace(
+            &self,
+            target: TargetOs,
+            cpu: CpuFeatures,
+        ) -> Result<(), Diagnostic> {
+            let bundle = self.bundle();
+            let mut compiler = SinglePassCompiler::with_cpu(&bundle, target, cpu);
+            while compiler.lexer.peek()?.kind != TokenKind::Eof {
+                check_namespace_collision(&compiler)?;
+                let parsed = compiler.parse_top_level();
+                compiler.finish_budget(parsed)?;
+            }
+            compiler.finish_budget(Ok(()))
+        }
+
+        /// Validate the shared symbol namespace and run the existing frontend
+        /// declaration and lowering phases on the ordered source bundle
+        /// without optimization.  Structural graph checks happen in `build`;
+        /// source declaration semantics are checked here and by `compile`.
+        pub fn compile_unoptimized(
+            &self,
+            target: TargetOs,
+            cpu: CpuFeatures,
+        ) -> Result<CompiledProgram, Diagnostic> {
+            self.validate_namespace(target, cpu.clone())?;
+            SinglePassCompiler::with_cpu(&self.bundle(), target, cpu).compile_unoptimized()
+        }
+
+        /// Validate the shared symbol namespace, then run the existing
+        /// frontend and selected optimization tier on the ordered source
+        /// bundle.  No host file loader is invoked here.
+        pub fn compile(
+            &self,
+            target: TargetOs,
+            cpu: CpuFeatures,
+            tier: OptTier,
+        ) -> Result<CompiledProgram, Diagnostic> {
+            self.validate_namespace(target, cpu.clone())?;
+            SinglePassCompiler::with_cpu_and_tier(&self.bundle(), target, cpu, tier).compile()
+        }
+    }
+}
