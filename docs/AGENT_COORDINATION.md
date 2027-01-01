@@ -4499,3 +4499,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   D2/D3 — пакет A4 (#276 открыт).
   Осталось: #276 A4 D2/D3, #275 A7
   defect-fix, #263 A1 последним.
+- 2027-01-01: A4 D2/D3 СМЕРЖЕН #276
+  `270fd0e` (head 49ebde5, +148/-9,
+  4 файла; coordinator diff прочитан
+  полностью; 21/21 exact head лично).
+  reference_eval: гарды 258/256/259
+  ResourceLimit (не Fuel) + Call
+  lineage depth-1; oracle_vm: frames
+  256, nesting 257, stmt-порог.
+  Границы: add/if точны по verifier в
+  ref+VM; calls точны в ref (VM +1 —
+  фактическое); unary ref/VM 256
+  против verifier 254 (permissive,
+  только raw SIR, из compiled программ
+  недостижимо — запинено); истинные
+  цепочки — фактические resource-
+  потолки (ref/mem 126, VM 254, trust
+  Fuel) без verifier-канона. D3
+  закрыт: calls=62 — значение во всех
+  engine (причина — гонка двух гардов
+  по 64). Два flip'а пинов — усиления
+  (nest200 значение; safety depth128
+  значение при depth300 ResourceLimit).
+  D2/D3 закрыты, пакет A4 завершён.
+  Осталось: #275 A7 defect-fix,
+  #263 A1 финальным обновлением
+  последним.
