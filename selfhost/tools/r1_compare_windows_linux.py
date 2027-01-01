@@ -432,6 +432,11 @@ def cmd_native_gate(args):
     for name, detail in fails:
         mask = re.search(r"mask=(-?\d+)", detail)
         observed[name] = int(mask.group(1)) if mask else -1
+    # Emitted probe values of the failing cases. Actions artifacts are not always
+    # downloadable from a review sandbox, so the annotations carry diagnostics.
+    details: dict[str, list[str]] = {}
+    for name, line in re.findall(r"^R1_PARITY_DETAIL (\S+) \| (.*)$", process.stdout, re.M):
+        details.setdefault(name, []).append(line)
     checks = dict(
         exit_zero=process.returncode == 0 if not defects else True,
         defect_set_exact=set(observed) == set(defects),
@@ -488,6 +493,8 @@ def cmd_native_gate(args):
             kind = "R1_PARITY_KNOWN_DEFECT" if item["id"] in defects else "R1_PARITY_CASE"
             prefix = "::error::" if kind == "R1_PARITY_CASE" else "::notice::"
             print(f"{prefix}{kind} {item['id']} mask={item['mask']}: {item['detail'][:180]}")
+            for line in details.get(item["id"], [])[:12]:
+                print(f"::notice::R1_PARITY_DETAIL {item['id']} | {line[:180]}")
         for name, value in checks.items():
             if not value:
                 print(f"::error::R1_PARITY_CHECK {name} is false")

@@ -316,9 +316,11 @@ bad = bad + parity_check("dir-removed", host_remove("rm-dir", 1) == 0, 7)
 let bad_kind = host_remove("rm-file.bin", 2)
 parity_emit_int("remove.bad-kind", bad_kind)
 bad = bad + parity_check("remove.bad-kind.negative", bad_kind < 0, 8)
-bad = bad + parity_check("cleanup-dir", host_remove("rm-dir", 1) == 0, 12)
+let gone_dir = host_lstat("rm-dir", &mut probe)
+bad = bad + parity_check("cleanup-dir", gone_dir < 0 or host_remove("rm-dir", 1) == 0, 12)
 bad = bad + parity_check("cleanup-made", host_remove("made-dir", 1) == 0, 13)
-bad = bad + parity_check("cleanup-made-448", host_remove("made-dir-448", 1) == 0, 14)"#,
+let left448 = host_lstat("made-dir-448", &mut probe)
+bad = bad + parity_check("cleanup-made-448", left448 < 0 or host_remove("made-dir-448", 1) == 0, 14)"#,
         &[Fix::Dir("rm-dir")], &[], &[], false);
 
     // ---------------- zone: path (deterministic form fuzz) ----------------
@@ -1247,6 +1249,19 @@ pub struct Record {
     pub error: String,
 }
 
+pub fn unhex(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        let hi = (bytes[index] as char).to_digit(16).unwrap_or(0);
+        let lo = (bytes[index + 1] as char).to_digit(16).unwrap_or(0);
+        out.push((hi * 16 + lo) as u8);
+        index += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1370,6 +1385,7 @@ pub fn run_suite(zone: &str) -> Summary {
         let source = source_for(&case);
         let mut case_ok = true;
         let mut case_error = String::new();
+        let mut fail_stdout = String::new();
         for (tier_index, tier) in tier_list() {
             let mut record = Record {
                 id: case.id,
@@ -1397,7 +1413,10 @@ pub fn run_suite(zone: &str) -> Summary {
                 if case_error.is_empty() {
                     case_error = format!("O{tier_index} build: {notes}");
                 }
-                rows.push(serialize(&record));
+                if !case_ok {
+                fail_stdout = record.stdout_hex.clone();
+            }
+            rows.push(serialize(&record));
                 continue;
             }
             let artifact =
@@ -1419,7 +1438,10 @@ pub fn run_suite(zone: &str) -> Summary {
                 if case_error.is_empty() {
                     case_error = record.error.clone();
                 }
-                rows.push(serialize(&record));
+                if !case_ok {
+                fail_stdout = record.stdout_hex.clone();
+            }
+            rows.push(serialize(&record));
                 continue;
             }
             if let Err(error) = write_fixtures(&run_dir, case.fixtures) {
@@ -1428,7 +1450,10 @@ pub fn run_suite(zone: &str) -> Summary {
                 if case_error.is_empty() {
                     case_error = record.error.clone();
                 }
-                rows.push(serialize(&record));
+                if !case_ok {
+                fail_stdout = record.stdout_hex.clone();
+            }
+            rows.push(serialize(&record));
                 continue;
             }
             let mut command = Command::new(&path);
@@ -1470,6 +1495,9 @@ pub fn run_suite(zone: &str) -> Summary {
                     }
                 }
             }
+            if !case_ok {
+                fail_stdout = record.stdout_hex.clone();
+            }
             rows.push(serialize(&record));
         }
         if case_ok {
@@ -1478,6 +1506,12 @@ pub fn run_suite(zone: &str) -> Summary {
         } else {
             failed.push(case.id.to_string());
             println!("R1_PARITY_FAIL {} zone={} {}", case.id, case.zone, case_error);
+            // The emitted per-probe values are the only way to diagnose a native
+            // failure from the CI annotations: Actions artifacts are not always
+            // downloadable, so echo the decoded stdout of failing cases here.
+            for line in unhex(&fail_stdout).lines().take(16) {
+                println!("R1_PARITY_DETAIL {} | {}", case.id, line);
+            }
         }
     }
 
