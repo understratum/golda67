@@ -4327,3 +4327,35 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   измерены, оформлены handoff'ами;
   их фикс в windows-примитивах —
   отдельный пакет после мержа.
+- 2027-01-01: A2 срез 2 СМЕРЖЕН #272
+  `1097614` (head bc0279b, +312/-0,
+  новый tests/r2_mulhi_endian_cpu_
+  tests.rs + partition 159 целей;
+  coordinator diff прочитан полностью;
+  20/20 exact head лично). Замер до
+  правок src/: runtime mulhi native ==
+  спецификация i128/u128 (121 точка x
+  signed/unsigned x O0-O3), const-fold
+  == reference_eval == спецификация;
+  pack native == reference;
+  target_endian/cpu_has пины baseline;
+  8 негативных существующих
+  диагностик. Правок src/ нет.
+  Решения coordinator по находкам:
+  (1) pack_*_le маскирует операнды
+  &255 по определению примитива
+  (frontend_v10_intrinsics) —
+  усечение соответствует контракту;
+  (2) cpu_has — профильный запрос по
+  документированному списку
+  has_feature, "sse2" вне списка ->
+  false запинено как ограничение
+  имени; baseline-имена в cpu.rs —
+  отдельный пакет вне среза;
+  (3) runtime mulhi в reference_eval
+  Unsupported — пробел oracle зоны
+  A4, отдельный follow-up пакет.
+  Далее: A2 срез 3 (C2 budgets) и
+  A4 follow-up по oracle mulhi —
+  промпты выданы. Осталось: #268 A7
+  (hold по маске), #263 A1 последним.
