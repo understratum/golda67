@@ -127,5 +127,40 @@ fn main()->int {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn reduced_stack_host_run_uses_private_frame_all_tiers(){
+    use std::{os::unix::fs::PermissionsExt,process::Command,sync::atomic::{AtomicU64,Ordering}};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    let root=std::env::temp_dir().join(format!("golda-reduced-stack-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+    std::fs::create_dir(&root).unwrap();
+    let child=root.join("child");
+    let child_art=compile("fn main()->int{return 37}",OptTier::O0,TargetOs::LinuxX86_64).unwrap();
+    std::fs::write(&child,child_art.bytes).unwrap();
+    std::fs::set_permissions(&child,std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source=r#"
+fn main()->int {
+ let data:[u8;2]=[u8(65),u8(0)]
+ let view:&[u8]=&data
+ let status=host_run(host_arg_at(1),view,0,1,2)
+ print_int(status)
+ return 0
+}
+"#;
+    for tier in TIERS {
+        let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+        let parent=root.join(format!("parent-{tier:?}"));
+        std::fs::write(&parent,art.bytes).unwrap();
+        std::fs::set_permissions(&parent,std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The old 37000-byte stack frame cannot fit here. Keep the limit above
+        // the standalone executable's own startup floor (8--10 KiB is not a
+        // stable host_run probe), and do not use a timeout wrapper at this size.
+        let out=Command::new("python3").arg("-c").arg("import os,resource,sys; resource.setrlimit(resource.RLIMIT_STACK,(24576,24576)); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])").arg(&parent).arg(&child).output().unwrap();
+        assert_eq!(out.status.code(),Some(0),"{tier:?} stdout={:?} stderr={:?}",out.stdout,out.stderr);
+        assert_eq!(out.stdout,b"9472","{tier:?}: {:?}",out.stdout);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[path = "support/spawn.rs"]
 mod spawn;
