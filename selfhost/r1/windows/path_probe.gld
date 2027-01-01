@@ -28,7 +28,12 @@ fn windows_path_live(a:int,b:int,c:int,d:int,e:int,f:int,g:int,x:f64,y:f64)->int
     assert(failed.status==-28 and failed.cleanup==0)
     assert(windows_path_metadata(stage).is_err())
     assert(windows_remove_directory(dir).is_err())
-    assert(host_mkdir("no-posix-mode",448)==-95)
+    # A POSIX mode in range is accepted and IGNORED: CreateDirectoryW gets a zeroed
+    # attribute word, never the mode, so the name appears with the inherited DACL.
+    assert(host_mkdir("no-posix-mode",448)==0)
+    assert(host_mkdir("no-posix-mode",448)==-17)
+    assert(windows_path_is_directory(windows_path_metadata("no-posix-mode").unwrap_or(fallback)))
+    assert(host_remove("no-posix-mode",1)==0)
     assert(host_mkdir("bad",512)==-22 and host_remove(dest,2)==-22)
     assert(x==1.25 and y==-2.5 and x*y==-3.125)
     return a+b+c+d+e+f+g

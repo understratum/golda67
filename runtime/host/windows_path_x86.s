@@ -208,10 +208,14 @@
     cmp rdx, 1
     ja .L\name\()_invalid
 .elseif \operation == 3
+    # A POSIX mode is a 12-bit permission value: wider or negative cannot be a mode
+    # the caller means, so it stays -22 EINVAL exactly as on Linux mkdir(2).
     cmp rdx, 511
     ja .L\name\()_invalid
-    test rdx, rdx
-    jnz .L\name\()_unsupported
+    # Zero and non-zero modes take the SAME path. Refusing every non-zero mode (-95)
+    # made host_mkdir(path, 0o700) fail on Windows where Linux creates the directory,
+    # and the parity case path-remove-kind-matrix measures "mkdir with a mode created
+    # the name". The mode is dropped at the API call below instead of pre-rejected.
 .endif
     QUERY .L\name\()_first, 336, 344, 384, \name
 .if \operation == 0
@@ -268,8 +272,12 @@
 .L\name\()_removed:
 .elseif \operation == 3
     mov rcx, rbx
+    # MODE MASKED TO ZERO, NEVER FORWARDING IT. dwFlagsAndAttributes is an ATTRIBUTE
+    # word, not a permission word: 0o700 would arrive as FILE_ATTRIBUTE_DIRECTORY|
+    # FILE_ATTRIBUTE_ARCHIVE and 0o100 as FILE_ATTRIBUTE_ENCRYPTED. So the requested
+    # bits are dropped here and the new directory inherits the parent DACL; Windows
+    # applies no POSIX permission bits. Parity is on created + visible, not on mode.
     xor edx, edx
-    # Default inherited DACL only: mode=0, no false POSIX permission mapping.
     WIN CreateDirectoryW
 .else
     mov rcx, rbx

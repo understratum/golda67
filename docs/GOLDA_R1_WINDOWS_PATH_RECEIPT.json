@@ -6024,7 +6024,7 @@
       "identity": "filesystem-scoped classic volume serial/file index, reusable, not security identity",
       "reparse": "OPEN_REPARSE_POINT|BACKUP_SEMANTICS, FileAttributeTagInfo; opaque tags excluded from regular/directory classes",
       "path": "counted strict UTF-8/UTF-16; reject NUL/empty/trailing separator for metadata; parent components and Win32 namespaces not sandboxed",
-      "mkdir": "mode=0 inherited DACL only; nonzero POSIX modes -95, invalid modes -22",
+      "mkdir": "mode accepted for 0..511 and masked out of dwFlagsAndAttributes (inherited parent DACL, no POSIX permission bits applied); invalid/negative/>511 modes -22",
       "rename": "MoveFileExW(flags=0), no replace/copy fallback; private/trusted parents required; no durability/crash rollback claim; self-rename (case-insensitively equal names) refused -17 before any mutation, matching renameat2(RENAME_NOREPLACE); 8.3 alias and trailing dot/space variants of the same file are NOT detected (documented gap)",
       "cleanup": "temporary path CloseHandle/VirtualFree failure: ExitProcess(103), resources left to OS teardown; no metadata publication",
       "remaining_unsupported": "directory iteration, legacy replace rename, chmod, process, clock, integrated source loader/driver"
