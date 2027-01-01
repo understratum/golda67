@@ -5039,3 +5039,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   регрессия покрыта - принят. Очередь:
   #288 -> #282 -> #284. A6 срез 3 выдан:
   foundation consumer audit, design-only.
+- 2027-01-01: #288 (A1 X-3 ✅) СМЕРЖЕН
+  `752648a` (resync head db641b3: merge-sync
+  на c0e052b + tally строки 101 исправлен -
+  «✅: 2 (D5, X-3). ◐: 8. ❌: 12.», coordinator
+  сверил; 21/21 exact-head; merge-tree vs
+  7a2e018 чист). СИГНАЛ A7 выдан: этап-1
+  resync #282 (reset на 6517f04, merge-sync
+  с актуальным main, перегенерация partition
+  и ledgers, дедуп §7). После мержа #282:
+  сигнал A3 (resync #284), этап 2 A7.
