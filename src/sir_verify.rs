@@ -6,11 +6,22 @@ use crate::diag::Diagnostic;
 use crate::stdlib::StdFn;
 use std::collections::{HashMap, HashSet};
 use crate::verifier_budget as vb;
+use crate::input_budgets::BudgetErrorKind;
 
 fn error(f: &SirFunc, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("E0901",format!("invalid SIR in `{}`: {}",f.name,message.into()),f.span,
         "compiler representation invariant violated")
         .with_fix("report this compiler bug with the source and optimization level; do not use the output binary")
+}
+
+/// Resource-limit exhaustion caused by the input (verifier count/depth/work
+/// caps).  Reported as the existing E0905 resource diagnostic; the message
+/// text is the caller's, unchanged.  Structural invariants keep `error()`.
+fn budget_error(f: &SirFunc, kind: BudgetErrorKind, message: &str) -> Diagnostic {
+    crate::input_budgets::resource_diagnostic(
+        f.span,
+        &crate::input_budgets::BudgetError::new(kind, message),
+    )
 }
 
 /// A borrowed, allocation-free, exhaustive child iterator. Adding an expression
@@ -203,7 +214,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
     STRUCTURAL_PASSES.with(|c|c.set(c.get()+1));
     // Reject wide externally supplied directories before allocating metadata.
     if p.funcs.len()>limits.max_nodes {
-        return Err(error(&p.funcs[0],"verification function-count limit exceeded"));
+        return Err(budget_error(&p.funcs[0],BudgetErrorKind::AstNodes,"verification function-count limit exceeded"));
     }
     vb::set_pass("layout");
     let layouts=crate::sir_layout::validate(p,limits)?;
@@ -229,7 +240,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
         vb::set_pass("structural");
         vb::charge_node(f.span)?;
         stats.functions+=1;
-        if f.locals.len()>limits.max_nodes { return Err(error(f,"verification local-count limit exceeded")); }
+        if f.locals.len()>limits.max_nodes { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification local-count limit exceeded")); }
         vb::charge_work(f.locals.len(),f.span)?;
         let words=f.locals.iter().try_fold(0usize,|n,l|n.checked_add(l.qword_count.max(1)));
         if words.and_then(|n|n.checked_mul(8)).map_or(true,|n|n>(i32::MAX as usize)-4096) {
@@ -245,12 +256,12 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
             if f.locals[*s].ty!=*ty { return Err(error(f,"parameter/local type mismatch")); }
         }
         tasks.clear(); types.clear();
-        if f.body.len()>remaining { return Err(error(f,"verification work limit exceeded")); }
+        if f.body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification work limit exceeded")); }
         push_stmts(&mut tasks,&f.body,0,0);
         while let Some(task)=tasks.pop() {
             stats.max_pending=stats.max_pending.max(tasks.len()+1);
             // Limit pending work as well as visits before allocating a wide node.
-            if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(error(f,"verification pending-work limit exceeded")); }
+            if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification pending-work limit exceeded")); }
             match task {
                 Task::Expect(expected)=> {
                     vb::charge_work(1,f.span)?;
@@ -258,7 +269,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     compatible(actual,expected,f)?;
                 }
                 Task::Expr(e,depth)=> {
-                    if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1; stats.expressions+=1;
                     // Leaf nodes need no postorder continuation or child iterator.
@@ -269,7 +280,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     // only the scheduler continuations are eliminated.
                     if let SirExpr::Binary { op,lhs,rhs,.. }=e {
                         if let (Some(a),Some(b))=(leaf_type(lhs,f,p,&layouts)?,leaf_type(rhs,f,p,&layouts)?) {
-                            if remaining<2 || depth>=limits.max_depth { return Err(error(f,"verification depth/work limit exceeded")); }
+                            if remaining<2 || depth>=limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                             vb::charge_nodes(2,f.span)?;vb::charge_work(2,f.span)?;
                             remaining-=2;stats.expressions+=2;
                             types.push(binary_type(*op,a,b,f)?);
@@ -278,7 +289,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     }
                     let children=expr_children(e);
                     let n=children.len();
-                    if n>remaining { return Err(error(f,"verification child-count limit exceeded")); }
+                    if n>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification child-count limit exceeded")); }
                     match e {
                         SirExpr::Var(s)=>slot(*s)?,
                         SirExpr::StrId(i) if *i>=p.strings.len()=>return Err(error(f,"invalid string pool index")),
@@ -439,7 +450,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     types.truncate(start); types.push(result);
                 }
                 Task::Stmt(s,loops,depth)=> {
-                    if depth>limits.max_depth || remaining==0 { return Err(error(f,"verification depth/work limit exceeded")); }
+                    if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification depth/work limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1;stats.statements+=1;
                     match s {
@@ -460,19 +471,19 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                             push_expr(&mut tasks,val,None,depth+1);
                         }
                         SirStmt::If { cond,then_body,else_body }=> {
-                            if then_body.len().saturating_add(else_body.len())>remaining { return Err(error(f,"verification branch-count limit exceeded")); }
+                            if then_body.len().saturating_add(else_body.len())>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification branch-count limit exceeded")); }
                             push_stmts(&mut tasks,else_body,loops,depth+1);push_stmts(&mut tasks,then_body,loops,depth+1);
                             push_expr(&mut tasks,cond,Some(Scalar::Bool),depth+1);
                         }
                         SirStmt::While { cond,body }=> {
-                            if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }
+                            if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification body-count limit exceeded")); }
                             push_stmts(&mut tasks,body,loops+1,depth+1);push_expr(&mut tasks,cond,Some(Scalar::Bool),depth+1);
                         }
                         SirStmt::ForRange { iter_slot,start,end,body,is_parallel }=> {
                             has_parallel |= *is_parallel;
                             slot(*iter_slot)?;
                             if !f.locals[*iter_slot].ty.is_int(){return Err(error(f,"range iterator requires integer storage, not a nominal tag"));}
-                            if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }
+                            if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification body-count limit exceeded")); }
                             compatible(scalar_type(&f.locals[*iter_slot].ty),Some(Scalar::Int),f)?;
                             push_stmts(&mut tasks,body,loops+1,depth+1);push_expr(&mut tasks,end,Some(Scalar::Int),depth+1);push_expr(&mut tasks,start,Some(Scalar::Int),depth+1);
                         }
@@ -481,7 +492,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                             let mut count=default_body.len();
                             for (vs,b) in cases {
                                 count=count.saturating_add(b.len()).saturating_add(vs.len());
-                                if count>remaining { return Err(error(f,"verification switch-count limit exceeded")); }
+                                if count>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification switch-count limit exceeded")); }
                                 for v in vs { if !labels.insert(*v) { return Err(error(f,"duplicate switch case")); } }
                                 push_stmts(&mut tasks,b,loops,depth+1);
                             }
@@ -500,13 +511,13 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                             if let Some(s)=kind.dyn_len_slot() { slot(s)?; }
                         }
                         SirStmt::CfgGraph { entry,blocks }=> {
-                            if blocks.len()>remaining { return Err(error(f,"verification CFG-count limit exceeded")); }
+                            if blocks.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification CFG-count limit exceeded")); }
                             if *entry>=blocks.len() { return Err(error(f,"missing CFG entry")); }
                             let count=blocks.iter().try_fold(blocks.len(),|n,b|n.checked_add(b.stmts.len()));
-                            if count.map_or(true,|n|n>remaining) { return Err(error(f,"verification CFG body-count limit exceeded")); }
+                            if count.map_or(true,|n|n>remaining) { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification CFG body-count limit exceeded")); }
                             for (i,b) in blocks.iter().enumerate() {
                                 if b.id!=i { return Err(error(f,"CFG block IDs must match dense storage indices")); }
-                                if b.stmts.len()>remaining { return Err(error(f,"verification CFG body-count limit exceeded")); }
+                                if b.stmts.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"verification CFG body-count limit exceeded")); }
                                 tasks.push(Task::Term(&b.term,blocks.len(),depth+1));
                                 push_stmts(&mut tasks,&b.stmts,loops,depth+1);
                             }
@@ -514,7 +525,7 @@ pub(crate) fn verify_structural<'a>(p:&'a CompiledProgram,limits:VerificationLim
                     }
                 }
                 Task::Term(term,count,depth)=> {
-                    if remaining==0 || depth>limits.max_depth { return Err(error(f,"verification CFG work/depth limit exceeded")); }
+                    if remaining==0 || depth>limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"verification CFG work/depth limit exceeded")); }
                     vb::charge_node(f.span)?;
                     remaining-=1;stats.cfg_terms+=1;
                     let target=|b:usize| if b<count { Ok(()) } else { Err(error(f,"dangling CFG edge")) };
@@ -755,13 +766,13 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
         if linux_os_file_api && target != TargetOs::LinuxX86_64 {
             return Err(Diagnostic::error("E0902",format!("{target:?}: std.os file-descriptor API is implemented only for Linux x86-64 (in `{}`)",f.name),f.span,"unsupported backend operation"));
         }
-        if f.body.len()>remaining { return Err(error(f,"target capability work limit")); }
+        if f.body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability work limit")); }
         push_stmts(&mut tasks,&f.body,0,0);
         while let Some(task)=tasks.pop() {
-            if remaining==0 { return Err(error(f,"target capability work limit")); } remaining-=1;
+            if remaining==0 { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability work limit")); } remaining-=1;
             match task {
                 Task::Expr(e,depth)=> {
-                    if depth>256 { return Err(error(f,"target capability depth limit")); }
+                    if depth>256 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"target capability depth limit")); }
                     if let SirExpr::Call {func_name,args}=e {
                         let callee=p.funcs.iter().find(|f|f.name==*func_name).ok_or_else(||error(f,"unknown physical ABI callee"))?;
                         crate::sir_physical_abi::argument_forms(f,args,callee,p)?;
@@ -782,11 +793,11 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                                 .with_fix("use constant arguments for comptime evaluation, or implement this operation with supported source functions"));
                         }
                     }
-                    if expr_children(e).len()>remaining { return Err(error(f,"target capability expression width limit")); }
+                    if expr_children(e).len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability expression width limit")); }
                     for c in expr_children(e) { tasks.push(Task::Expr(c,depth+1)); }
                 }
                 Task::Stmt(s,_,depth)=> {
-                    if depth>256 { return Err(error(f,"target capability depth limit")); }
+                    if depth>256 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,"target capability depth limit")); }
                     match s {
                         SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
                             if f.locals.get(*slot).is_some_and(|l|matches!(l.ty,Type::Array(..)|Type::Struct(_)))&&!crate::sir_physical_abi::address_form(init){return Err(error(f,"aggregate assignment has no checked backing-storage form"));}
@@ -795,32 +806,32 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                         SirStmt::Expr(init)|SirStmt::FieldAssign { val:init,.. }=>tasks.push(Task::Expr(init,depth+1)),
                         SirStmt::IndexAssign { idx,val,.. }=> { tasks.push(Task::Expr(idx,depth+1));tasks.push(Task::Expr(val,depth+1)); }
                         SirStmt::If { cond,then_body,else_body }=> {
-                            if then_body.len().saturating_add(else_body.len())>remaining { return Err(error(f,"target capability body width limit")); }
+                            if then_body.len().saturating_add(else_body.len())>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability body width limit")); }
                             tasks.push(Task::Expr(cond,depth+1));push_stmts(&mut tasks,then_body,0,depth+1);push_stmts(&mut tasks,else_body,0,depth+1);
                         }
                         SirStmt::While { cond,body }=> {
-                            if body.len()>remaining { return Err(error(f,"target capability body width limit")); }
+                            if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability body width limit")); }
                             tasks.push(Task::Expr(cond,depth+1));push_stmts(&mut tasks,body,0,depth+1);
                         }
                         SirStmt::ForRange { start,end,body,.. }=> {
-                            if body.len()>remaining { return Err(error(f,"target capability body width limit")); }
+                            if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability body width limit")); }
                             tasks.push(Task::Expr(start,depth+1));tasks.push(Task::Expr(end,depth+1));push_stmts(&mut tasks,body,0,depth+1);
                         }
                         SirStmt::Switch { scrut,cases,default_body }=> {
                             let width=cases.iter().try_fold(default_body.len(),|n,(_,b)|n.checked_add(b.len()));
-                            if width.map_or(true,|n|n>remaining) { return Err(error(f,"target capability switch width limit")); }
+                            if width.map_or(true,|n|n>remaining) { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability switch width limit")); }
                             tasks.push(Task::Expr(scrut,depth+1));for (_,b) in cases { push_stmts(&mut tasks,b,0,depth+1); }push_stmts(&mut tasks,default_body,0,depth+1);
                         }
                         SirStmt::Return(e)=>if let Some(e)=e { tasks.push(Task::Expr(e,depth+1)); },
                         SirStmt::TailCallSelf { args }=> {
                             crate::sir_physical_abi::argument_forms(f,args,f,p)?;
-                            if args.len()>remaining { return Err(error(f,"target capability call width limit")); }
+                            if args.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability call width limit")); }
                             for e in args { tasks.push(Task::Expr(e,depth+1)); }
                         }
                         SirStmt::Prefetch { idx,.. }=>tasks.push(Task::Expr(idx,depth+1)),
                         SirStmt::CfgGraph { blocks,.. }=> {
                             let width=blocks.iter().try_fold(blocks.len(),|n,b|n.checked_add(b.stmts.len()));
-                            if width.map_or(true,|n|n>remaining) { return Err(error(f,"target capability CFG width limit")); }
+                            if width.map_or(true,|n|n>remaining) { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability CFG width limit")); }
                             for b in blocks { push_stmts(&mut tasks,&b.stmts,0,depth+1);tasks.push(Task::Term(&b.term,blocks.len(),depth+1)); }
                         }
                         SirStmt::SimdVecLoop {kind:VecLoopKind::DotI64|VecLoopKind::DotF64,..}=>return Err(Diagnostic::error("E0902",format!("{target:?}: SIMD dot reduction is not implemented"),f.span,"unsupported backend operation")),
@@ -833,7 +844,7 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                 },
                 Task::Expect(_)|Task::Finish(_,_)=>unreachable!(),
             }
-            if tasks.len()>VerificationLimits::default().max_nodes { return Err(error(f,"target capability pending-work limit")); }
+            if tasks.len()>VerificationLimits::default().max_nodes { return Err(budget_error(f,BudgetErrorKind::AstNodes,"target capability pending-work limit")); }
         }
     }
     Ok(())
