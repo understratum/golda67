@@ -2,51 +2,54 @@
 
 | zone | case | emitted keys | invariants | data equal | data relaxed | child exit mask |
 | --- | --- | --- | --- | --- | --- | --- |
-| context | `context-argv-echo` | 8 | 3 | 5 | 0 | linux 0 / PENDING |
-| context | `context-env-exact-key` | 10 | 5 | 5 | 0 | linux 0 / PENDING |
-| context | `context-self-identity` | 6 | 3 | 1 | 2 | linux 0 / PENDING |
-| directory | `directory-after-removal` | 21 | 7 | 2 | 12 | linux 0 / PENDING |
-| directory | `directory-empty` | 13 | 5 | 2 | 6 | linux 0 / PENDING |
-| directory | `directory-listing-aggregate` | 16 | 6 | 2 | 8 | linux 0 / PENDING |
-| directory | `directory-namespace` | 13 | 8 | 0 | 5 | linux 0 / PENDING |
-| endian | `endian-real-extent` | 10 | 6 | 0 | 4 | linux 0 / PENDING |
-| endian | `endian-synthetic-records` | 34 | 12 | 22 | 0 | linux 0 / PENDING |
-| endian | `endian-timestamp-shape` | 17 | 5 | 8 | 4 | linux 0 / PENDING |
-| endian | `endian-word-roundtrip` | 15 | 8 | 7 | 0 | linux 0 / PENDING |
-| file | `file-buffer-window` | 18 | 12 | 6 | 0 | linux 0 / PENDING |
-| file | `file-descriptor-lifecycle` | 14 | 11 | 0 | 3 | linux 0 / PENDING |
-| file | `file-empty-and-zero` | 20 | 9 | 8 | 3 | linux 0 / PENDING |
-| file | `file-seek-beyond-eof` | 19 | 7 | 8 | 4 | linux 0 / PENDING |
-| file | `file-seek-origins` | 23 | 14 | 8 | 1 | linux 0 / PENDING |
-| file | `file-sequential` | 11 | 8 | 3 | 0 | linux 0 / PENDING |
-| file | `file-transfer-cap` | 13 | 8 | 2 | 3 | linux 0 / PENDING |
-| file | `file-truncate-cursor` | 21 | 8 | 8 | 5 | linux 0 / PENDING |
-| endian | `form-fuzz-endian` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
-| path | `form-fuzz-paths` | 40 | 3 | 37 | 0 | linux 0 / PENDING |
-| identity | `identity-directory-vs-file` | 34 | 8 | 14 | 12 | linux 0 / PENDING |
-| identity | `identity-fd-vs-path` | 31 | 8 | 16 | 7 | linux 0 / PENDING |
-| identity | `identity-hardlink` | 28 | 6 | 16 | 6 | linux 0 / PENDING |
-| identity | `identity-rename` | 33 | 9 | 17 | 7 | linux 0 / PENDING |
-| memory | `memory-owned-status` | 15 | 10 | 5 | 0 | linux 0 / PENDING |
-| memory | `memory-zeroed-pages` | 10 | 10 | 0 | 0 | linux 0 / PENDING |
-| path | `path-case-alias` | 17 | 4 | 8 | 5 | linux 0 / PENDING |
-| path | `path-empty-and-nul` | 14 | 7 | 5 | 2 | linux 0 / PENDING |
-| path | `path-missing` | 8 | 4 | 4 | 0 | linux 0 / PENDING |
-| path | `path-remove-kind-matrix` | 18 | 15 | 1 | 2 | linux 0 / PENDING |
-| path | `path-repeated-separators` | 20 | 7 | 8 | 5 | linux 0 / PENDING |
-| path | `path-reserved-device` | 28 | 5 | 0 | 23 | linux 0 / PENDING |
-| path | `path-stat-shape` | 43 | 6 | 26 | 11 | linux 0 / PENDING |
-| path | `path-stream-suffix` | 19 | 4 | 8 | 7 | linux 0 / PENDING |
-| path | `path-trailing-dot` | 19 | 4 | 8 | 7 | linux 0 / PENDING |
-| process | `process-argv-contract` | 6 | 3 | 3 | 0 | linux 0 / PENDING |
-| process | `process-missing-image` | 3 | 2 | 1 | 0 | linux 0 / PENDING |
-| process | `process-not-an-image` | 7 | 5 | 0 | 2 | linux 0 / PENDING |
+| context | `context-argv-echo` | 9 | 3 | 5 | 1 | linux 0 / PENDING |
+| context | `context-env-exact-key` | 11 | 5 | 5 | 1 | linux 0 / PENDING |
+| context | `context-self-identity` | 7 | 3 | 1 | 3 | linux 0 / PENDING |
+| directory | `directory-after-removal` | 22 | 7 | 2 | 13 | linux 0 / PENDING |
+| directory | `directory-empty` | 14 | 5 | 2 | 7 | linux 0 / PENDING |
+| directory | `directory-listing-aggregate` | 17 | 6 | 2 | 9 | linux 0 / PENDING |
+| directory | `directory-namespace` | 14 | 8 | 0 | 6 | linux 0 / PENDING |
+| endian | `endian-real-extent` | 11 | 6 | 0 | 5 | linux 0 / PENDING |
+| endian | `endian-synthetic-records` | 35 | 12 | 22 | 1 | linux 0 / PENDING |
+| endian | `endian-timestamp-shape` | 18 | 5 | 8 | 5 | linux 0 / PENDING |
+| endian | `endian-word-roundtrip` | 16 | 8 | 7 | 1 | linux 0 / PENDING |
+| file | `file-buffer-window` | 19 | 12 | 6 | 1 | linux 0 / PENDING |
+| file | `file-descriptor-lifecycle` | 15 | 11 | 0 | 4 | linux 0 / PENDING |
+| file | `file-empty-and-zero` | 21 | 9 | 8 | 4 | linux 0 / PENDING |
+| file | `file-seek-beyond-eof` | 20 | 7 | 8 | 5 | linux 0 / PENDING |
+| file | `file-seek-origins` | 24 | 14 | 8 | 2 | linux 0 / PENDING |
+| file | `file-sequential` | 12 | 8 | 3 | 1 | linux 0 / PENDING |
+| file | `file-transfer-cap` | 14 | 8 | 2 | 4 | linux 0 / PENDING |
+| file | `file-truncate-cursor` | 22 | 8 | 8 | 6 | linux 0 / PENDING |
+| endian | `form-fuzz-endian` | 9 | 4 | 4 | 1 | linux 0 / PENDING |
+| path | `form-fuzz-paths` | 41 | 3 | 37 | 1 | linux 0 / PENDING |
+| identity | `identity-directory-vs-file` | 35 | 8 | 14 | 13 | linux 0 / PENDING |
+| identity | `identity-fd-vs-path` | 32 | 8 | 16 | 8 | linux 0 / PENDING |
+| identity | `identity-hardlink` | 29 | 6 | 16 | 7 | linux 0 / PENDING |
+| identity | `identity-rename` | 34 | 9 | 17 | 8 | linux 0 / PENDING |
+| memory | `memory-owned-status` | 16 | 10 | 5 | 1 | linux 0 / PENDING |
+| memory | `memory-zeroed-pages` | 11 | 10 | 0 | 1 | linux 0 / PENDING |
+| path | `path-case-alias` | 18 | 4 | 8 | 6 | linux 0 / PENDING |
+| path | `path-empty-and-nul` | 15 | 7 | 5 | 3 | linux 0 / PENDING |
+| path | `path-missing` | 9 | 4 | 4 | 1 | linux 0 / PENDING |
+| path | `path-remove-kind-matrix` | 19 | 15 | 1 | 3 | linux 0 / PENDING |
+| path | `path-repeated-separators` | 21 | 7 | 8 | 6 | linux 0 / PENDING |
+| path | `path-reserved-device` | 29 | 5 | 0 | 24 | linux 0 / PENDING |
+| path | `path-stat-shape` | 44 | 6 | 26 | 12 | linux 0 / PENDING |
+| path | `path-stream-suffix` | 20 | 4 | 8 | 8 | linux 0 / PENDING |
+| path | `path-trailing-dot` | 20 | 4 | 8 | 8 | linux 0 / PENDING |
+| process | `process-argv-contract` | 7 | 3 | 3 | 1 | linux 0 / PENDING |
+| process | `process-missing-image` | 4 | 2 | 1 | 1 | linux 0 / PENDING |
+| process | `process-not-an-image` | 8 | 5 | 0 | 3 | linux 0 / PENDING |
 
 ## B. keys that are deliberately not equal across hosts
 
 | zone | case | key | Linux value | Windows value | rule | documented reason |
 | --- | --- | --- | --- | --- | --- | --- |
+| context | `context-env-exact-key` | `mask.total` | `0` | PENDING | free |  |
+| context | `context-self-identity` | `arg0.len` | `85` | PENDING | free | descriptor numbering |
 | context | `context-self-identity` | `arg0.separators` | `8` | PENDING | free | descriptor numbering |
+| context | `context-self-identity` | `mask.total` | `0` | PENDING | free | descriptor numbering |
 | directory | `directory-after-removal` | `after.calls` | `1` | PENDING | free | directory listing aggregate |
 | directory | `directory-after-removal` | `after.dots` | `2` | PENDING | free | directory listing aggregate |
 | directory | `directory-after-removal` | `after.entries` | `4` | PENDING | free | directory listing aggregate |
@@ -59,6 +62,8 @@
 | directory | `directory-after-removal` | `before.kinds` | `32` | PENDING | free | directory listing aggregate |
 | directory | `directory-after-removal` | `before.name_bytes` | `2660` | PENDING | free | directory listing aggregate |
 | directory | `directory-after-removal` | `before.name_length` | `29` | PENDING | free | directory listing aggregate |
+| directory | `directory-after-removal` | `mask.total` | `0` | PENDING | free | directory listing aggregate |
+| directory | `directory-empty` | `mask.total` | `0` | PENDING | free | empty directory; directory listing aggregate |
 | directory | `directory-empty` | `vacant.calls` | `1` | PENDING | free | empty directory; directory listing aggregate |
 | directory | `directory-empty` | `vacant.dots` | `2` | PENDING | free | empty directory; directory listing aggregate |
 | directory | `directory-empty` | `vacant.entries` | `2` | PENDING | free | empty directory; directory listing aggregate |
@@ -72,39 +77,55 @@
 | directory | `directory-listing-aggregate` | `listing.kinds` | `36` | PENDING | free | directory listing aggregate; descriptor numbering; errno mapping |
 | directory | `directory-listing-aggregate` | `listing.name_bytes` | `3680` | PENDING | free | directory listing aggregate; descriptor numbering; errno mapping |
 | directory | `directory-listing-aggregate` | `listing.name_length` | `39` | PENDING | free | directory listing aggregate; descriptor numbering; errno mapping |
+| directory | `directory-listing-aggregate` | `mask.total` | `0` | PENDING | free | directory listing aggregate; descriptor numbering; errno mapping |
 | directory | `directory-listing-aggregate` | `open` | `3` | PENDING | free | directory listing aggregate; descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `close.dir-twice` | `-9` | PENDING | polarity | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `dir` | `5` | PENDING | free | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `dir-on-file` | `-20` | PENDING | polarity | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `file` | `3` | PENDING | free | descriptor numbering; errno mapping |
+| directory | `directory-namespace` | `mask.total` | `0` | PENDING | free | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `offset` | `2` | PENDING | free | descriptor numbering; errno mapping |
 | endian | `endian-real-extent` | `extent.descriptor` | `144` | PENDING | documented set {'linux': [144], 'windows': [0]} | record extent; descriptor record undecodable on Windows |
 | endian | `endian-real-extent` | `extent.value` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
 | endian | `endian-real-extent` | `fstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
 | endian | `endian-real-extent` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
+| endian | `endian-real-extent` | `mask.total` | `0` | PENDING | free | record extent; descriptor record undecodable on Windows |
+| endian | `endian-synthetic-records` | `mask.total` | `0` | PENDING | free |  |
 | endian | `endian-timestamp-shape` | `clock.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `clock.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `clock.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
+| endian | `endian-timestamp-shape` | `mask.total` | `0` | PENDING | free | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
+| endian | `endian-word-roundtrip` | `mask.total` | `0` | PENDING | free |  |
+| file | `file-buffer-window` | `mask.total` | `0` | PENDING | free |  |
 | file | `file-descriptor-lifecycle` | `fd` | `3` | PENDING | free | descriptor numbering; errno mapping |
+| file | `file-descriptor-lifecycle` | `mask.total` | `0` | PENDING | free | descriptor numbering; errno mapping |
 | file | `file-descriptor-lifecycle` | `open.bad-mode` | `-22` | PENDING | polarity | descriptor numbering; errno mapping |
 | file | `file-descriptor-lifecycle` | `reopened` | `3` | PENDING | free | descriptor numbering; errno mapping |
 | file | `file-empty-and-zero` | `empty.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | file | `file-empty-and-zero` | `empty.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | file | `file-empty-and-zero` | `empty.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
+| file | `file-empty-and-zero` | `mask.total` | `0` | PENDING | free | record extent; raw type word; publication policy marker |
 | file | `file-seek-beyond-eof` | `after.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker; errno mapping |
 | file | `file-seek-beyond-eof` | `after.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker; errno mapping |
 | file | `file-seek-beyond-eof` | `after.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker; errno mapping |
+| file | `file-seek-beyond-eof` | `mask.total` | `0` | PENDING | free | record extent; raw type word; publication policy marker; errno mapping |
 | file | `file-seek-beyond-eof` | `read.past` | `-9` | PENDING | polarity | record extent; raw type word; publication policy marker; errno mapping |
 | file | `file-seek-origins` | `bad-whence` | `-22` | PENDING | polarity | errno mapping |
+| file | `file-seek-origins` | `mask.total` | `0` | PENDING | free | errno mapping |
+| file | `file-sequential` | `mask.total` | `0` | PENDING | free |  |
+| file | `file-transfer-cap` | `mask.total` | `0` | PENDING | free | transfer cap |
 | file | `file-transfer-cap` | `read.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
 | file | `file-transfer-cap` | `write.calls` | `1` | PENDING | documented set {'linux': [1], 'windows': [1, 2]} | transfer cap |
 | file | `file-transfer-cap` | `write.single` | `70000` | PENDING | documented set {'linux': [70000], 'windows': [1, 65536]} | transfer cap |
+| file | `file-truncate-cursor` | `mask.total` | `0` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `read.past-eof` | `-9` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncate.negative` | `-22` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncated.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncated.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
 | file | `file-truncate-cursor` | `truncated.raw` | `384` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
+| endian | `form-fuzz-endian` | `mask.total` | `0` | PENDING | free |  |
+| path | `form-fuzz-paths` | `mask.total` | `0` | PENDING | free | errno mapping |
 | identity | `identity-directory-vs-file` | `dir.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [4, 64, 72]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `dir.links` | `2` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `dir.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
@@ -113,6 +134,7 @@
 | identity | `identity-directory-vs-file` | `file.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `file.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `file.raw` | `384` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
+| identity | `identity-directory-vs-file` | `mask.total` | `0` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `open.on-dir` | `3` | PENDING | free | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `open.on-dir.close` | `0` | PENDING | one_sided | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
 | identity | `identity-directory-vs-file` | `open.on-dir.read` | `-21` | PENDING | one_sided | open() on a directory; directory listing aggregate; record extent; raw type word; publication policy marker; errno mapping |
@@ -124,12 +146,15 @@
 | identity | `identity-fd-vs-path` | `lstat.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-fd-vs-path` | `lstat.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-fd-vs-path` | `lstat.raw` | `384` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
+| identity | `identity-fd-vs-path` | `mask.total` | `0` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `a.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `a.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `a.raw` | `420` | PENDING | free | record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `b.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `b.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | identity | `identity-hardlink` | `b.raw` | `420` | PENDING | free | record extent; raw type word; publication policy marker |
+| identity | `identity-hardlink` | `mask.total` | `0` | PENDING | free | record extent; raw type word; publication policy marker |
+| identity | `identity-rename` | `mask.total` | `0` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `moved.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `moved.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `moved.raw` | `384` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
@@ -137,13 +162,19 @@
 | identity | `identity-rename` | `origin.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `origin.raw` | `384` | PENDING | free | errno mapping; record extent; raw type word; publication policy marker |
 | identity | `identity-rename` | `rename.conflict` | `-17` | PENDING | polarity | errno mapping; record extent; raw type word; publication policy marker |
+| memory | `memory-owned-status` | `mask.total` | `0` | PENDING | free |  |
+| memory | `memory-zeroed-pages` | `mask.total` | `0` | PENDING | free |  |
 | path | `path-case-alias` | `alias.invalid` | `-84` | PENDING | one_sided | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-case-alias` | `alias.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-case-alias` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-case-alias` | `base.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-case-alias` | `base.raw` | `384` | PENDING | free | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-case-alias` | `mask.total` | `0` | PENDING | free | case-insensitive alias; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-empty-and-nul` | `lstat.empty` | `-2` | PENDING | polarity | errno mapping |
+| path | `path-empty-and-nul` | `mask.total` | `0` | PENDING | free | errno mapping |
 | path | `path-empty-and-nul` | `mkdir.nul` | `-22` | PENDING | polarity | errno mapping |
+| path | `path-missing` | `mask.total` | `0` | PENDING | free |  |
+| path | `path-remove-kind-matrix` | `mask.total` | `0` | PENDING | free | errno mapping |
 | path | `path-remove-kind-matrix` | `remove.dir-as-file` | `-21` | PENDING | polarity | errno mapping |
 | path | `path-remove-kind-matrix` | `remove.file-as-dir` | `-20` | PENDING | polarity | errno mapping |
 | path | `path-repeated-separators` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
@@ -151,12 +182,14 @@
 | path | `path-repeated-separators` | `base.raw` | `384` | PENDING | free | record extent; publication policy marker; raw type word |
 | path | `path-repeated-separators` | `dotted.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
 | path | `path-repeated-separators` | `escaped.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
+| path | `path-repeated-separators` | `mask.total` | `0` | PENDING | free | record extent; publication policy marker; raw type word |
 | path | `path-reserved-device` | `cleanup` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `cleanup.nul` | `-2` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `close` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `close2` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `create` | `3` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `lstat` | `144` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `mask.total` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `nul.epoch` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `nul.extent` | `144` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-reserved-device` | `nul.identity` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
@@ -185,9 +218,11 @@
 | path | `path-stat-shape` | `lstat.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | path | `path-stat-shape` | `lstat.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
 | path | `path-stat-shape` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
+| path | `path-stat-shape` | `mask.total` | `0` | PENDING | free | record extent; raw type word; publication policy marker |
 | path | `path-stream-suffix` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `base.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `base.raw` | `384` | PENDING | free | alternate data stream; raw type word; publication policy marker; record extent |
+| path | `path-stream-suffix` | `mask.total` | `0` | PENDING | free | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.close` | `0` | PENDING | one_sided | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.create` | `3` | PENDING | polarity | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | alternate data stream; raw type word; publication policy marker; record extent |
@@ -197,8 +232,12 @@
 | path | `path-trailing-dot` | `base.raw` | `384` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-trailing-dot` | `dotted.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-trailing-dot` | `dotted.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `mask.total` | `0` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-trailing-dot` | `spaced.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | path | `path-trailing-dot` | `spaced.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| process | `process-argv-contract` | `mask.total` | `0` | PENDING | free |  |
+| process | `process-missing-image` | `mask.total` | `0` | PENDING | free |  |
+| process | `process-not-an-image` | `mask.total` | `0` | PENDING | free | errno mapping |
 | process | `process-not-an-image` | `run` | `-13` | PENDING | polarity | errno mapping |
 | process | `process-not-an-image` | `run.empty-path` | `-2` | PENDING | polarity | errno mapping |
 

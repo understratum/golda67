@@ -503,7 +503,7 @@ def cmd_linux_gate(args):
     # broken records get their own annotation, so the log stays readable.
     failing = [(key, row) for key, row in sorted(per.items())
                if (row["mask"] not in (0, None)) or row["exit"] != 0 or row["error"] or row["stderr"]]
-    print("R1_LINUX_MASKS " + json.dumps(
+    print("::notice::R1_LINUX_MASKS " + json.dumps(
         {f"{case}/O{tier}": row["mask"] for (case, tier), row in sorted(per.items())}, separators=(",", ":")))
     for (case, tier), row in failing[:24]:
         print(f"::error::R1_LINUX_CASE {case} O{tier} mask={row['mask']} exit={row['exit']} "
@@ -605,6 +605,16 @@ def cmd_native_gate(args):
             receipt["evidence_sha256"][name] = _digest_or_missing(path)
     (EVIDENCE / "native.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("R1 PARITY NATIVE", "PASS" if receipt["passed"] else "FAIL", json.dumps(checks))
+    # A green gate must still state what it tolerated: the registry is a claim about
+    # runtime behaviour, so the measured mask per registered defect is reported whether
+    # or not the leg passed. Without this, a passing run leaves no evidence that the
+    # defects reproduced rather than silently disappeared.
+    print("::notice::R1_PARITY_DEFECT_MASKS " + json.dumps(
+        {name: observed.get(name) for name in sorted(defects)}, separators=(",", ":")))
+    if receipt["passed"]:
+        for name in sorted(defects):
+            print(f"::notice::R1_PARITY_KNOWN_DEFECT {name} mask={observed.get(name)}: "
+                  "registered defect reproduced on this host; owner and handoff in the parity model")
     if not receipt["passed"]:
         # One annotation per broken case: the Actions log host is not always
         # reachable from a review sandbox, but the annotations API is.
