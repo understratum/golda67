@@ -115,3 +115,100 @@ fn r2_scale_contour_gates_fire_on_fake_compilers() {
     }
     assert!(out.contains("mismatches=0"), "contour gate self-test mismatch:\n{out}");
 }
+/// The published record contract, exercised end to end on a stand-in compiler.
+///
+/// Why this test exists: the contour's numbers are the deliverable, and they leave the repo as
+/// annotation records and a markdown report. On CI, Actions logs and artifacts are not readable
+/// from every environment, so the *only* thing that can be relied on is that the record names
+/// (`R2_SCALE_GROWTH_FIT`, `R2_SCALE_WALL`, ...) and their fields are actually emitted. A patch to
+/// the tool that silently dropped one of them would otherwise stay invisible until someone noticed
+/// a missing number in a report. The stand-in compiler's thresholds (build accepts <= 128 objects,
+/// check accepts <= 64) are the only numbers asserted here, and they are properties of the fake,
+/// not measurements of the real compiler, so this test publishes nothing about B0.
+#[test]
+fn r2_scale_records_publish_located_walls_and_growth_fits() {
+    if !cfg!(unix) {
+        eprintln!("skip: the stand-in compiler is a POSIX shell script");
+        return;
+    }
+    let contour = script("r2_scale_contour.py");
+    let root = std::env::temp_dir().join(format!("golda-r2-records-{}", std::process::id()));
+    let release = root.join("release");
+    std::fs::create_dir_all(&release).expect("temp dir");
+    let exe = release.join("golda");
+    // Same argument contract as the harness's own FAKE: find the .gld path, count objects.
+    std::fs::write(
+        &exe,
+        "#!/bin/sh\nsrc=\"\"\nfor a in \"$@\"; do case \"$a\" in *.gld) src=\"$a\";; esac; done\n\
+         objects=$(grep -c \"black_box(\" \"$src\" 2>/dev/null || echo 0)\n\
+         case \"$1\" in\n\
+           build) if [ \"$objects\" -gt 128 ]; then \\\n\
+                     echo \"error[E0901]: resource lifetime in \\`ladder\\`: memory-place budget exceeded\" >&2; exit 1; fi ;;\n\
+           check) if [ \"$objects\" -gt 64 ]; then \\\n\
+                     echo \"error[E0901]: resource lifetime in \\`ladder\\`: memory-place budget exceeded\" >&2; exit 1; fi ;;\n\
+         esac\n\
+         python3 -c \"import sys; b=bytearray(int(sys.argv[1])*256); print(len(b))\" \"$objects\" >/dev/null\n\
+         exit 0\n",
+    )
+    .expect("stand-in compiler");
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod");
+
+    let out_dir = root.join("out");
+    let (code, text) = run(&[
+        &contour,
+        "--no-build",
+        "--target-dir",
+        root.to_str().unwrap(),
+        "--rungs",
+        "127,200",
+        "--sub-rungs",
+        "16,64",
+        "--shapes",
+        "dense,spread,tree",
+        "--verbs",
+        "build,check",
+        "--repeats",
+        "1",
+        "--budget",
+        "30",
+        "--probes",
+        "5",
+        "--bisect-hi",
+        "512",
+        "--annotate",
+        "--output",
+        out_dir.to_str().unwrap(),
+    ]);
+    let cleanup = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 0, "the contour run itself failed:\n{text}");
+    assert!(cleanup.is_ok(), "temp dir left behind: {root:?}");
+
+    for needle in [
+        "R2_SCALE_CONTOUR PASS",
+        "R2_SCALE_CELL rung=127 shape=tree verb=build profile=release objects=127 rc=0",
+        "R2_SCALE_CELL rung=200 shape=spread verb=check profile=release objects=200 rc=1",
+        "R2_SCALE_GROWTH_FIT ",
+        "\"accepted_rungs\"",
+        "\"kib_per_object_fit\"",
+        "\"ms_per_object_fit\"",
+        "\"refused_at_objects\"",
+        "R2_SCALE_WALL verb=build profile=release accepted_objects=128 refused_objects=",
+        "R2_SCALE_WALL verb=check profile=release accepted_objects=64 refused_objects=",
+        "::notice::R2_SCALE_SUMMARY",
+        "::notice::R2_SCALE_CELLS_tree",
+    ] {
+        assert!(text.contains(needle), "record contract broken, {needle:?} missing:\n{text}");
+    }
+    let notices = text.lines().filter(|l| l.starts_with("::notice::")).count();
+    assert!(notices > 0 && notices <= 8, "annotation groups must stay under the per-step cap: {notices}");
+
+    let report = std::fs::read_to_string(out_dir.join("contour.md")).expect("contour.md must always be written");
+    for heading in ["Located walls", "Growth of the accepted region", "### Method"] {
+        assert!(report.contains(heading), "report lost {heading:?}:\n{report}");
+    }
+    assert!(
+        report.contains("least squares over every completed rung"),
+        "the report must say which estimator produced a slope:\n{report}"
+    );
+}

@@ -199,6 +199,33 @@ def locate(exe: Path, verb: str, profile: str, budget: float, env: dict, domain:
 
 
 # ------------------------------------------------------------------ aggregation
+def fit_slope(points):
+    """Least-squares slope of y against object count, with the scatter made visible.
+
+    The first published version took a two-endpoint ratio. On CI at repeats=1 that gave -4.5 KiB per
+    object for the accepted dense region, which is physically impossible: the ~22 MiB RSS floor of a
+    short compiler run scatters by more than 32 objects of real growth. Fitting every completed rung
+    and publishing max_abs_residual next to the slope lets a reader check whether the slope exceeds
+    the noise instead of having to trust it.
+    """
+    n = len(points)
+    if n < 2:
+        return None
+    sx = sum(x for x, _ in points)
+    sy = sum(y for _, y in points)
+    sxx = sum(x * x for x, _ in points)
+    sxy = sum(x * y for x, y in points)
+    denom = n * sxx - sx * sx
+    if denom == 0:
+        return None
+    slope = (n * sxy - sx * sy) / denom
+    intercept = (sy - slope * sx) / n
+    resid = [y - (slope * x + intercept) for x, y in points]
+    sst = sum((y - sy / n) ** 2 for _, y in points)
+    r2 = 1.0 - sum(r * r for r in resid) / sst if sst else 1.0
+    return dict(n=n, slope=slope, r2=r2, max_abs_residual=max(abs(r) for r in resid))
+
+
 def summarize(table: list[dict], domains: list[int]) -> dict:
     domain = max(domains) if domains else 0
     by: dict[tuple, list[dict]] = {}
@@ -249,13 +276,34 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
                     continue
                 small, big = rows[0], rows[-1]
                 d_obj = max(1, big["objects"] - small["objects"])
-                per_object[f"{shape}-{verb}-{profile}"] = dict(
+                ms_fit = fit_slope([(e["objects"], e["wall_ms"]) for e in rows])
+                rss_fit = fit_slope([(e["objects"], float(e["peak_kib"])) for e in rows])
+                entry = dict(
                     from_rung=small["rung"], to_rung=big["rung"],
                     from_objects=small["objects"], to_objects=big["objects"],
+                    accepted_rungs=len(rows),
                     ms_per_1k_objects=round((big["wall_ms"] - small["wall_ms"]) * 1000 / d_obj, 1),
                     kib_per_object=round((big["peak_kib"] - small["peak_kib"]) / d_obj, 3),
                     wall_ratio=round(big["wall_ms"] / small["wall_ms"], 2) if small["wall_ms"] else None,
                     rss_ratio=round(big["peak_kib"] / small["peak_kib"], 2) if small["peak_kib"] else None)
+                if ms_fit:
+                    entry["ms_per_object_fit"] = round(ms_fit["slope"], 4)
+                    entry["ms_fit_r2"] = round(ms_fit["r2"], 3)
+                    entry["ms_fit_max_resid_ms"] = round(ms_fit["max_abs_residual"], 1)
+                if rss_fit:
+                    entry["kib_per_object_fit"] = round(rss_fit["slope"], 4)
+                    entry["rss_fit_r2"] = round(rss_fit["r2"], 3)
+                    entry["rss_fit_max_resid_kib"] = round(rss_fit["max_abs_residual"], 1)
+                # The cost of refusal belongs next to the growth of acceptance: "exhaustion is a
+                # diagnosed error, not a proof" means the reader must see what a rejected rung paid.
+                refusals = [d for d in diagnosed if d["shape"] == shape and d["verb"] == verb
+                            and d["profile"] == profile]
+                if refusals:
+                    worst = max(refusals, key=lambda d: d["objects"])
+                    entry["refused_at_objects"] = worst["objects"]
+                    entry["refused_wall_ms"] = worst["wall_ms"]
+                    entry["refused_peak_kib"] = worst["peak_kib"]
+                per_object[f"{shape}-{verb}-{profile}"] = entry
     return dict(mask_domain=domain, mask_domains=domains, ladder=[e for e in ladder if not e.get("probe")],
                 flaky=flaky, diagnosed=diagnosed,
                 dense_accepted=rungs("dense", "build", "release", lambda o: o == "0"),
@@ -332,12 +380,23 @@ def markdown(summary: dict, table: list[dict], head: str, budget: float, repeats
     if summary["flaky"]:
         lines += ["Flaky cells, outcome differs across repeats and therefore not averaged: "
                   + "; ".join(summary["flaky"]), ""]
-    lines += ["Growth per object, measured over rungs the compiler completed (a rejected cell paid "
-              "only for diagnosis, so it is listed separately below):", ""]
+    lines += ["Growth of the accepted region, per series. `fit` is least squares over every completed "
+              "rung and is the number to use; the two-endpoint ratio is kept only for comparison with "
+              "the first published run. Where the fit's max residual is comparable to its slope the "
+              "region is too small, or repeats too few, to support a slope claim at all - that is a "
+              "measurement result, not a defect.", ""]
     for key, v in sorted(summary["per_object"].items()):
-        lines.append(f"- `{key}`: {v['ms_per_1k_objects']} ms/1k objects, {v['kib_per_object']} KiB/object, "
-                     f"wall x{v['wall_ratio']}, rss x{v['rss_ratio']} "
-                     f"({v['from_objects']} -> {v['to_objects']} objects)")
+        lines.append(f"- `{key}`: {v['accepted_rungs']} accepted rungs "
+                     f"({v['from_objects']} -> {v['to_objects']} objects), "
+                     f"fit {v.get('ms_per_object_fit')} ms/object (r2 {v.get('ms_fit_r2')}, "
+                     f"max resid {v.get('ms_fit_max_resid_ms')} ms), "
+                     f"{v.get('kib_per_object_fit')} KiB/object (r2 {v.get('rss_fit_r2')}, "
+                     f"max resid {v.get('rss_fit_max_resid_kib')} KiB); "
+                     f"endpoint {v['ms_per_1k_objects']} ms/1k objects, {v['kib_per_object']} KiB/object, "
+                     f"wall x{v['wall_ratio']}, rss x{v['rss_ratio']}"
+                     + (f"; refused at {v['refused_at_objects']} objects costing "
+                        f"{v['refused_wall_ms']} ms / {v['refused_peak_kib']} KiB"
+                        if "refused_at_objects" in v else ""))
     if not summary["per_object"]:
         lines.append("- no shape/verb pair has two completed rungs, so no slope can be published yet")
     if summary["diagnosed"]:
@@ -364,7 +423,7 @@ def markdown(summary: dict, table: list[dict], head: str, budget: float, repeats
                   spread_accepted=summary["spread_accepted"], spread_diagnosed=summary["spread_diagnosed"],
                   mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
                   gate_failures=len(failures)), sort_keys=True),
-              "R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True)]
+              "R2_SCALE_GROWTH_FIT " + json.dumps(summary["per_object"], sort_keys=True)]
     for f in failures:
         lines.append("R2_SCALE_GATE_FAIL " + f)
     lines.append("R2_SCALE_CONTOUR " + ("FAIL" if failures else "PASS"))
@@ -473,6 +532,9 @@ def main() -> int:
     ap.add_argument("--annotate-limit", type=int, default=8,
                     help="max ::notice:: groups (GitHub records at most 10 annotations per step)")
     ap.add_argument("--no-build", action="store_true", help="require prebuilt target/<profile>/golda")
+    ap.add_argument("--target-dir", default=str(ROOT / "target"),
+                    help="where <profile>/golda is looked up; overridable so a test can point the "
+                         "contour at a stand-in compiler without touching the real target dir")
     ap.add_argument("--probes", type=int, default=14, help="bisection probes per verb/profile to locate the wall")
     ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
     ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
@@ -504,7 +566,7 @@ def main() -> int:
 
     exes = {}
     for profile in profiles:
-        exe = ROOT / "target" / profile / "golda"
+        exe = Path(args.target_dir) / profile / "golda"
         if not exe.exists():
             if args.no_build:
                 print(f"MISSING_BINARY {exe}", file=sys.stderr)
@@ -571,7 +633,7 @@ def main() -> int:
                 for w in summary.get("walls", [])],
         gate_failures=len(failures)), sort_keys=True))
     print("R2_SCALE_WALLS " + json.dumps(summary.get("walls", []), sort_keys=True))
-    print("R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True))
+    print("R2_SCALE_GROWTH_FIT " + json.dumps(summary["per_object"], sort_keys=True))
     print(f"R2_SCALE_RECEIPTS {out / 'contour.json'} rows={len(table)}")
 
     body = markdown(summary, table, head, args.budget, args.repeats, inventory, failures)
@@ -606,7 +668,7 @@ def main() -> int:
                            and e["outcome"] == "0" and e["verb"] == "build"],
             mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
             gate_failures=len(failures)), sort_keys=True),
-            "R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True)]
+            "R2_SCALE_GROWTH_FIT " + json.dumps(summary["per_object"], sort_keys=True)]
             + [f"R2_SCALE_WALL verb={w['verb']} profile={w['profile']} accepted_objects={w['accepted_objects']} "
                f"refused_objects={w['rejected_objects']} probes={w['probes']} "
                f"silent_beyond_domain={w['silent']} said={w['last_message'][:120] or '-'}"
