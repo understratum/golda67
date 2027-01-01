@@ -185,6 +185,7 @@ refused) и **slope** (рост на объект по *завершённым* 
 | [53189548754](https://github.com/understratum/golda67/actions/runs/53189548754) | `3eb70fe` | 1 | dense-стена (spread/tree тогда ещё E0012, §7) |
 | [53190849919](https://github.com/understratum/golda67/actions/runs/53190849919) | `cf2f3ba` | 1 | первый прогон spread/tree после исправления генератора |
 | [53191916113](https://github.com/understratum/golda67/actions/runs/53191916113) | `4a62334` | **2** | медианы, которыми следует пользоваться; сравнение стабильности |
+| [53202941001](https://github.com/understratum/golda67/actions/runs/53202941001) | `7cd012d` | **2** | финальный head, уже после merge'а `#283`: стена воспроизвелась |
 
 Цифры читаются из annotations-API этих check-runs: группы `R2_SCALE_SUMMARY` (verdict + located
 walls + оценка роста) и `R2_SCALE_CELLS_dense|spread|tree`. Артефакты и логи Actions из песочницы
@@ -205,6 +206,10 @@ walls + оценка роста) и `R2_SCALE_CELLS_dense|spread|tree`. Арте
 | --- | --- | --- | --- |
 | `build -O2` | **63** | **64** | ``error[E0901]: resource lifetime in `ladder`: memory-place budget exceeded (127 local/temp objects)` `` |
 | `check` | **63** | **64** | та же E0901 (127 local/temp objects) |
+
+Три независимых run'а (53189548754, 53191916113, 53202941001) дают одну и ту же границу 63/64 с 12
+пробами, один и тот же набор принятых control-rung'ей (8, 16, 24, 32, 40, 48, 56, 60, 62, 63) и
+`gate_failures=0` — т.е. локализация стены воспроизводима, а не является артефактом прогона.
 
 `silent_beyond_domain=False`, `gate_failures=0`, `flaky=0`: ни один rung выше домена слова не был
 принят молча — **молчаливого wrap'а place-маски в B0 не наблюдалось** на этой лестнице. Число
