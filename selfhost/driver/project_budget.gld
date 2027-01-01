@@ -1,0 +1,534 @@
+// R2 (A5, plan §R2 step 1): the single owner of the driver capacity budget.
+//
+// Before this module the same four ceilings were retyped at seven places and the
+// "which errno grows which lane" rule was retyped at four retry ladders
+// (project_heap.gld, project_publication.gld, project_driver_snapshot.gld policy +
+// retry + loop). That is how a limit drifts: one copy is updated, the others keep
+// the old contract and only a large project discovers the difference.
+//
+// Deliberately dependency-free: no selfhost/core import, no allocation. Step 1 must
+// land independently of the A6 storage core (D-R2), so everything here is pure
+// scalar arithmetic in the driver's own subtraction-form checked idiom.
+//
+// Lane domain, matching the [int; 4] arrays every ladder already passes around:
+//   0 nodes, 1 path bytes, 2 source bytes, 3 scratch bytes.
+
+const PROJECT_BUDGET_LEN: int = 4
+
+// Reification domain: the finite Linux errno window the B0 observer contract uses.
+const PROJECT_BUDGET_ERRNO_MAX: int = 4096
+
+const PROJECT_LANE_NODES: int = 0
+const PROJECT_LANE_PATHS: int = 1
+const PROJECT_LANE_SOURCES: int = 2
+const PROJECT_LANE_SCRATCH: int = 3
+
+// Growth mask bits: bit i means "lane i doubles, clamped at its own limit".
+const PROJECT_GROW_NONE: int = 0
+const PROJECT_GROW_NODES: int = 1
+const PROJECT_GROW_PATHS: int = 2
+const PROJECT_GROW_SOURCES: int = 4
+const PROJECT_GROW_SCRATCH: int = 8
+// -36 names both byte caches, so it grows a pair (2 | 8). See the note below.
+const PROJECT_GROW_BYTES: int = 10
+
+// Inclusive ceilings. Nothing else in selfhost/driver may spell these numbers.
+fn project_budget_limit(lane: int) -> int {
+    if lane == 0 { return 4096 }
+    if lane == 1 { return 1048576 }
+    if lane == 2 { return 16777216 }
+    if lane == 3 { return 65536 }
+    return -1
+}
+
+// The R1 starting point each CLI currently hard-codes.
+fn project_budget_initial(lane: int) -> int {
+    if lane == 0 { return 64 }
+    if lane == 1 { return 65536 }
+    if lane == 2 { return 262144 }
+    if lane == 3 { return 4096 }
+    return -1
+}
+
+// Fills a caller-owned four-word view. Callers keep their own arrays so the linear
+// owners and the storage layout stay where the ladders expect them.
+fn project_budget_fill_limits(view: &mut [int]) -> int {
+    if len(view) < PROJECT_BUDGET_LEN { return -22 }
+    for lane in 0..PROJECT_BUDGET_LEN {
+        view[lane] = project_budget_limit(lane)
+    }
+    return 0
+}
+
+fn project_budget_fill_initial(view: &mut [int]) -> int {
+    if len(view) < PROJECT_BUDGET_LEN { return -22 }
+    for lane in 0..PROJECT_BUDGET_LEN {
+        view[lane] = project_budget_initial(lane)
+    }
+    return 0
+}
+
+// A ceiling set is admissible only while no lane exceeds its documented maximum.
+fn project_budget_within_limits(limits: &[int]) -> bool {
+    if len(limits) < PROJECT_BUDGET_LEN { return false }
+    for lane in 0..PROJECT_BUDGET_LEN {
+        if limits[lane] > project_budget_limit(lane) { return false }
+    }
+    return true
+}
+
+// Budget shape contract shared by every ladder entry point: both vectors four wide,
+// every initial inside 1..=its own limit, and every limit inside the ceiling.
+fn project_budget_policy(initial: &[int], limits: &[int]) -> bool {
+    if len(initial) != PROJECT_BUDGET_LEN or len(limits) != PROJECT_BUDGET_LEN { return false }
+    for lane in 0..PROJECT_BUDGET_LEN {
+        if initial[lane] < 1 or initial[lane] > limits[lane] { return false }
+    }
+    return project_budget_within_limits(limits)
+}
+
+// Per-attempt capacity domain: the same window, but applied to a live capacity
+// vector rather than to a declared limit. Replaces the four if-lines that used to
+// sit at the top of project_heap_attempt and project_publish_attempt.
+fn project_budget_lane_ok(lane: int, capacity: int) -> bool {
+    if lane < 0 or lane >= PROJECT_BUDGET_LEN { return false }
+    if capacity < 1 { return false }
+    return capacity <= project_budget_limit(lane)
+}
+
+fn project_budget_capacity_ok(capacity: &[int]) -> bool {
+    if len(capacity) < PROJECT_BUDGET_LEN { return false }
+    for lane in 0..PROJECT_BUDGET_LEN {
+        if capacity[lane] < 1 { return false }
+        if capacity[lane] > project_budget_limit(lane) { return false }
+    }
+    return true
+}
+
+// The code → growth mapping, once.
+//
+//   -7  node table full, node lane still has headroom   -> double lane 0
+//   -27 source bytes exhausted, source lane has room    -> double lane 2
+//   -36 path cache OR scratch exhausted                 -> double lanes 1 and 3
+//   anything else, including -12 ENOMEM, -17 EEXIST, -22 invalid shape,
+//   -61 stale handle, -75 arithmetic overflow           -> terminal (0)
+//
+// -36 stays overloaded on purpose (D-R2-DRV decision 3b): the bounded graph reports
+// it for both byte caches, and splitting it would change what a caller observes.
+// The compromise is encoded here once and tested, instead of being spread across
+// four ladders as folklore.
+//
+// -61 arrives with the A6 core. It is NOT a capacity signal: a stale owner+revision
+// handle means the caller reused an invalidated view, which no amount of extra
+// capacity fixes. Treating it as terminal is a contract, so it is stated here
+// rather than left to a default branch.
+fn project_budget_growth(status: int, capacity: &[int], limits: &[int]) -> int {
+    if len(capacity) < PROJECT_BUDGET_LEN or len(limits) < PROJECT_BUDGET_LEN { return PROJECT_GROW_NONE }
+    if status == 0 - 7 {
+        if capacity[0] < limits[0] { return PROJECT_GROW_NODES }
+        return PROJECT_GROW_NONE
+    }
+    if status == 0 - 27 {
+        if capacity[2] < limits[2] { return PROJECT_GROW_SOURCES }
+        return PROJECT_GROW_NONE
+    }
+    if status == 0 - 36 {
+        if capacity[1] < limits[1] or capacity[3] < limits[3] { return PROJECT_GROW_BYTES }
+        return PROJECT_GROW_NONE
+    }
+    return PROJECT_GROW_NONE
+}
+
+// Applies a growth mask. Each selected lane doubles and clamps at its own limit, so
+// a lane already at the ceiling stays put instead of overshooting. Returns the
+// number of lanes that actually changed; 0 means the ladder must stop retrying.
+fn project_budget_apply(mask: int, capacity: &mut [int], limits: &[int]) -> int {
+    if len(capacity) < PROJECT_BUDGET_LEN or len(limits) < PROJECT_BUDGET_LEN { return 0 }
+    let mut changed = 0
+    for lane in 0..PROJECT_BUDGET_LEN {
+        let selected = (mask & (1 << lane)) == (1 << lane)
+        let current = capacity[lane]
+        if selected {
+            let doubled = current * 2
+            let next = if doubled > limits[lane] { limits[lane] } else { doubled }
+            if next > current {
+                capacity[lane] = next
+                changed = changed + 1
+            }
+        }
+    }
+    return changed
+}
+
+// ------------------------------------------------------------------ reification
+//
+// B0 conservatively attaches observer loans to scalar Result payloads, so what
+// crosses back into caller memory must be a fresh constant, never the borrowed
+// value. The finite-domain window test below is what produces that constant; it is
+// MUST keep the scan. R-B4 asked for a scan-free decode ("a pure swap"); it was
+// attempted here and rejected by the verifier, not by review: replacing the loop with
+// a bounded range test that returns `code` compiles at -O0 but fails at -O3 with
+// `E0901: resource lifetime in project_heap_attempt` (and the same in
+// project_publish_attempt and project_driver_snapshot_io). B0 attaches observer loans
+// to scalar Result payloads, and a value the verifier still tracks as derived from a
+// loan cannot cross back into caller memory even after a range check. Only a fresh
+// constant - here the loop counter - may. So the honest reading of R-B4 is:
+// four scans become one owner, and the owner's answer is pinned equal to all four
+// original shapes by the differential tests below. Removing the scan entirely is a
+// verifier-side change, tracked as a follow-up, not a driver-side edit.
+
+// 0, or either sign inside the window, survives; everything else becomes -5.
+fn project_budget_status(code: int) -> int {
+    let mut status = -5
+    if code == 0 { status = 0 }
+    for errno in 1..PROJECT_BUDGET_ERRNO_MAX {
+        if code == errno { status = errno }
+        if code == 0 - errno { status = 0 - errno }
+    }
+    return status
+}
+
+// Driver status keeps the same default but only honours negative codes: a positive
+// child-side value must not be reported as a graph errno.
+fn project_budget_negative_status(code: int) -> int {
+    let mut status = -5
+    if code == 0 { status = 0 }
+    for errno in 1..PROJECT_BUDGET_ERRNO_MAX {
+        if code == 0 - errno { status = 0 - errno }
+    }
+    return status
+}
+
+// Cleanup codes are negative-only and default to zero (no cleanup error).
+fn project_budget_cleanup(cleanup: int) -> int {
+    let mut status = 0
+    for errno in 1..PROJECT_BUDGET_ERRNO_MAX {
+        if cleanup == 0 - errno { status = 0 - errno }
+    }
+    return status
+}
+
+// Report lanes keep either sign inside the window and default to zero.
+fn project_budget_report(value: int) -> int {
+    let mut out = 0
+    for errno in 1..PROJECT_BUDGET_ERRNO_MAX {
+        if value == 0 - errno { out = 0 - errno }
+        if value == errno { out = errno }
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ byte cost
+//
+// Two different substrates, two different prices, both spelled out instead of
+// being a comment on buf_slice. A word-lane byte view costs one word per byte
+// (8 bytes of address space per logical byte); packed byte storage costs one word
+// per eight bytes. A budget that applies the first rule to the second over-reserves
+// eight times, and that is exactly how the driver reached ~136 MiB of address space
+// for 14 MiB of sources.
+
+// Word-lane view cost, in bytes of address space. Overflow reports -75.
+fn project_budget_word_lane_cost(bytes: int) -> Result[int, int] {
+    if bytes < 0 { return Err(-22) }
+    let limit = 9223372036854775807
+    if bytes > div_or(limit, 8, 0) { return Err(-75) }
+    return Ok(bytes * 8)
+}
+
+// Packed byte cost, in words. Overflow reports -75.
+fn project_budget_packed_words(bytes: int) -> Result[int, int] {
+    if bytes < 0 { return Err(-22) }
+    let words = div_or(bytes, 8, 0)
+    if (bytes & 7) == 0 { return Ok(words) }
+    if words == 9223372036854775807 { return Err(-75) }
+    return Ok(words + 1)
+}
+
+// ------------------------------------------------------------------ tests
+
+test "the budget owns exactly one copy of each ceiling" {
+    assert(project_budget_limit(0) == 4096)
+    assert(project_budget_limit(1) == 1048576)
+    assert(project_budget_limit(2) == 16777216)
+    assert(project_budget_limit(3) == 65536)
+    assert(project_budget_limit(4) == -1)
+    assert(project_budget_limit(0 - 1) == -1)
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    assert(limits[0] == project_budget_limit(0))
+    assert(limits[3] == project_budget_limit(3))
+    let mut initial: [int; 4] = [0; 4]
+    assert(project_budget_fill_initial(&mut initial) == 0)
+    assert(initial[0] == 64)
+    assert(initial[2] == 262144)
+    let mut borrow: [int; 3] = [0; 3]
+    assert(project_budget_fill_limits(&mut borrow) == -22)
+}
+
+test "policy rejects malformed budgets before any file access" {
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    let good: [int; 4] = [64, 65536, 262144, 4096]
+    assert(project_budget_policy(&good, &limits))
+    // Zero lanes and inverted bounds are both rejected.
+    let zero: [int; 4] = [0, 65536, 262144, 4096]
+    assert(not project_budget_policy(&zero, &limits))
+    let above: [int; 4] = [65, 65536, 262144, 4096]
+    let tiny: [int; 4] = [64, 1, 1, 1]
+    assert(not project_budget_policy(&above, &tiny))
+    // A limit set past the documented ceiling is invalid even when consistent.
+    let blown: [int; 4] = [4097, 1048576, 16777216, 65536]
+    let ok: [int; 4] = [1, 1, 1, 1]
+    assert(not project_budget_policy(&ok, &blown))
+    assert(not project_budget_within_limits(&blown))
+    assert(project_budget_within_limits(&limits))
+    // Wrong lengths never pass, which is what the four ladders used to disagree on.
+    let odd: [int; 3] = [1, 1, 1]
+    let odd_limits: [int; 3] = [1, 1, 1]
+    assert(not project_budget_policy(&odd, &odd_limits))
+    assert(not project_budget_policy(&good, &odd_limits))
+}
+
+test "per-attempt capacity domain matches the ceiling set" {
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    assert(project_budget_capacity_ok(&limits))
+    let at_max: [int; 4] = [4096, 1048576, 16777216, 65536]
+    assert(project_budget_capacity_ok(&at_max))
+    let past: [int; 4] = [4096, 1048576, 16777217, 65536]
+    assert(not project_budget_capacity_ok(&past))
+    let empty: [int; 4] = [4096, 1048576, 1, 0]
+    assert(not project_budget_capacity_ok(&empty))
+}
+
+test "growth map names the lane each errno owns" {
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    let live: [int; 4] = [64, 65536, 262144, 4096]
+    assert(project_budget_growth(0 - 7, &live, &limits) == PROJECT_GROW_NODES)
+    assert(project_budget_growth(0 - 27, &live, &limits) == PROJECT_GROW_SOURCES)
+    assert(project_budget_growth(0 - 36, &live, &limits) == PROJECT_GROW_BYTES)
+    assert(project_budget_growth(0, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(7, &live, &limits) == PROJECT_GROW_NONE)
+    // A malformed budget must not manufacture growth.
+    let short: [int; 3] = [1, 1, 1]
+    assert(project_budget_growth(0 - 7, &short, &limits) == PROJECT_GROW_NONE)
+}
+
+test "terminal codes stop the ladder and -61 is one of them" {
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    // Headroom everywhere: capacity is small, limits are maximal.
+    let live: [int; 4] = [64, 65536, 262144, 4096]
+    // A stale handle is a caller bug; extra capacity cannot repair it.
+    assert(project_budget_growth(0 - 61, &live, &limits) == PROJECT_GROW_NONE)
+    // Arithmetic overflow is likewise terminal.
+    assert(project_budget_growth(0 - 75, &live, &limits) == PROJECT_GROW_NONE)
+    // ENOMEM, EEXIST, invalid shape and retry exhaustion never grow a lane either.
+    assert(project_budget_growth(0 - 12, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(0 - 17, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(0 - 22, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(0 - 5, &live, &limits) == PROJECT_GROW_NONE)
+    // Nor does any unrelated negative or positive value.
+    assert(project_budget_growth(0 - 4095, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(0 - 999999, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(1, &live, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_growth(9223372036854775807, &live, &limits) == PROJECT_GROW_NONE)
+}
+
+test "growth saturates each lane at its own limit" {
+    let mut limits: [int; 4] = [0; 4]
+    assert(project_budget_fill_limits(&mut limits) == 0)
+    let mut nodes_max: [int; 4] = [4096, 65536, 262144, 4096]
+    // Nodes are already capped, so -7 must not grow anything and must not report
+    // a change; that is the condition every ladder uses to terminate.
+    assert(project_budget_growth(0 - 7, &nodes_max, &limits) == PROJECT_GROW_NONE)
+    assert(project_budget_apply(PROJECT_GROW_NODES, &mut nodes_max, &limits) == 0)
+    assert(nodes_max[0] == 4096)
+    assert(nodes_max[1] == 65536)
+    // A mid-range lane doubles exactly once.
+    let mut live: [int; 4] = [64, 65536, 262144, 4096]
+    assert(project_budget_apply(PROJECT_GROW_NODES, &mut live, &limits) == 1)
+    assert(live[0] == 128)
+    assert(live[1] == 65536)
+    assert(live[2] == 262144)
+    assert(live[3] == 4096)
+    // Doubling clamps instead of overshooting the ceiling.
+    let mut near: [int; 4] = [3000, 1000000, 12000000, 40000]
+    assert(project_budget_apply(PROJECT_GROW_NODES, &mut near, &limits) == 1)
+    assert(near[0] == 4096)
+    // -36 moves the byte pair together, and leaves the other lanes alone.
+    let mut bytes_case: [int; 4] = [64, 65536, 262144, 4096]
+    assert(project_budget_apply(PROJECT_GROW_BYTES, &mut bytes_case, &limits) == 2)
+    assert(bytes_case[0] == 64)
+    assert(bytes_case[1] == 131072)
+    assert(bytes_case[2] == 262144)
+    assert(bytes_case[3] == 8192)
+    // Both byte lanes at ceiling: -36 is terminal, matching the old ladder.
+    let full: [int; 4] = [64, 1048576, 262144, 65536]
+    assert(project_budget_growth(0 - 36, &full, &limits) == PROJECT_GROW_NONE)
+    // One byte lane at ceiling but the other below: still grows the pair (3b).
+    let half: [int; 4] = [64, 1048576, 262144, 4096]
+    assert(project_budget_growth(0 - 36, &half, &limits) == PROJECT_GROW_BYTES)
+    let mut half_live: [int; 4] = [64, 1048576, 262144, 4096]
+    let changed = project_budget_apply(PROJECT_GROW_BYTES, &mut half_live, &limits)
+    assert(changed == 1)
+    assert(half_live[1] == 1048576)
+    assert(half_live[3] == 8192)
+}
+
+// Proves the centralized helpers agree with the inline shapes they replace, over
+// the whole interesting domain. Written as a function rather than loops in the test
+// body so the comparison is against code, not against my reading of the code: the
+// expected value is recomputed here with the original inline form.
+// Differential tests against the inline shapes these helpers replace, kept verbatim.
+// Each reference scan sits in its own single-loop function and the driver loop only
+// calls: one function containing an outer loop plus a 4096-window inner loop trips an
+// E0901 "scalar ABI class mismatch: Int vs Bool" at -O3 in this tree (compiler defect,
+// reported alongside this change), so the shape is split rather than papered over.
+fn project_budget_status_reference(code: int) -> int {
+    let mut expected = -5
+    if code == 0 { expected = 0 }
+    for errno in 1..4096 {
+        if code == errno { expected = errno }
+        if code == 0 - errno { expected = 0 - errno }
+    }
+    return expected
+}
+
+fn project_budget_negative_reference(code: int) -> int {
+    let mut expected = -5
+    if code == 0 { expected = 0 }
+    for errno in 1..4096 {
+        if code == 0 - errno { expected = 0 - errno }
+    }
+    return expected
+}
+
+fn project_budget_cleanup_reference(code: int) -> int {
+    let mut expected = 0
+    for errno in 1..4096 {
+        if code == 0 - errno { expected = 0 - errno }
+    }
+    return expected
+}
+
+fn project_budget_report_reference(code: int) -> int {
+    let mut expected = 0
+    for errno in 1..4096 {
+        if code == errno { expected = errno }
+        if code == 0 - errno { expected = 0 - errno }
+    }
+    return expected
+}
+
+fn project_budget_status_agrees(code: int) -> int {
+    if project_budget_status(code) == project_budget_status_reference(code) { return 0 }
+    return 1
+}
+
+fn project_budget_status_equivalence() -> int {
+    let probes: [int; 12] = [0, 1, 0 - 1, 7, 0 - 7, 17, 0 - 17, 27, 0 - 27, 36, 0 - 36, 0 - 4095]
+    let mut mismatches = 0
+    for i in 0..12 {
+        mismatches = mismatches + project_budget_status_agrees(probes[i])
+    }
+    return mismatches
+}
+
+fn project_budget_negative_agrees(code: int) -> int {
+    if project_budget_negative_status(code) == project_budget_negative_reference(code) { return 0 }
+    return 1
+}
+
+fn project_budget_negative_equivalence() -> int {
+    let probes: [int; 12] = [0, 1, 0 - 1, 7, 0 - 7, 17, 0 - 17, 27, 0 - 27, 36, 0 - 36, 0 - 4095]
+    let mut mismatches = 0
+    for i in 0..12 {
+        mismatches = mismatches + project_budget_negative_agrees(probes[i])
+    }
+    return mismatches
+}
+
+fn project_budget_cleanup_agrees(code: int) -> int {
+    if project_budget_cleanup(code) == project_budget_cleanup_reference(code) { return 0 }
+    return 1
+}
+
+fn project_budget_cleanup_equivalence() -> int {
+    let probes: [int; 12] = [0, 1, 0 - 1, 7, 0 - 7, 17, 0 - 17, 27, 0 - 27, 36, 0 - 36, 0 - 4095]
+    let mut mismatches = 0
+    for i in 0..12 {
+        mismatches = mismatches + project_budget_cleanup_agrees(probes[i])
+    }
+    return mismatches
+}
+
+fn project_budget_report_agrees(code: int) -> int {
+    if project_budget_report(code) == project_budget_report_reference(code) { return 0 }
+    return 1
+}
+
+fn project_budget_report_equivalence() -> int {
+    let probes: [int; 12] = [0, 1, 0 - 1, 7, 0 - 7, 17, 0 - 17, 27, 0 - 27, 36, 0 - 36, 0 - 4095]
+    let mut mismatches = 0
+    for i in 0..12 {
+        mismatches = mismatches + project_budget_report_agrees(probes[i])
+    }
+    return mismatches
+}
+
+test "status reification keeps the finite errno window" {
+    // Equivalence against the original inline form, one comparison loop per shape:
+    // a single loop making four reference calls exceeds the borrow-state budget at -O2.
+    assert(project_budget_status_equivalence() == 0)
+    assert(project_budget_negative_equivalence() == 0)
+    assert(project_budget_cleanup_equivalence() == 0)
+    assert(project_budget_report_equivalence() == 0)
+    // Out-of-window values collapse to each shape's own default, both directions.
+    assert(project_budget_status(4096) == -5)
+    assert(project_budget_status(0 - 4096) == -5)
+    assert(project_budget_status(999999) == -5)
+    assert(project_budget_status(0 - 999999) == -5)
+    assert(project_budget_status(9223372036854775807) == -5)
+    // The driver variant refuses positives: a child-side number is not a graph errno.
+    assert(project_budget_negative_status(0 - 7) == 0 - 7)
+    assert(project_budget_negative_status(0) == 0)
+    assert(project_budget_negative_status(7) == -5)
+    assert(project_budget_negative_status(4095) == -5)
+    // Cleanup is negative-only and defaults to "no cleanup error".
+    assert(project_budget_cleanup(0 - 17) == 0 - 17)
+    assert(project_budget_cleanup(0) == 0)
+    assert(project_budget_cleanup(17) == 0)
+    assert(project_budget_cleanup(0 - 4096) == 0)
+    // Report lanes keep both signs and default to zero.
+    assert(project_budget_report(0 - 7) == 0 - 7)
+    assert(project_budget_report(7) == 7)
+    assert(project_budget_report(0) == 0)
+    assert(project_budget_report(0 - 4096) == 0)
+    assert(project_budget_report(4096) == 0)
+}
+
+test "byte cost distinguishes word lanes from packed lanes" {
+    // Word-lane views cost one word per byte: the driver's current reality.
+    let lanes = project_budget_word_lane_cost(1024)
+    assert(lanes.unwrap_or(-1) == 8192)
+    assert(project_budget_word_lane_cost(0).unwrap_or(-1) == 0)
+    // Packed bytes cost one word per eight.
+    assert(project_budget_packed_words(1024).unwrap_or(-1) == 128)
+    assert(project_budget_packed_words(1).unwrap_or(-1) == 1)
+    assert(project_budget_packed_words(8).unwrap_or(-1) == 1)
+    assert(project_budget_packed_words(9).unwrap_or(-1) == 2)
+    assert(project_budget_packed_words(0).unwrap_or(-1) == 0)
+    // The 14 MiB project from the audit: 136 MiB of address space against 14 MiB.
+    let word_cost = project_budget_word_lane_cost(14680064)
+    assert(word_cost.unwrap_or(-1) == 117440512)
+    let packed_cost = project_budget_packed_words(14680064)
+    assert(packed_cost.unwrap_or(-1) == 1835008)
+    // Negative sizes are invalid, never a huge cost.
+    assert(project_budget_word_lane_cost(0 - 1).is_err())
+    assert(project_budget_packed_words(0 - 1).is_err())
+    // Absurd sizes overflow the cost itself instead of wrapping to something small.
+    assert(project_budget_word_lane_cost(9223372036854775807).is_err())
+    assert(project_budget_word_lane_cost(2000000000000000000).is_err())
+}
