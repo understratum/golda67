@@ -502,22 +502,32 @@ bad = bad + parity_check("gwp.identity", gwp.identity == -72515174472868976, 11)
         &[], &[], &[], false);
 
     add("endian-real-extent", "endian",
-        "record extent is host-specific by contract: 144 bytes on Linux, 64 (GWM1) or 72 (GWP1) on Windows",
+        "record extent is host-specific by contract: 144 bytes on Linux, 64 (GWM1) or 72 (GWP1) on Windows; "
+        "each record must decode and its header extent must equal the byte count its provider reported",
         r#"let fd = host_create_new("extent.bin")
 bad = bad + parity_check("create", fd >= 0, 0)
+// Two providers, two records: the descriptor record and the path record have different
+// documented shapes (GWM1 64 / GWP1 72), so each one gets its own buffer. Reading a
+// descriptor extent out of a buffer that a later host_lstat has already rewritten is
+// not a host defect, it is a broken probe, and it hides exactly the drift this case
+// exists to catch. Bit 4 and bit 5 compare the decoded header extent with the byte
+// count the provider returned, so an undecodable or lying header fails closed: a
+// negative return gives extent=0, which no longer equals the extent argument.
 let mut record: [u8;256] = [u8(0);256]
+let mut descriptor: [u8;256] = [u8(0);256]
 let view: &[u8] = &record
-let fused = host_fstat(fd, &mut record)
+let dview: &[u8] = &descriptor
+let fused = host_fstat(fd, &mut descriptor)
 parity_emit_int("fstat.used", fused)
 bad = bad + parity_check("fstat.ok", fused > 0, 1)
 bad = bad + parity_check("close", host_close(fd) == 0, 2)
 let pused = host_lstat("extent.bin", &mut record)
 parity_emit_int("lstat.used", pused)
 bad = bad + parity_check("lstat.ok", pused > 0, 3)
-let byfd = parity_stat_value(parity_stat(view, fused))
+let byfd = parity_stat_value(parity_stat(dview, fused))
 let bypath = parity_stat_value(parity_stat(view, pused))
-bad = bad + parity_check("extent.known", bypath.extent == 144 or bypath.extent == 64, 4)
-bad = bad + parity_check("extent.descriptor.known", byfd.extent == 144 or byfd.extent == 64, 5)
+bad = bad + parity_check("extent.known", bypath.extent == pused, 4)
+bad = bad + parity_check("extent.descriptor.known", byfd.extent == fused, 5)
 parity_emit_int("extent.value", bypath.extent)
 parity_emit_int("extent.descriptor", byfd.extent)"#,
         &[], &[], &[], false);

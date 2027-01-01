@@ -688,8 +688,7 @@
             144
           ],
           "windows": [
-            64,
-            72
+            64
           ]
         },
         "lstat.used": {
@@ -697,7 +696,6 @@
             144
           ],
           "windows": [
-            64,
             72
           ]
         },
@@ -706,7 +704,6 @@
             144
           ],
           "windows": [
-            64,
             72
           ]
         },
@@ -715,13 +712,12 @@
             144
           ],
           "windows": [
-            0
+            64
           ]
         }
       },
       "reason": [
-        "record extent",
-        "descriptor record undecodable on Windows"
+        "record extent"
       ],
       "free": [
         "mask.total"
