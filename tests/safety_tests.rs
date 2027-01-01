@@ -275,7 +275,10 @@ fn iterative_verifier_enforces_depth_width_and_visit_budgets() {
     let mut e=SirExpr::Int(1);
     for _ in 0..300 { e=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(e) }; }
     p.funcs[0].body=vec![SirStmt::Return(Some(e))];
-    assert!(verify_program(&p).unwrap_err().title.contains("depth"));
+    // Input-driven verifier depth exhaustion is the E0905 resource class.
+    let e=verify_program(&p).unwrap_err();
+    assert_eq!(e.code,"E0905","{e:?}");
+    assert!(e.label.contains("depth"),"{e:?}");
     let mut p=simple();
     p.funcs[0].body=vec![SirStmt::Expr(SirExpr::Int(0));100];
     assert!(verify_program_with_limits(&p,VerificationLimits { max_nodes:20,max_depth:256 }).is_err());
