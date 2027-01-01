@@ -463,6 +463,24 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let b=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
                     Value::Int(if matches!(func,MulHi64){((a as i128*b as i128)>>64) as i64}else{(((a as u64 as u128)*(b as u64 as u128))>>64) as u64 as i64})
                 },
+                // Agent-4/R2 (D-R2-ARITH-2, catalog src/std_catalog.rs):
+                // two's-complement wrapping and i64-saturating add/sub/mul
+                // -- the StdCall forms the @wrap_*/@overflow_*/@sat_*
+                // frontend lowering emits at runtime (was: default
+                // Unsupported on every runtime shape; const operands
+                // were folded by the frontend). Spec-exact i64 ops,
+                // same semantics as StdFn::eval_comptime and native.
+                WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    let a=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
+                    let b=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    Value::Int(match func{
+                        WrappingAdd=>a.wrapping_add(b),
+                        WrappingMul=>a.wrapping_mul(b),
+                        SaturatingAdd=>a.saturating_add(b),
+                        _=>a.saturating_sub(b),
+                    })
+                },
                 _=>{
                     let arity=match func{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,crate::stdlib::StdFn::Fma=>3,_=>return Err(EvalError::Unsupported)};
                     if args.len()!=arity{return Err(EvalError::Arity);}

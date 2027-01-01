@@ -93,6 +93,7 @@
       "r2_arith_core_tests",
       "r2_core_tests",
       "r2_mulhi_endian_cpu_tests",
+      "r2_overflow_wrap_engine_tests",
       "r2_p8_model_tests",
       "return_crossing_trap_tests",
       "verifier_budget_tests"

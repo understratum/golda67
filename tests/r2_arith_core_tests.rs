@@ -2,9 +2,14 @@
 //! R2 / A2 pins for selfhost/core/arith.gld (checked i64 receipts).
 //! Native O0/O2 must match the pinned table for every receipt.
 //! reference_eval and oracle_vm return Unsupported for struct-returning
-//! receipts (measured); the raw int kernels raw_k must match the receipt
-//! value where the divisor is not 0 or -1. Gaps are tracked in
-//! docs/GOLDA_R2_ARITHMETIC.md (A4 follow-up).
+//! receipts (measured; re-measured after A4 #285: still Unsupported --
+//! the struct-return gap, independent of the intrinsics); the raw int
+//! kernels raw_k must match the receipt value: bare `/`/`%` for div/mod
+//! ok cases with divisor not 0 or -1, and @wrap_add/@wrap_sub/@wrap_mul
+//! (black-box operands, so the engines evaluate the runtime StdCall
+//! forms) for add/sub/mul ok cases -- flipped to spec pins after A4
+//! #285 landed engine support (D-R2-ARITH-2, journal 036be72). Gaps are
+//! tracked in docs/GOLDA_R2_ARITHMETIC.md (A4 follow-up).
 
 use golda::ast::{OptTier, TargetOs};
 use golda::cpu::CpuFeatures;
@@ -44,12 +49,13 @@ const CASES: &[(&str, &str, &str, bool, i64)] = &[
     ("mul", "4294967296", "4294967296", false, 0),
 ];
 
-// Indices of cases that also get a raw int kernel (div/mod, ok, divisor not 0 or -1).
+// Indices of cases that also get a raw int kernel (div/mod ok with divisor
+// not 0 or -1; add/sub/mul ok, where the raw intrinsic equals the receipt).
 fn raw_cases() -> Vec<usize> {
     CASES
         .iter()
         .enumerate()
-        .filter(|(_, (op, _, b, ok, _))| matches!(*op, "div" | "mod") && *ok && *b != "0" && *b != "-1")
+        .filter(|(_, (op, _, b, ok, _))| *ok && (!matches!(*op, "div" | "mod") || (*b != "0" && *b != "-1")))
         .map(|(k, _)| k)
         .collect()
 }
@@ -66,8 +72,19 @@ fn program_source() -> String {
     }
     for k in raw_cases() {
         let (op, a, b, _, _) = CASES[k];
-        let sym = if op == "div" { "/" } else { "%" };
-        src.push_str(&format!("fn raw_{k}() -> int {{\n    return ({a}) {sym} ({b})\n}}\n"));
+        match op {
+            "div" | "mod" => {
+                let sym = if op == "div" { "/" } else { "%" };
+                src.push_str(&format!("fn raw_{k}() -> int {{\n    return ({a}) {sym} ({b})\n}}\n"));
+            }
+            // add/sub/mul raw kernels go through the @wrap_* intrinsics
+            // with black-box operands so reference_eval/oracle_vm must
+            // evaluate the runtime wrapping StdCalls (engine support
+            // landed in A4 #285; pins flipped to spec in Phase A).
+            _ => src.push_str(&format!(
+                "fn raw_{k}() -> int {{\n    let x: int = @black_box({a})\n    let y: int = @black_box({b})\n    return @wrap_{op}(x, y)\n}}\n"
+            )),
+        }
     }
     src.push_str("fn main() {\n");
     for k in 0..CASES.len() {
@@ -149,10 +166,14 @@ fn run_engines() {
     check_native(&native_output(&src, "o2", OptTier::O2), "native_O2");
 
     let vm = PreparedProgram::new(&compiled).expect("prepare oracle_vm");
+    let raw = raw_cases();
     for (k, (op, a, b, ok, value)) in CASES.iter().enumerate() {
         let label = format!("{op}({a}, {b})");
         // Receipts return a struct; reference_eval and oracle_vm do not support
-        // struct-returning functions (measured on adaf75f, even without @black_box).
+        // struct-returning functions (measured on adaf75f, even without @black_box;
+        // re-measured after A4 #285: still Unsupported in both engines for every
+        // op -- struct-return, not the intrinsics, whose engine support landed
+        // in #285 and is pinned via the raw kernels below).
         // Pinned as Unsupported; the gap is tracked in docs/GOLDA_R2_ARITHMETIC.md.
         for name in [format!("ok_{k}"), format!("val_{k}")] {
             let mut fuel = 2_000_000usize;
@@ -161,8 +182,8 @@ fn run_engines() {
             let mut scratch = Scratch::default();
             assert_eq!(vm.execute(&name, &[], &mut fuel2, &mut scratch), Err(EvalError::Unsupported), "oracle_vm {name} {label}");
         }
-        // Raw int kernels (divisor not 0 / -1) must match the receipt value.
-        if matches!(*op, "div" | "mod") && *ok && *b != "0" && *b != "-1" {
+        // Raw int kernels must match the receipt value (spec pins).
+        if raw.contains(&k) {
             let want = Value::Int(*value);
             let mut fuel = 2_000_000usize;
             assert_eq!(evaluate(&compiled, &format!("raw_{k}"), &[], &mut fuel), Ok(want.clone()), "reference_eval raw {label}");
