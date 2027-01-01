@@ -28,9 +28,9 @@ struct Form {
 fn s(x: u64) -> i64 { x as i64 }
 
 const FORMS: &[Form] = &[
-    Form { name: "mul_hi64", p: "int", r: "int", expr: "mul_hi64(a, b)", grid: true,
+    Form { name: "mul_hi64", p: "int", r: "int", expr: "@mul_hi64(a, b)", grid: true,
         spec: |a, b| (((s(a) as i128) * (s(b) as i128)) >> 64) as i64 as u64 },
-    Form { name: "umul_hi64", p: "int", r: "int", expr: "umul_hi64(a, b)", grid: true,
+    Form { name: "umul_hi64", p: "int", r: "int", expr: "@umul_hi64(a, b)", grid: true,
         spec: |a, b| (((a as u128) * (b as u128)) >> 64) as u64 },
     Form { name: "ov_add_int", p: "int", r: "bool", expr: "@overflow_add(a, b)", grid: true,
         spec: |a, b| s(a).checked_add(s(b)).is_none() as u64 },
@@ -51,10 +51,22 @@ const FORMS: &[Form] = &[
     Form { name: "u64_carry_formula", p: "u64", r: "bool", expr: "(((a & b) | ((a | b) & ~(a + b))) >> 63) == 1", grid: true,
         spec: |a, b| a.checked_add(b).is_none() as u64 },
     Form { name: "u64_umulhi_via_int", p: "u64", r: "u64",
-        expr: "@int_cast(u64, umul_hi64(@int_cast(int, a), @int_cast(int, b)))", grid: true,
+        expr: "@int_cast(u64, @umul_hi64(@int_cast(int, a), @int_cast(int, b)))", grid: true,
         spec: |a, b| (((a as u128) * (b as u128)) >> 64) as u64 },
     Form { name: "u64_int_cast_rt", p: "u64", r: "u64", expr: "@int_cast(u64, @int_cast(int, a))", grid: true,
         spec: |a, _b| a },
+    Form { name: "u64_and_op", p: "u64", r: "u64", expr: "a & b", grid: true, spec: |a, b| a & b },
+    Form { name: "u64_or_op", p: "u64", r: "u64", expr: "a | b", grid: true, spec: |a, b| a | b },
+    Form { name: "u64_xor_op", p: "u64", r: "u64", expr: "a ^ b", grid: true, spec: |a, b| a ^ b },
+    Form { name: "u64_not_op", p: "u64", r: "u64", expr: "~a", grid: true, spec: |a, _b| !a },
+    Form { name: "u64_shr63_op", p: "u64", r: "u64", expr: "a >> 63", grid: true, spec: |a, _b| a >> 63 },
+    Form { name: "u64_shr63_eq1", p: "u64", r: "bool", expr: "(a >> 63) == 1", grid: true, spec: |a, _b| (a >> 63 == 1) as u64 },
+    Form { name: "u64_eq_op", p: "u64", r: "bool", expr: "a == b", grid: true, spec: |a, b| (a == b) as u64 },
+    Form { name: "u64_lt_via_int_flip", p: "u64", r: "bool",
+        expr: "(@int_cast(int, a) ^ (-9223372036854775807 - 1)) < (@int_cast(int, b) ^ (-9223372036854775807 - 1))", grid: true,
+        spec: |a, b| (a < b) as u64 },
+    Form { name: "int_shr63_op", p: "int", r: "int", expr: "a >> 63", grid: true, spec: |a, _b| (s(a) >> 63) as u64 },
+
     Form { name: "u128_type", p: "u128", r: "u128", expr: "a", grid: false, spec: |a, _| a },
     Form { name: "i128_type", p: "i128", r: "i128", expr: "a", grid: false, spec: |a, _| a },
 ];
