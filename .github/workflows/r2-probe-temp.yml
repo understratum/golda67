@@ -1,0 +1,30 @@
+# TEMPORARY R1 slice 2 measurement workflow (removed by a cleanup commit before merge).
+name: R1 slice 2 probe (temp)
+on:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Measure mulhi, endian pack, cpu query, diagnostics
+        shell: bash
+        run: |
+          cargo test --release --test r2_probe_tmp -- --nocapture --test-threads=1 > r2.raw 2>&1 || true
+          sed 's/\x1b\[[0-9;]*m//g' r2.raw | grep -a "^R2" | cut -c1-3000 > r2.txt
+          echo "sha=$GITHUB_SHA lines=$(wc -l < r2.txt)" | cat - r2.txt > r2b.txt
+      - name: Post to PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
+          { echo '```'; head -c 60000 r2b.txt; echo '```'; } > comment.md
+          gh pr comment "$pr" --body-file comment.md
