@@ -4875,3 +4875,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   A1 правит только две ledger-строки. Мерж
   #288 - после #285 (+resync на свежий main;
   merge-tree vs 9b03ecd сейчас чист).
+- 2027-01-01: A2 resync-отчёт принят как
+  уже учтённый: merge #278 выполнил
+  coordinator (merged_by владельца), A2
+  self-merge не делал; его gh pr ready
+  пришёлся после мержа, эффекта нет.
+  Срез 2 A2 выдан, замер-первым: проба
+  mul_hi64/umul_hi64 и u64/i128/u128
+  intrinsics по движкам (native/ref/vm/
+  memory), реализация - только по
+  замеренным фактам; wide-128 без рабочей
+  базы не выдумывать, STOP с таблицей.
