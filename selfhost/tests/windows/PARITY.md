@@ -9,7 +9,7 @@
 | directory | `directory-empty` | 13 | 5 | 2 | 6 | linux 0 / PENDING |
 | directory | `directory-listing-aggregate` | 16 | 6 | 2 | 8 | linux 0 / PENDING |
 | directory | `directory-namespace` | 13 | 8 | 0 | 5 | linux 0 / PENDING |
-| endian | `endian-real-extent` | 10 | 6 | 1 | 3 | linux 0 / PENDING |
+| endian | `endian-real-extent` | 10 | 6 | 0 | 4 | linux 0 / PENDING |
 | endian | `endian-synthetic-records` | 34 | 12 | 22 | 0 | linux 0 / PENDING |
 | endian | `endian-timestamp-shape` | 17 | 5 | 8 | 4 | linux 0 / PENDING |
 | endian | `endian-word-roundtrip` | 15 | 8 | 7 | 0 | linux 0 / PENDING |
@@ -78,9 +78,10 @@
 | directory | `directory-namespace` | `dir-on-file` | `-20` | PENDING | polarity | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `file` | `3` | PENDING | free | descriptor numbering; errno mapping |
 | directory | `directory-namespace` | `offset` | `2` | PENDING | free | descriptor numbering; errno mapping |
-| endian | `endian-real-extent` | `extent.value` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent |
-| endian | `endian-real-extent` | `fstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent |
-| endian | `endian-real-extent` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent |
+| endian | `endian-real-extent` | `extent.descriptor` | `144` | PENDING | documented set {'linux': [144], 'windows': [0]} | record extent; descriptor record undecodable on Windows |
+| endian | `endian-real-extent` | `extent.value` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
+| endian | `endian-real-extent` | `fstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
+| endian | `endian-real-extent` | `lstat.used` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; descriptor record undecodable on Windows |
 | endian | `endian-timestamp-shape` | `clock.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `clock.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | endian | `endian-timestamp-shape` | `clock.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |

@@ -494,7 +494,7 @@ def cmd_native_gate(args):
             prefix = "::error::" if kind == "R1_PARITY_CASE" else "::notice::"
             print(f"{prefix}{kind} {item['id']} mask={item['mask']}: {item['detail'][:180]}")
             for line in details.get(item["id"], [])[:12]:
-                print(f"::notice::R1_PARITY_DETAIL {item['id']} | {line[:180]}")
+                print(f"::notice::R1_PARITY_DETAIL {item['id']} | {line[:460]}")
         for name, value in checks.items():
             if not value:
                 print(f"::error::R1_PARITY_CHECK {name} is false")
