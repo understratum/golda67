@@ -243,6 +243,12 @@ fn r2_builder_reserve(storage: OwnedBuf, state: &mut [int], required: int) -> Ow
         state[5] = R2_ERR_OVERFLOW
         return storage
     }
+    let word_bytes = r2_checked_mul(words, 8)
+    if word_bytes < 0 or word_bytes < growth {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
     let next_revision = r2_checked_add(state[3], 1)
     if next_revision < 0 {
         state[4] = -1

@@ -297,6 +297,11 @@ fn reserve_semantics() -> int {
     let current = r2_builder_handle(&state, 0)
     storage = r2_builder_unpack(storage, &mut state, current)
     assert(state[5] == R2_OK and state[4] == 65)
+    storage = r2_builder_reserve(storage, &mut state, black_box(9223372036854775807))
+    assert(state[5] == R2_ERR_OVERFLOW and state[1] == capacity and state[3] == revision)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
     assert(r2_builder_free(storage, &mut state) == 0)
     return 0
 }
