@@ -1,0 +1,33 @@
+# TEMPORARY R1 slice 1c diagnostic workflow: reproduces the failing compiler and
+# full-c2-rest-a test sets with --no-fail-fast and posts failing names to the PR.
+# Removed by a cleanup commit before merge.
+name: R1 1c diagnostic (temp)
+on:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run compiler and c2-rest-a sets
+        shell: bash
+        run: |
+          rc1=0; rc2=0
+          cargo test --no-fail-fast $(python3 tests/support/cargo_test_partition.py --args compiler) > r1c_compiler.raw 2>&1 || rc1=$?
+          cargo test --no-fail-fast $(python3 tests/support/cargo_test_partition.py --args full-c2-rest-a) > r1c_rest_a.raw 2>&1 || rc2=$?
+          { echo "rc_compiler=$rc1 rc_rest_a=$rc2 sha=$GITHUB_SHA"; echo "### compiler"; grep -a "FAILED\|panicked\|Running\|test result" r1c_compiler.raw | sed 's/\x1b\[[0-9;]*m//g' | grep -av "ok$" | head -60 | cut -c1-400; echo "### rest-a"; grep -a "FAILED\|panicked\|test result: FAILED\|Running" r1c_rest_a.raw | sed 's/\x1b\[[0-9;]*m//g' | grep -av "ok$" | head -80 | cut -c1-400; } > r1c.txt
+      - name: Post to PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(gh pr list --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number')
+          { echo '```'; head -c 60000 r1c.txt; echo '```'; } > comment.md
+          gh pr comment "$pr" --body-file comment.md
