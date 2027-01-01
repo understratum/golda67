@@ -4584,3 +4584,44 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   по R2 и восьмому агенту (зона
   arithmetic foundation предложена
   coordinator).
+- 2027-01-01: РЕШЕНИЯ ВЛАДЕЛЬЦА: переходим
+  к R2; восьмого агента НЕТ (семь зон
+  сохраняются; arithmetic foundation
+  остаётся в зоне A2). Wine как замена
+  Windows отклонён: в песочнице недоступен
+  (исходящий трафик только allowlist
+  github/npm/pypi; apt/winehq закрыты),
+  а главное - Wine не Windows: наши
+  дефекты #275 (stack-commit AV,
+  lstrcmpiW, биты атрибутов) под ним
+  вероятно не воспроизводятся; источник
+  истины - реальные windows-2022 раннеры
+  CI. R1-хвосты (ledger §6) остаются на
+  учёте и R2 не блокируют.
+  R2 (план §R2: containers, typed handles,
+  safe compiler data; выход - property/
+  random/negative тесты, большие наборы
+  за текущими порогами, без silent
+  wrap/alias, ресурсы диагностируются).
+  Решения D-R2 (coordinator): код core -
+  transitional selfhost/core/*.gld
+  (+receipts), финальное compiler/core/
+  при миграции; handles связаны с
+  owner+revision (не голый ID), рост
+  коллекции инвалидирует представления
+  fail-closed; исчерпание ресурса -
+  явная диагностируемая ошибка, не proof;
+  A2 пины promotion/shift (#270/#271)
+  не регрессируют. Зоны: A1 R2-ledger+
+  инвентаризация фикс-лимитов; A2 checked/
+  wide arithmetic + разделение ширин;
+  A3 string interner + typed IDs/handles;
+  A4 oracle-модель и property/negative
+  контур (P8 D1-D7 из SPEC §3.1b);
+  A5 worklists/bitsets/maps как
+  потребители driver (аудит+дизайн);
+  A6 storage foundation (Vec/builder/
+  arenas поверх host allocator);
+  A7 измерительный контур масштаба и
+  sparse/dense. База волн - main c2e4627
+  (#263), merge-синхронизация, без rebase.
