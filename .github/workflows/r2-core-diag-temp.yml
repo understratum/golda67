@@ -15,10 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run R2 core pin test
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
-          cargo test --release --test r2_arith_core_tests -- --nocapture > r2core.raw 2>&1; echo "rc=$?" >> r2core.raw || true
-          sed 's/\x1b\[[0-9;]*m//g' r2core.raw > r2core.txt
+          cargo test --release --test r2_arith_core_tests -- --nocapture > r2core.raw 2>&1 || true; echo "rc=done" >> r2core.raw
+          sed 's/\x1b\[[0-9;]*m//g' r2core.raw > r2core.txt || true
       - name: Post to PR
         shell: bash
         env:
