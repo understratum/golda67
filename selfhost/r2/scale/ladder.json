@@ -24,6 +24,17 @@
       "sha256": "76f835332ba4b52c36881045e09b0e1080a197066610cdc4e5da368d0602dddc"
     },
     {
+      "rung": 127,
+      "shape": "tree",
+      "source": "selfhost/r2/scale/tree_127.gld",
+      "committed": true,
+      "objects": 127,
+      "functions": 65,
+      "lines": 451,
+      "bytes": 15727,
+      "sha256": "895766b657fdf9f1a4dfe92cedcad464a0fcabe9494c9f531f275fb697ad71a7"
+    },
+    {
       "rung": 1000,
       "shape": "dense",
       "source": "selfhost/r2/scale/dense_1000.gld",
@@ -44,6 +55,17 @@
       "lines": 2065,
       "bytes": 94778,
       "sha256": "18f4d5b7676d6c08896ba72692cae75fb0de8627815322ef762466d65e588b9a"
+    },
+    {
+      "rung": 1000,
+      "shape": "tree",
+      "source": "selfhost/r2/scale/tree_1000.gld",
+      "committed": false,
+      "objects": 1000,
+      "functions": 501,
+      "lines": 3505,
+      "bytes": 122132,
+      "sha256": "872b830bf45009bf737c56b2b90ed35e70fa73469f432ba3becdf943f2c7fc6a"
     },
     {
       "rung": 16000,
@@ -68,6 +90,17 @@
       "sha256": "4e559921daf316cfd76fcc082d10444a94d48433d9eb230d50e8a27e17fb3dca"
     },
     {
+      "rung": 16000,
+      "shape": "tree",
+      "source": "selfhost/r2/scale/tree_16000.gld",
+      "committed": false,
+      "objects": 16000,
+      "functions": 8001,
+      "lines": 56005,
+      "bytes": 1955698,
+      "sha256": "e2e24789b73ca4ff230912ada41ab9edcb5bbf03468ffd539066ac13d27d9bd4"
+    },
+    {
       "rung": 64000,
       "shape": "dense",
       "source": "selfhost/r2/scale/dense_64000.gld",
@@ -88,6 +121,17 @@
       "lines": 131845,
       "bytes": 6071164,
       "sha256": "ab140b822bf82651ea918ff42914fda6ce46dbaee3d588f93dbb61a801b499c8"
+    },
+    {
+      "rung": 64000,
+      "shape": "tree",
+      "source": "selfhost/r2/scale/tree_64000.gld",
+      "committed": false,
+      "objects": 64000,
+      "functions": 32001,
+      "lines": 224005,
+      "bytes": 7822198,
+      "sha256": "4c13930d3e281bbc5df1f0311dbc7bb2efcac226bb015f96706f0432fbe39196"
     }
   ]
 }

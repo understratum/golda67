@@ -43,7 +43,7 @@ on:
       shapes:
         description: "Ladder shapes"
         required: false
-        default: "dense,spread"
+        default: "dense,spread,tree"
       verbs:
         description: "Compiler verbs to measure"
         required: false
@@ -71,11 +71,11 @@ jobs:
     timeout-minutes: 45
     env:
       RUNGS: ${{ inputs.rungs || '127,1000,16000' }}
-      SHAPES: ${{ inputs.shapes || 'dense,spread' }}
+      SHAPES: ${{ inputs.shapes || 'dense,spread,tree' }}
       VERBS: ${{ inputs.verbs || 'build,check' }}
       PROFILES: ${{ inputs.profiles || 'release' }}
-      REPEATS: ${{ inputs.repeats || '3' }}
-      BUDGET: ${{ inputs.budget || '180' }}
+      REPEATS: ${{ inputs.repeats || '2' }}
+      BUDGET: ${{ inputs.budget || '150' }}
     steps:
       - uses: actions/checkout@v4
 

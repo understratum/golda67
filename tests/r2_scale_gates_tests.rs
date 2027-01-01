@@ -53,8 +53,10 @@ fn r2_scale_generator_is_deterministic_and_fixture_bounded() {
         let needle = format!("\"rung\": {rung}");
         assert!(first.contains(&needle), "rung {rung} missing from the ladder:\n{first}");
     }
-    assert!(first.contains("\"shape\": \"dense\""), "dense shape missing:\n{first}");
-    assert!(first.contains("\"shape\": \"spread\""), "spread shape missing:\n{first}");
+    for shape in ["dense", "spread", "tree"] {
+        let needle = format!("\"shape\": \"{shape}\"");
+        assert!(first.contains(&needle), "shape {shape} missing from the ladder:\n{first}");
+    }
 }
 
 #[test]

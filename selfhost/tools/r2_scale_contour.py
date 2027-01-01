@@ -229,7 +229,7 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
                 and e["profile"] == profile and test(e["outcome"])]
 
     per_object, diagnosed = {}, []
-    for shape in ("dense", "spread"):
+    for shape in ("dense", "spread", "tree"):
         for verb in ("build", "check"):
             for profile in ("debug", "release"):
                 # Growth is measured over rungs the compiler *completed*: a rejected cell has
@@ -464,12 +464,14 @@ def main() -> int:
     ap.add_argument("--sub-rungs", default="8,16,24,32,40,48,56,64,72,88,100,112,127",
                     help="dense control rungs below the recorded wall; without them the accepted-region "
                          "slope cannot be measured, because every ladder rung above the wall is rejected")
-    ap.add_argument("--shapes", default="dense,spread")
+    ap.add_argument("--shapes", default="dense,spread,tree")
     ap.add_argument("--verbs", default="build,check")
     ap.add_argument("--profiles", default="release")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--budget", type=float, default=240.0, help="wall seconds per cell before kill")
     ap.add_argument("--annotate", action="store_true", help="emit ::notice:: CI markup")
+    ap.add_argument("--annotate-limit", type=int, default=45,
+                    help="max ::notice:: records (GitHub caps annotations per check run at 50)")
     ap.add_argument("--no-build", action="store_true", help="require prebuilt target/<profile>/golda")
     ap.add_argument("--probes", type=int, default=14, help="bisection probes per verb/profile to locate the wall")
     ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
@@ -570,10 +572,43 @@ def main() -> int:
     body = markdown(summary, table, head, args.budget, args.repeats, inventory, failures)
     (out / "contour.md").write_text(body)
     if args.annotate:
-        notice = ("dense accepted %s, dense diagnosed %s, spread accepted %s, mask domain %s, "
-                  "gate failures %s" % (summary["dense_accepted"], summary["dense_diagnosed"],
-                                        summary["spread_accepted"], summary["mask_domain"], len(failures)))
-        print("::notice::R2 scale contour (table in the job summary): " + " ".join(notice.split()))
+        # One annotation per measured record, not just a verdict line: the sandbox that has no
+        # toolchain cannot fetch job logs or artifacts off the Actions blob host, so the digits
+        # have to be reachable through the checks API. GitHub caps annotations per check run at 50,
+        # so notes are queued by priority and truncated, never interleaved into meaninglessness.
+        ladder_rows = [e for e in summary["ladder"] if not e.get("probe")]
+        notes = []
+        notes.append("R2_SCALE_VERDICT " + json.dumps(dict(
+            dense_accepted=summary["dense_accepted"], dense_diagnosed=summary["dense_diagnosed"],
+            spread_accepted=summary["spread_accepted"], spread_diagnosed=summary["spread_diagnosed"],
+            tree_accepted=[e["rung"] for e in ladder_rows if e["shape"] == "tree" and e["outcome"] == "0"
+                           and e["verb"] == "build" and e["profile"] == "release"],
+            mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
+            gate_failures=len(failures)), sort_keys=True))
+        notes.append("R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True))
+        for w in summary.get("walls", []):
+            notes.append(f"R2_SCALE_WALL verb={w['verb']} profile={w['profile']} "
+                         f"accepted_objects={w['accepted_objects']} refused_objects={w['rejected_objects']} "
+                         f"probes={w['probes']} silent_beyond_domain={w['silent']} "
+                         f"said={w['last_message'][:110] or '-'}")
+        shape_rank = {"dense": 0, "spread": 1, "tree": 2}
+        ladder_rows.sort(key=lambda e: (shape_rank.get(e["shape"], 9),
+                                        0 if e["rung"] in gen.LADDER else 1, e["verb"], e["rung"]))
+        for e in ladder_rows:
+            notes.append(f"R2_SCALE_CELL rung={e['rung']} shape={e['shape']} verb={e['verb']} "
+                         f"profile={e['profile']} objects={e['objects']} rc={e['outcome']} "
+                         f"codes={','.join(e['codes']) or '-'} wall_ms={e['wall_ms']} "
+                         f"cpu_ms={e['cpu_ms']} peak_kib={e['peak_kib']} bytes={e.get('source_bytes', 0)} "
+                         f"said={(e['messages'][0] if e['messages'] else '-')[:80]}")
+        emitted = 0
+        for note in notes:
+            if emitted >= args.annotate_limit:
+                print(f"::warning::R2 scale contour: annotation cap reached, "
+                      f"{len(notes) - emitted} records only in the job summary/artifact")
+                break
+            print("::notice::" + " ".join(note.split()).replace("%", "%25"))
+            emitted += 1
+
     for f in failures:
         print("R2_SCALE_GATE_FAIL " + f, file=sys.stderr)
     (out / "contour-verdict.txt").write_text("\n".join("R2_SCALE_GATE_FAIL " + f for f in failures) + "\n")
