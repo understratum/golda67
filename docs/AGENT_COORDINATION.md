@@ -4840,3 +4840,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   review + мерж #278 -> сигнал A4 -> флип
   pin-блока add/sub/mul. Фаза B кодом -
   только после мержа #285.
+- 2027-01-01: A2 срез checked i64 ДОСТАВЛЕН
+  владельцем (resync-промпт ранее не дошёл):
+  PR #278 draft, head a164680, 21/21 на базе
+  c2e4627, CONFLICTING с main 4f31881.
+  arith.gld chk_add/sub/mul/div/mod
+  (Chk {ok,value}), 26 кейсов, doc
+  GOLDA_R2_ARITHMETIC. Замерная находка A2:
+  reference_eval/oracle_vm - Unsupported для
+  любых struct-return функций (причина пинов
+  квитанций); целочисленная ветка div/mod в
+  движках работает. Unsupported-пины по
+  @overflow_* перевернёт A4 в #285 после
+  мержа #278. Следующий шаг A2: resync.
