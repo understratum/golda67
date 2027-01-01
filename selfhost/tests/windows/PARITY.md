@@ -149,31 +149,31 @@
 | path | `path-repeated-separators` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
 | path | `path-repeated-separators` | `base.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; publication policy marker; raw type word |
 | path | `path-repeated-separators` | `base.raw` | `384` | PENDING | free | record extent; publication policy marker; raw type word |
-| path | `path-repeated-separators` | `dotted.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [144]} | record extent; publication policy marker; raw type word |
-| path | `path-repeated-separators` | `escaped.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [144]} | record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `cleanup` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `cleanup.nul` | `-2` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `close` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `close2` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `create` | `3` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `lstat` | `144` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.epoch` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.extent` | `144` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.identity` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.kind` | `8` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.links` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.ok` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.policy` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.raw` | `384` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.rdev` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.size` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `nul.tag` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `open` | `3` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `read` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `rename` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `rename.source` | `-2` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `rename.target` | `144` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
-| path | `path-reserved-device` | `write` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word |
+| path | `path-repeated-separators` | `dotted.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
+| path | `path-repeated-separators` | `escaped.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; publication policy marker; raw type word |
+| path | `path-reserved-device` | `cleanup` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `cleanup.nul` | `-2` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `close` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `close2` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `create` | `3` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `lstat` | `144` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.epoch` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.extent` | `144` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.identity` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.kind` | `8` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.links` | `1` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.ok` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.policy` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.raw` | `384` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.rdev` | `0` | PENDING | one_sided | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.size` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `nul.tag` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `open` | `3` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `read` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `rename` | `0` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `rename.source` | `-2` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `rename.target` | `144` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
+| path | `path-reserved-device` | `write` | `4` | PENDING | free | reserved device name; record extent; publication policy marker; raw type word; reserved device records |
 | path | `path-stat-shape` | `fstat.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | record extent; raw type word; publication policy marker |
 | path | `path-stat-shape` | `fstat.policy` | `0` | PENDING | documented set {'linux': [0], 'windows': [1]} | record extent; raw type word; publication policy marker |
 | path | `path-stat-shape` | `fstat.raw` | `384` | PENDING | free | record extent; raw type word; publication policy marker |
@@ -190,15 +190,15 @@
 | path | `path-stream-suffix` | `base.raw` | `384` | PENDING | free | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.close` | `0` | PENDING | one_sided | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.create` | `3` | PENDING | polarity | alternate data stream; raw type word; publication policy marker; record extent |
-| path | `path-stream-suffix` | `stream.status` | `144` | PENDING | polarity | alternate data stream; raw type word; publication policy marker; record extent |
+| path | `path-stream-suffix` | `stream.status` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | alternate data stream; raw type word; publication policy marker; record extent |
 | path | `path-stream-suffix` | `stream.write` | `2` | PENDING | one_sided | alternate data stream; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `base.policy` | `0` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `base.raw` | `384` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `dotted.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `dotted.status` | `-2` | PENDING | polarity | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `spaced.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent |
-| path | `path-trailing-dot` | `spaced.status` | `-2` | PENDING | polarity | trailing dot and space; raw type word; publication policy marker; record extent |
+| path | `path-trailing-dot` | `base.extent` | `144` | PENDING | documented set {'linux': [144], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `base.policy` | `0` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `base.raw` | `384` | PENDING | free | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `dotted.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `dotted.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `spaced.invalid` | `-84` | PENDING | one_sided | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
+| path | `path-trailing-dot` | `spaced.status` | `-2` | PENDING | documented set {'linux': [-2], 'windows': [64, 72]} | trailing dot and space; raw type word; publication policy marker; record extent; Win32 name normalization |
 | process | `process-not-an-image` | `run` | `-13` | PENDING | polarity | errno mapping |
 
 

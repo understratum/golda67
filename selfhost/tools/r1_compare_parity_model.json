@@ -128,10 +128,7 @@
     },
     "path-trailing-dot": {
       "zone": "path",
-      "polarity": [
-        "dotted.status",
-        "spaced.status"
-      ],
+      "polarity": [],
       "one_sided": [
         "dotted.invalid",
         "spaced.invalid",
@@ -171,13 +168,32 @@
             64,
             72
           ]
+        },
+        "dotted.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "spaced.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
         }
       },
       "reason": [
         "trailing dot and space",
         "raw type word",
         "publication policy marker",
-        "record extent"
+        "record extent",
+        "Win32 name normalization"
       ],
       "conditional_checks": [
         "check.dotted.identity",
@@ -272,7 +288,8 @@
         "nul.ok",
         "nul.extent",
         "nul.policy",
-        "nul.rdev"
+        "nul.rdev",
+        "nul.invalid"
       ],
       "host_values": {
         "used.bounded": {
@@ -289,7 +306,8 @@
         "reserved device name",
         "record extent",
         "publication policy marker",
-        "raw type word"
+        "raw type word",
+        "reserved device records"
       ],
       "conditional_checks": [
         "check.size-consistent",
@@ -303,8 +321,7 @@
     "path-stream-suffix": {
       "zone": "path",
       "polarity": [
-        "stream.create",
-        "stream.status"
+        "stream.create"
       ],
       "one_sided": [
         "stream.write",
@@ -329,6 +346,15 @@
           ],
           "windows": [
             1
+          ]
+        },
+        "stream.status": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
           ]
         }
       },
@@ -368,7 +394,8 @@
             144
           ],
           "windows": [
-            144
+            64,
+            72
           ]
         },
         "escaped.status": {
@@ -376,7 +403,8 @@
             144
           ],
           "windows": [
-            144
+            64,
+            72
           ]
         }
       },
