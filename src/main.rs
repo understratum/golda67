@@ -763,7 +763,7 @@ fn main() {
         }
         "check" => {
             let path = require_input(&opts, "check");
-            let src = match golda::read_gld_source(path) {
+            let src = match golda::read_bundled_gld_source(path) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: {e}");

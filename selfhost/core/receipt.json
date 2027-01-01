@@ -1,23 +1,317 @@
 {
   "zone": "A3",
-  "base": "c2e46277f6cb5e4188418608679074d33f891145",
-  "implementation": "selfhost/core/interner.gld",
-  "storage": "first caller-owned byte slice; caller-owned int metadata; no Vec",
-  "golda_suite": {
-    "command": "target/debug/golda test -O0 selfhost/core/interner.gld",
-    "tests": 7,
-    "result": "7 passed; 0 failed",
-    "tiers_checked": ["O0", "O1", "O2", "O3"]
+  "base": "f2548e6d05c04a6b44f003af6eb069c075eae349",
+  "delivery_merge": "bb6473122c7a73411c967941586f5f229762c8a3",
+  "separate_commits": {
+    "foundation_reserve": "96d48d83ea667a93a3fc6040b59e0206fa9c9fac",
+    "import_aware_check_cli": "5fdb7403a490c9ac005fa863a350b53162129c42",
+    "reserve_word_overflow_guard": "da5ce3aabda6c7dd9f8dbdda7baa303f5c75f3b2",
+    "interner_slice": "27bde3dcb8b5a73c0868ce3e9c2b8370a1d5339a",
+    "hyphenated_import_paths": "bd8fd1c0d9bc4243aa024986d09d761240f83b43"
   },
-  "nominal_id_compile_fail": "E0100 (OtherId is not accepted as Id)",
+  "implementation": "selfhost/core/interner.gld",
+  "storage": "one packed R2 byte_builder owner; eight-byte little-endian length plus payload records; caller-owned 16-word metadata; no caller-owned byte slice",
+  "api_review": {
+    "id_handle_intern_resolve": "Nominal IDs, owner/revision handles, deduplication, stable indices, and fail-closed error meanings are retained; owner/result representations use linear OwnedBuf result structs.",
+    "string_view": "StringView is a copyable owner/revision/index/offset/length descriptor. The former raw data slice is intentionally not exposed; view_byte revalidates the current handle and complete record table before each read."
+  },
+  "golda_suite": {
+    "tests": 10,
+    "result": "10 passed; 0 failed at O0, O1, O2, and O3",
+    "tiers_checked": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "evidence": [
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O0 selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 10,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-interner-O0.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O1 selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 10,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-interner-O1.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O2 selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 10,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-interner-O2.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O3 selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 10,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-interner-O3.out"
+      }
+    ]
+  },
+  "native_suite": {
+    "tests": 8,
+    "result": "8 passed; 0 failed at O0, O1, O2, and O3",
+    "tiers_checked": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "evidence": [
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O0 selfhost/core/native_tests.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 8,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-native-O0.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O1 selfhost/core/native_tests.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 8,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-native-O1.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O2 selfhost/core/native_tests.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 8,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-native-O2.out"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda test -O3 selfhost/core/native_tests.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "tests_passed": 8,
+        "tests_failed": 0,
+        "output_log": "/tmp/delivery-final2-native-O3.out"
+      }
+    ]
+  },
+  "foundation_extension": {
+    "implementation": "selfhost/core/byte_builder.gld:r2_builder_reserve",
+    "tests": "selfhost/core/native_tests.gld:R2 byte builder transactional reserve",
+    "separate_commits": [
+      "96d48d83ea667a93a3fc6040b59e0206fa9c9fac",
+      "da5ce3aabda6c7dd9f8dbdda7baa303f5c75f3b2"
+    ],
+    "coverage": "no-op reserve, successful growth invalidation, failed reserve ownership/content preservation, and checked byte/word overflow",
+    "result": "included in the native 8/8 all-tier evidence above"
+  },
+  "nominal_id_compile_fail": "E0100 (OtherId is not accepted as Id), checked at every tier",
   "required_cases": [
     "identical-string and binary deduplication",
-    "growth beyond the initial slice with stable IDs",
-    "stale handle read and write",
-    "foreign owner read and write",
-    "empty string",
-    "malformed metadata and transactional exhaustion"
+    "empty strings",
+    "foundation growth with stable IDs and stale handles",
+    "stale and foreign writes and malformed metadata rejection",
+    "binary view reads and multi-byte record lengths/packed boundaries",
+    "checked revision and reserve overflow",
+    "allocation refusal with a freeable returned owner"
   ],
-  "todo_merge": "Merge with Agent 6 Vec/builder/arenas storage foundation after it lands; no Vec dependency in this increment.",
-  "known_limitation": "StringView.data is a raw borrowed slice. A probe (/tmp/r2-view-invalid.gld) compiled and returned 97 after mutation, showing that the current Golda lifetime checker does not invalidate a copied raw slice. Handle-mediated accesses fail closed, but full D3 scope-capability/raw-slice invalidation is not claimed."
+  "import_aware_check": {
+    "commands": [
+      "/tmp/golda-r2-target/debug/golda check -O0 --no-color selfhost/core/interner.gld",
+      "/tmp/golda-r2-target/debug/golda check -O1 --no-color selfhost/core/interner.gld",
+      "/tmp/golda-r2-target/debug/golda check -O2 --no-color selfhost/core/interner.gld",
+      "/tmp/golda-r2-target/debug/golda check -O3 --no-color selfhost/core/interner.gld"
+    ],
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_codes": {
+      "O0": 0,
+      "O1": 0,
+      "O2": 0,
+      "O3": 0
+    },
+    "evidence": [
+      {
+        "command": "/tmp/golda-r2-target/debug/golda check -O0 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "output_log": "/tmp/delivery-final2-check-O0.out",
+        "result": "LL(1), SIR, bounded scalar translation, and tree/bytecode capsule checks passed"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda check -O1 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "output_log": "/tmp/delivery-final2-check-O1.out",
+        "result": "LL(1), SIR, bounded scalar translation, and tree/bytecode capsule checks passed"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda check -O2 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "output_log": "/tmp/delivery-final2-check-O2.out",
+        "result": "LL(1), SIR, bounded scalar translation, and tree/bytecode capsule checks passed"
+      },
+      {
+        "command": "/tmp/golda-r2-target/debug/golda check -O3 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "exit_code": 0,
+        "output_log": "/tmp/delivery-final2-check-O3.out",
+        "result": "LL(1), SIR, bounded scalar translation, and tree/bytecode capsule checks passed"
+      }
+    ],
+    "implementation": "src/lib.rs:read_bundled_gld_source, src/main.rs check branch, and hyphenated local-import specifier support; separate commits 5fdb7403a490c9ac005fa863a350b53162129c42 and bd8fd1c0d9bc4243aa024986d09d761240f83b43",
+    "regression_test": "tests/input_budget_tests.rs:check_bundles_local_imports_at_every_tier (relative imports at every tier and an absolute hyphenated path)",
+    "scope": "Bounded scalar main-case translation and capsule checks, not a formal proof or full compiler certification.",
+    "absolute_import_regression": {
+      "command": "/tmp/golda-r2-target/debug/golda check -O0 --no-color /tmp/absolute-import-probe.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 0,
+      "output_log": "/tmp/delivery-final2-absolute-check.out",
+      "note": "Scratch probe outside the repository; verifies an absolute import path containing hyphens."
+    }
+  },
+  "library_import_aware_validation": {
+    "test": "native::import_aware_translation_validation_at_every_tier",
+    "command": "cargo test --offline --test interner_core_tests --test r2_core_tests --test r2_p8_model_tests --test input_budget_tests --test r2_arith_core_tests --test project_driver_runtime_tests",
+    "tiers_checked": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "result": "passed; compile_file_with_options bundles local imports and trust::validate_translation_equivalence compares the bounded main case",
+    "limitation": "Bounded scalar main-case validation only; not a full formal proof.",
+    "output_log": "/tmp/delivery-final-merged-rust.out"
+  },
+  "rust_harness": {
+    "command": "cargo test --offline --test interner_core_tests --test r2_core_tests --test r2_p8_model_tests --test input_budget_tests --test r2_arith_core_tests --test project_driver_runtime_tests",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "environment": {
+      "RUST_MIN_STACK": "16777216",
+      "CARGO_TARGET_DIR": "/tmp/golda-r2-target",
+      "rustc": "/tmp/golda-rust-native/node_modules/@rustbin/rustc-1.88.0-x86_64-unknown-linux-gnu/rustc/bin/rustc",
+      "cargo": "/tmp/golda-cargo-native/node_modules/@rustbin/cargo-1.88.0-x86_64-unknown-linux-gnu/cargo/bin/cargo"
+    },
+    "exit_code": 0,
+    "tests_passed": 31,
+    "tests_failed": 0,
+    "targets": {
+      "input_budget_tests": {
+        "passed": 7,
+        "failed": 0
+      },
+      "interner_core_tests": {
+        "passed": 3,
+        "failed": 0
+      },
+      "project_driver_runtime_tests": {
+        "passed": 15,
+        "failed": 0
+      },
+      "r2_arith_core_tests": {
+        "passed": 1,
+        "failed": 0
+      },
+      "r2_core_tests": {
+        "passed": 2,
+        "failed": 0
+      },
+      "r2_p8_model_tests": {
+        "passed": 3,
+        "failed": 0
+      }
+    },
+    "output_log": "/tmp/delivery-final-merged-rust.out"
+  },
+  "native_build_checks": [
+    {
+      "tier": "O0",
+      "build_command": "/tmp/golda-r2-target/debug/golda build -O0 selfhost/core/interner.gld -o /tmp/delivery-final2-interner-bin-O0",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "build_exit_code": 0,
+      "execute_command": "/tmp/delivery-final2-interner-bin-O0",
+      "execute_exit_code": 0,
+      "build_log": "/tmp/delivery-final2-build-interner-O0.out",
+      "execute_log": "/tmp/delivery-final2-execute-interner-O0.out"
+    },
+    {
+      "tier": "O2",
+      "build_command": "/tmp/golda-r2-target/debug/golda build -O2 selfhost/core/interner.gld -o /tmp/delivery-final2-interner-bin-O2",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "build_exit_code": 0,
+      "execute_command": "/tmp/delivery-final2-interner-bin-O2",
+      "execute_exit_code": 0,
+      "build_log": "/tmp/delivery-final2-build-interner-O2.out",
+      "execute_log": "/tmp/delivery-final2-execute-interner-O2.out"
+    }
+  ],
+  "direct_native_runs": {
+    "commands": {
+      "O0": "/tmp/golda-r2-target/debug/golda run -O0 --no-color selfhost/core/native_tests.gld",
+      "O2": "/tmp/golda-r2-target/debug/golda run -O2 --no-color selfhost/core/native_tests.gld"
+    },
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_codes": {
+      "O0": 0,
+      "O2": 0
+    },
+    "output_logs": {
+      "O0": "/tmp/delivery-final2-run-native-O0.out",
+      "O2": "/tmp/delivery-final2-run-native-O2.out"
+    }
+  },
+  "partition_check": {
+    "command": "python3 tests/support/cargo_test_partition.py --check",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_code": 0,
+    "summary": "partition check OK: 164 direct tests, exactly one chunk each",
+    "output_log": "/tmp/delivery-final2-partition.out"
+  },
+  "maps_convergence": {
+    "performed": false,
+    "reason": "PR #284 remains open and is still addressing A3 quadratic maps/sets behavior; this slice does not merge or modify maps/sets.",
+    "pr": 284,
+    "observed_head": "ba8436326c0535971a14f194d191f12a6ee10931"
+  },
+  "known_limitations": [
+    "StringView is a descriptor, not a borrowed slice; callers must reacquire it after structural mutation and use view_byte for checked reads.",
+    "The transitional lookup scans length-prefixed records; no maps/sets convergence or asymptotic maps claim is included.",
+    "Native evidence is Linux x86_64 only; no all-target or full R2/compiler completion claim is made.",
+    "Kernel OOM-kill remains outside recoverable allocation; host allocation statuses are propagated.",
+    "The CLI and library translation checks are bounded scalar main-case checks, not exhaustive equivalence proofs."
+  ],
+  "hash_scope": "SHA-256 covers the delivered source/test/partition inputs listed here. receipt.json itself is excluded because it contains these hashes.",
+  "source_hashes": {
+    ".github/cargo-test-partition.json": "1aa6fdb88caaaa8fdded23f28f325eb3de7bf65ede2a3227e507976a6993d9d3",
+    "selfhost/core/byte_builder.gld": "4e6206320e6c7d8dbf13569b3b31cdd34181f6cad32555ebbdef76966a7b8ee1",
+    "selfhost/core/interner.gld": "d6489b2bf0e8e5eec50ad78db86816b4386248a485c485c2e061a75ee3469b5d",
+    "selfhost/core/native_tests.gld": "2bd83df1654b144bae49f2b14f05ae8f9d44082841fe6b16333a8b69f5d020d1",
+    "selfhost/core/README.md": "1dca5774ab523d00d132b3d6f6e24575ac920a522708a6610c3f131fcff7ed9b",
+    "src/lib.rs": "86e41b9327b7e16007d304beac0b8b7ab9f4a79a4dc9eab2270da51d04dd98e3",
+    "src/main.rs": "4e11911498e2bc835b7f6db5ba63347302d390c23f98818007ce2636cbe1da59",
+    "tests/input_budget_tests.rs": "3c63b533937cb265ca7afdafd1383056087b487adf485c9a67678ca19a96a8ee",
+    "tests/interner_core_tests.rs": "2b56e83f4ff6f0955743f06f2b6e082b18c7c4fe7ecf0d456511931fb4066683",
+    "tests/r2_core_tests.rs": "b8126125fb53c20018e666915aa50c8a7e7b5bdaa8ee5ebee337f0cc0d797ff9",
+    "tests/r2_arith_core_tests.rs": "12e61a7c7dbc3e714c23f3a769cea302651df7b6bc18762bdbc0c92ec80e1592",
+    "tests/project_driver_runtime_tests.rs": "10cb8be701b6634bcbd57db103ad6130c50c2732f26b91acc0dcefcb490fd60d"
+  },
+  "branch_base": "b9ded7371d59cc5377b379e54ff287142b5d2308",
+  "merged_origin_main": "f2548e6d05c04a6b44f003af6eb069c075eae349",
+  "previous_delivery_merge": "072565fb52e62056c5e9e1da632343eb7f90eeae",
+  "import_unit_tests": {
+    "command": "cargo test --offline --lib import_budget_tests",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_code": 0,
+    "tests_passed": 6,
+    "tests_failed": 0,
+    "output_log": "/tmp/delivery-final-merged-import-lib.out"
+  }
 }

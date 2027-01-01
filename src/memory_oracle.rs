@@ -314,6 +314,13 @@ impl Machine<'_>{
             SliceFromBuf=>{let v=get(0)?;let Value::Owner(mut p,n,Resource::Buffer)=v else{return Err(invalid("buffer borrow requires owner"));};self.access(&p,0,false)?;let count=get(1)?.word()?;if count<0||count as usize>n{return Err(invalid("buffer view exceeds allocation"));}p.extent=count as usize*8;Ok(Value::View(p,count as usize))},
             MulHi64=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word(((a as i128*b as i128)>>64) as i64))},
             UMulHi64=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word((((a as u64 as u128)*(b as u64 as u128))>>64) as u64 as i64))},
+            // R2/D-R2-ARITH-2: wrapping/saturating i64 scalar forms (the
+            // @wrap_*/@overflow_*/@sat_* runtime lowering); was
+            // Unsupported("intrinsic ...") on every runtime shape.
+            WrappingAdd=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word(a.wrapping_add(b)))},
+            WrappingMul=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word(a.wrapping_mul(b)))},
+            SaturatingAdd=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word(a.saturating_add(b)))},
+            SaturatingSub=>{let a=get(0)?.word()?;let b=get(1)?.word()?;Ok(Value::Word(a.saturating_sub(b)))},
             SliceSubslice {elem_size}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("subslice requires view"));};let start=get(1)?.word()?;let end=get(2)?.word()?;if start<0||end<start||end as usize>n{return Err(invalid("subslice bounds"));}let mut p=self.offset(&p,start as usize*usize::from(elem_size))?;p.extent=(end-start) as usize*usize::from(elem_size);self.access(&p,p.extent,false)?;Ok(Value::View(p,(end-start) as usize))},
             BufWrite=>{let v=get(0)?;let Value::Owner(p,n,Resource::Buffer)=v else{return Err(invalid("buffer store requires owner"));};self.access(&p,0,true)?;let index=get(1)?.word()?;if index>=0&&(index as usize)<n{let at=self.offset(&p,index as usize*8)?;let value=get(2)?;let canon=match &value{Value::Word(w)=>Some(CanonValue::Int(*w)),_=>None};self.raw_write(&at,8,value)?;if let Some(value)=canon{self.observations.push(Observation::HeapWrite {buffer:p.object as u64,offset:index as usize*8,value});}}Ok(Value::Void)},
             SliceGet {elem_size,signed,bits,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("slice read requires view"));};let i=get(1)?.word()?;if i<0||i as usize>=n{return Err(invalid("slice read out of bounds"));}let at=self.offset(&p,i as usize*usize::from(elem_size))?;let value=self.raw_read(&at,usize::from(elem_size),signed.then_some(bits))?;if is_f32{Ok(Value::Word((f32::from_bits(value.word()? as u32) as f64).to_bits() as i64))}else{Ok(value)}},
