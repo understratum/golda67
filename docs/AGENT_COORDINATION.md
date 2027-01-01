@@ -4448,3 +4448,35 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Открыты: #275 (A7 defect-fix),
   #273 (A2 срез 3, D1-фикс по
   промпту), #263 A1 последним.
+- 2027-01-01: PR #273 (A2 срез 3)
+  ПРИОСТАНОВЛЕН до завершения
+  конверсии кодов (head bbb984e,
+  21/21 лично, diff прочитан):
+  конверсия 7 путей D1 сделана
+  верно, но coordinator по сверке
+  sir_verify.rs на head распространяет
+  принцип решения 2e82a7b на ВСЕ
+  превышения бюджетов
+  VerificationLimits: те же счётчики
+  remaining/max_nodes/max_depth=256
+  в structural pass (function-count,
+  work limit, child-count, branch/
+  body/switch/CFG/CFG-body-count)
+  и в target-capability pass
+  (work/depth/width/body/call/CFG
+  limit) обязаны быть E0905 — иначе
+  код зависит от того, какой именно
+  счётчик переполнился первым.
+  Держать E0901: структурные
+  invariant и capability-семантика
+  (slot/type/edge/duplicate/arity/
+  aggregate-form/displacement и т.п.).
+  A2: конвертировать перечисленное
+  тем же budget_error-хелпером
+  (AstNodes для count/work/width,
+  NestingDepth для depth; тексты
+  сообщений без изменений), пины на
+  этих путях (вкл. CFG-count/body-
+  count в p1) обновить на E0905,
+  список — в body; exact-head 21/21.
+  D2/D3 остаются пакетом A4.
