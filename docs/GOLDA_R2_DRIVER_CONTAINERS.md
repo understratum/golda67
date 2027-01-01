@@ -353,6 +353,9 @@ probe, not by preference (each shape was compiled with `golda build` and rejecte
 | `free_buf(...)` used as an expression value | `E0111` (it is void) |
 | keeping a `buf_slice` view alive across a mutating call | `E0901` invalidated borrow |
 | `get_or` over a non-`Array` storage | `E0113` |
+| slice taken from an `OwnedBuf` directly (`(&mut buf).slice(…)`) | `E0100` — use `buf_slice` |
+| helper takes `state: &mut [int]`, writes it, then returns `empty_buf()`; called twice in one scope | `E0901` in the **caller** |
+| fixed array indexed by a loop variable with no bound proof | `E0102` — needs `assert(i < N)` in scope |
 
 So every container in §4.1–§4.3 uses the **split-owner form**, which is also what the merged A6
 core (`selfhost/core/*.gld`) already does:
@@ -421,21 +424,31 @@ Replaces the word-per-node colour at `nodes[node*8+7]`, and is the representatio
 `1u128 << …` sets can move to.
 
 ```
-// words: ceil(nbits/64) int words, in an OwnedBuf (A6 storage)
+// words: ceil(nbits/64) int words, in an OwnedBuf (A6 storage), passed and returned by value
 // state: [0]count [1]nwords [2]owner [3]revision [4]last-result [5]last-error [6]lifecycle [7]nbits
-fn project_bits_new(words: OwnedBuf, state: &mut [int], nbits: int) -> OwnedBuf  // dense
-fn project_bits_reset(words: OwnedBuf, state: &mut [int]) -> OwnedBuf            // count -> 0
-fn project_bits_set(words: OwnedBuf, state: &mut [int], index: int) -> OwnedBuf  // changed -> state[4]
-fn project_bits_clear(words: OwnedBuf, state: &mut [int], index: int) -> OwnedBuf
-fn project_bits_next_set(words: OwnedBuf, state: &mut [int], from: int) -> OwnedBuf  // index -> state[4]
-fn project_bits_free(words: OwnedBuf, state: &mut [int]) -> ()
-// pure observers: caller re-acquires the view per call, never stores it
-fn project_bits_test(words: &[int], nbits: int, index: int) -> int   // 0 | 1 | -22 out of domain
+// handle: ProjectBitsHandle { owner, revision } — captured once, stale after reset/free (-61)
+fn project_bits_init(owner_id: int, nbits: int, state: &mut [int]) -> OwnedBuf
+fn project_bits_ensure(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, nbits: int) -> OwnedBuf
+fn project_bits_reset(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle) -> OwnedBuf   // count -> 0
+fn project_bits_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, index: int) -> OwnedBuf
+fn project_bits_clear(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, index: int) -> OwnedBuf
+fn project_bits_next_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, from: int) -> OwnedBuf
+fn project_bits_free(bits: OwnedBuf, state: &mut [int]) -> int      // status; `free_buf` is void
+// pure observers, over a view the caller re-acquires per call from the owner:
+fn project_bits_test(bits: &[int], nbits: int, index: int) -> int   // 0 | 1 | -22 out of domain
+fn project_bits_is_black(bits: &[int], nbits: int, index: int) -> int
+fn project_bits_color(gray: &[int], black: &[int], nbits: int, index: int) -> int   // 2 | 1 | 0
+// metadata, no borrow of the owner:
 fn project_bits_count(state: &[int]) -> int
-fn project_bits_is_black(gray: &[int], black: &[int], index: int) -> int  // 2 | 1 | 0
+fn project_bits_words_for(nbits: int) -> int
+fn project_bits_shape(state: &[int]) -> bool
 ```
 
-`bits_new` returns the owner and reports failure through `state[4]`/`state[5]` — there is no
+`set`/`clear` answer *did this change the table* in `state[4]` (1 | 0 | -1 refused), so a
+re-set of an already-lit bit is a no-op that leaves `count` alone; `next_set` answers the index or
+`-1`. Both are why the result cannot be a bare status code.
+
+`project_bits_init` returns the owner and reports failure through `state[4]`/`state[5]` — there is no
 `Result<Bits>`: a constructor that must release a partially built owner on every error path
 cannot return one (`E0201` on the in-place form, and linear-owner discipline `#275` B1c
 otherwise forces six `free_buf` ladders). Dense form only: `mode`/small-set promotion is
@@ -707,7 +720,10 @@ step 1; re-run these with the commands in §6.6 rather than trusting this table)
 Extend `tests/project_driver_runtime_tests.rs` (13 tests at head) with at least:
 
 * **R-B1** colour/node capacity agreement for projects of 33, 64, 65 nodes (the §0c/§1.1
-  boundaries) — must be diagnosed, never corrupt.
+  boundaries) — must be diagnosed, never corrupt. **Landed** as
+  `colour_and_node_capacity_agree_at_the_record_boundaries`: 33/64/65-node projects × all eight
+  artifacts, asserting bundle byte identity, one map record per node in id order, and per-node
+  source integrity (31 s).
 * **R-B2** the §0c chain after colour moves: a mis-painted node cannot overflow `stack`.
 * **R-B3** single declaration: limits read from one place, asserted to agree across loader,
   publication, and driver paths (kills the seven copies).
@@ -764,6 +780,10 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
    not a driver constraint to keep forever.
 2. **Bits** (§4.2) in `project_loader.gld` / `project_bundle*.gld`; colour leaves `word 7`.
    Fixes §0c/§1.1. T-B1…T-B6, T-B3 equivalence, R-B1.
+   *In progress*: `selfhost/core/project_bits.gld` landed — dense form, split-owner per §4.0,
+   T-B1…T-B6 plus the representation half of T-B3 and the sign-bit case, **8/8 green at
+   -O0, -O1, -O2, -O3**; R-B1 landed above. Open: the graph-level half of T-B3, the four colour
+   sites in `project_loader.gld:100,112,131,132`, and the `#267` byte-identity re-run after them.
 3. **Worklist** (§4.1); cursor leaves `word 6`, `word 7` removed from the record ⇒
    record table becomes immutable-after-publish. Fixes §0d. T-W1…T-W7, T-R1, R-B2.
 4. **Map** (§4.3) inside `project_source_map.gld` / `project_map_artifact.gld`; kills the
