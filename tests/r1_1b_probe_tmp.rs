@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 //! TEMPORARY R1 slice-1b measurement probe (removed by cleanup before merge).
-//! Measures current shift / rotl / rotr / bit_reverse results and the existing
-//! diagnostics for invalid operand types and counts. No pins, no semantic change.
+//! Measures shift results, bit_reverse availability, and existing diagnostics.
+//! No pins, no semantic change.
 
 use golda::ast::{OptTier, TargetOs};
 use golda::cpu::CpuFeatures;
 use golda::reference_eval::{evaluate, Value};
 
 fn cases() -> Vec<(&'static str, Vec<i64>, Vec<i64>)> {
-    // (type, values, shift counts)
     vec![
         ("u8", vec![1, 128, 255], vec![1, 7, 8, 9, 63]),
         ("u16", vec![1, 32768, 65535], vec![1, 15, 16, 17, 63]),
@@ -19,18 +18,18 @@ fn cases() -> Vec<(&'static str, Vec<i64>, Vec<i64>)> {
     ]
 }
 
-fn names(ks: &[i64]) -> Vec<String> {
+fn shift_names(ks: &[i64]) -> Vec<String> {
     let mut v = Vec::new();
     for k in ks {
         v.push(format!("shl_k{k}"));
         v.push(format!("shr_k{k}"));
+        v.push(format!("shlc_k{k}"));
+        v.push(format!("shrc_k{k}"));
     }
-    v.push("rev_v".into());
-    v.push("rev_c".into());
     v
 }
 
-fn source(ty: &str, v: i64, ks: &[i64]) -> String {
+fn shift_source(ty: &str, v: i64, ks: &[i64]) -> String {
     let mut s = String::new();
     for k in ks {
         s.push_str(&format!(
@@ -39,13 +38,11 @@ fn source(ty: &str, v: i64, ks: &[i64]) -> String {
         s.push_str(&format!(
             "fn shr_k{k}() -> int {{\n    let x: {ty} = {ty}(@black_box({v}))\n    let k: int = @black_box({k})\n    return @int_cast(int, x >> k)\n}}\n"
         ));
+        s.push_str(&format!("fn shlc_k{k}() -> int {{\n    return @int_cast(int, {ty}({v}) << {k})\n}}\n"));
+        s.push_str(&format!("fn shrc_k{k}() -> int {{\n    return @int_cast(int, {ty}({v}) >> {k})\n}}\n"));
     }
-    s.push_str(&format!(
-        "fn rev_v() -> int {{\n    let x: {ty} = {ty}(@black_box({v}))\n    return @bit_reverse(x)\n}}\n"
-    ));
-    s.push_str(&format!("fn rev_c() -> int {{\n    return @bit_reverse({ty}({v}))\n}}\n"));
     s.push_str("fn main() {\n");
-    for n in names(ks) {
+    for n in shift_names(ks) {
         s.push_str(&format!("    println({n}())\n"));
     }
     s.push_str("}\n");
@@ -66,12 +63,12 @@ fn native(src: &str, tag: &str, tier: OptTier) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
 
-fn reference(src: &str, ks: &[i64]) -> Vec<String> {
+fn reference(src: &str, names: &[String]) -> Vec<String> {
     let p = match golda::compile_to_sir_with_tier(src, OptTier::O0) {
         Ok(p) => p,
-        Err(e) => return vec![format!("ERR {e}")],
+        Err(e) => return vec![format!("ERR {}", e.replace('\u{1b}', "").lines().next().unwrap_or(""))],
     };
-    names(ks)
+    names
         .iter()
         .map(|n| {
             let mut fuel = 1_000_000usize;
@@ -85,19 +82,41 @@ fn reference(src: &str, ks: &[i64]) -> Vec<String> {
 }
 
 #[test]
-fn r1_1b_shift_rev_probe() {
+fn r1_1b_shift_probe() {
     for (ty, values, ks) in cases() {
         for v in values {
-            let src = source(ty, v, &ks);
+            let src = shift_source(ty, v, &ks);
+            let names = shift_names(&ks);
             let tag = format!("{ty}_{}", v.to_string().replace('-', "m"));
-            let r = reference(&src, &ks);
+            let r = reference(&src, &names);
             for (tier, label) in [(OptTier::O0, "O0"), (OptTier::O1, "O1"), (OptTier::O2, "O2"), (OptTier::O3, "O3")] {
                 let nat = match native(&src, &format!("{tag}_{label}"), tier) {
                     Ok(l) => l.join(","),
                     Err(e) => format!("ERR {e}"),
                 };
-                println!("R1P {ty} {v} {label} names={} native=[{nat}] ref=[{}]", names(&ks).join(","), r.join(","));
+                println!("R1P {ty} {v} {label} native=[{nat}] ref=[{}]", r.join(","));
             }
+        }
+        // names list printed once per type for decoding
+        println!("R1N {ty} {}", shift_names(&ks).join(","));
+    }
+}
+
+#[test]
+fn r1_1b_bit_reverse_probe() {
+    for (ty, values, _) in cases() {
+        for v in values {
+            let src = format!(
+                "fn rev_v() -> int {{\n    let x: {ty} = {ty}(@black_box({v}))\n    return @bit_reverse(x)\n}}\nfn rev_c() -> int {{\n    return @bit_reverse({ty}({v}))\n}}\nfn main() {{\n    println(rev_v())\n    println(rev_c())\n}}\n"
+            );
+            let names = vec!["rev_v".to_string(), "rev_c".to_string()];
+            let r = reference(&src, &names);
+            let tag = format!("rev_{ty}_{}", v.to_string().replace('-', "m"));
+            let nat = match native(&src, &format!("{tag}_O0"), OptTier::O0) {
+                Ok(l) => l.join(","),
+                Err(e) => format!("ERR {e}"),
+            };
+            println!("R1V {ty} {v} native=[{nat}] ref=[{}]", r.join(","));
         }
     }
 }
@@ -114,17 +133,20 @@ fn r1_1b_diag_probe() {
         ("shl_const_9_u8", "fn f() -> int {\n    return @int_cast(int, u8(1) << 9)\n}\nfn main() {\n    println(f())\n}\n"),
         ("shr_const_neg_int", "fn main() {\n    println(1 >> -1)\n}\n"),
         ("shl_bool", "fn main() {\n    println(true << 1)\n}\n"),
-        ("shl_u8_ok_var", "fn f() -> int {\n    let x: u8 = u8(@black_box(1))\n    let k: int = @black_box(3)\n    return @int_cast(int, x << k)\n}\nfn main() {\n    println(f())\n}\n"),
         ("bit_reverse_float", "fn f() -> int {\n    return @bit_reverse(1.5)\n}\nfn main() {\n    println(f())\n}\n"),
         ("clz_float", "fn f() -> int {\n    return @clz(1.5)\n}\nfn main() {\n    println(f())\n}\n"),
         ("bit_reverse_bool", "fn f() -> int {\n    return @bit_reverse(true)\n}\nfn main() {\n    println(f())\n}\n"),
-        ("bit_reverse_u8_ok", "fn f() -> int {\n    let x: u8 = u8(@black_box(1))\n    return @bit_reverse(x)\n}\nfn main() {\n    println(f())\n}\n"),
+        ("bit_reverse_int_native", "fn f() -> int {\n    return @bit_reverse(@black_box(1))\n}\nfn main() {\n    println(f())\n}\n"),
     ];
     for (name, src) in cases {
         let res = match golda::compile_to_sir_with_tier(src, OptTier::O0) {
             Ok(_) => "OK".to_string(),
-            Err(e) => e.replace('\u{1b}', "").lines().take(2).collect::<Vec<_>>().join(" | "),
+            Err(e) => e.replace('\u{1b}', "").lines().take(1).collect::<Vec<_>>().join(" | "),
         };
-        println!("R1D {name} => {res}");
+        let nat = match native(src, &format!("diag_{name}"), OptTier::O0) {
+            Ok(l) => format!("RUN {}", l.join(",")),
+            Err(e) => e.chars().take(140).collect(),
+        };
+        println!("R1D {name} => {res} || native: {nat}");
     }
 }
