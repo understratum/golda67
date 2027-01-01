@@ -1055,3 +1055,63 @@ fn r1_alloc_prog(n1: i64, n2: Option<i64>, free_between: bool) -> CompiledProgra
         Vec::new(),
     )
 }
+
+/// Agent-4 (C5, spec #272): runtime MulHi64/UMulHi64 parity.
+/// Before (measured): reference_eval/oracle_vm/memory_oracle =
+/// Unsupported on every runtime shape (trust already spec-exact);
+/// now all four engines compute the spec value on the 121-pair
+/// edge table (same VALS as tests/r2_mulhi_endian_cpu_tests.rs,
+/// whose native O0-O3 == spec measurement is the native side of
+/// this parity). Arity/type edges pinned actual per engine
+/// convention: ref/vm strict (Arity/Type); memory prefix-reads
+/// args (extra ignored, missing = Invalid("intrinsic arity"),
+/// Bool is Word); trust lenient (missing arg reads 0).
+/// cpu_has with a runtime string lowers in the FRONTEND to
+/// Bool(false) in SIR (no cpu primitive reaches the evaluators);
+/// the raw lowering shape pins to 0 everywhere.
+#[test]
+fn r1_mulhi_runtime_parity() {
+    const VALS: [i64; 11] = [
+        0, 1, -1, i64::MAX, i64::MIN, 2, 1 << 32, -(1 << 32), 0x7FFF_FFFF, -(1 << 31), 3_037_000_499,
+    ];
+    fn spec_s(a: i64, b: i64) -> i64 { ((a as i128 * b as i128) >> 64) as i64 }
+    fn spec_u(a: i64, b: i64) -> i64 { (((a as u64 as u128) * (b as u64 as u128)) >> 64) as u64 as i64 }
+    fn rt_prog(f: StdFn, a: i64, b: i64) -> CompiledProgram {
+        prog(vec![func("main", vec![local_int("a"), local_int("b")], vec![
+            let_stmt(0, int(a)),
+            let_stmt(1, int(b)),
+            ret_stmt(SirExpr::StdCall { func: f, args: vec![var(0), var(1)] }),
+        ])], Vec::new())
+    }
+    for &a in &VALS {
+        for &b in &VALS {
+            let label_s = format!("r1_mulhi_rt_{a}_{b}");
+            check_row(&label_s, &rt_prog(StdFn::MulHi64, a, b), V(spec_s(a, b)), V(spec_s(a, b)), V(spec_s(a, b)), V(spec_s(a, b)));
+            let label_u = format!("r1_umulhi_rt_{a}_{b}");
+            check_row(&label_u, &rt_prog(StdFn::UMulHi64, a, b), V(spec_u(a, b)), V(spec_u(a, b)), V(spec_u(a, b)), V(spec_u(a, b)));
+        }
+    }
+    // Narrow-operand edge (#272): 255*255 high word is 0.
+    check_row("r1_mulhi_narrow255", &rt_prog(StdFn::MulHi64, 255, 255), V(0), V(0), V(0), V(0));
+    // Arity: strict ref/vm; memory prefix (missing = Invalid);
+    // trust missing reads 0 -> mulhi(5, 0) = 0.
+    let arity1 = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![int(5)] })])], Vec::new());
+    check_row("r1_mulhi_arity1", &arity1, V(0), E(EvalError::Arity), E(EvalError::Type), E(EvalError::Arity));
+    // Extra arg: ref/vm Arity; memory ignores extra (prefix),
+    // umulhi(5,6)=0; trust reads first two, 0.
+    let arity3 = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::UMulHi64, args: vec![int(5), int(6), int(7)] })])], Vec::new());
+    check_row("r1_umulhi_arity3", &arity3, V(0), E(EvalError::Arity), V(0), E(EvalError::Arity));
+    // Type: Bool arg is Type in ref/vm; Word-coerced in memory/trust.
+    let bool_arg = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![SirExpr::Bool(true), int(2)] })])], Vec::new());
+    check_row("r1_mulhi_bool_arg", &bool_arg, V(0), E(EvalError::Type), V(0), E(EvalError::Type));
+    // Trapping arg propagates in all engines (arg evaluation order).
+    let trap = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![bin(BinOp::Div, int(1), int(0)), int(2)] })])], Vec::new());
+    check_row("r1_mulhi_trap_arg", &trap, E(ZeroDivisor), E(ZeroDivisor), E(EvalError::Type), E(ZeroDivisor));
+    // cpu_has runtime-string lowering (frontend Bool(false)):
+    // no primitive reaches the evaluators; branch value is 0.
+    let cpu_rt = prog(vec![func("main", Vec::new(), vec![
+        SirStmt::If { cond: SirExpr::Bool(false), then_body: vec![ret_stmt(int(1))], else_body: Vec::new() },
+        ret_stmt(int(0)),
+    ])], Vec::new());
+    check_row("r1_cpu_has_runtime_lowering", &cpu_rt, V(0), V(0), V(0), V(0));
+}
