@@ -91,7 +91,6 @@
       "program_clone_tests",
       "r1_bit_width_tests",
       "r2_arith_core_tests",
-      "r2_arith_probe2_tmp",
       "r2_arith_u64_tests",
       "r2_core_tests",
       "r2_mulhi_endian_cpu_tests",
