@@ -3,12 +3,12 @@
     "budget": 85,
     "mask": 62,
     "mask_unbounded": 38,
-    "table": 337
+    "table": 338
   },
-  "fingerprint": "5741923fcb70226e",
+  "fingerprint": "b70c0abb0d451fd0",
   "headline": {
     "capacity_hist": {
-      "16": 62,
+      "16": 63,
       "32": 23,
       "64": 27,
       "128": 10,
@@ -17,7 +17,7 @@
       "512": 15,
       "4096": 30
     },
-    "fixed_collections_at_16": 62,
+    "fixed_collections_at_16": 63,
     "mask_sites": 62,
     "mask_sites_unproven": 38,
     "mask_word_domains": [
@@ -1042,6 +1042,15 @@
       "group": "gld",
       "line": 5083,
       "name": "record"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/interner.gld",
+      "group": "gld",
+      "line": 191,
+      "name": "storage"
     },
     {
       "capacity": 8192,

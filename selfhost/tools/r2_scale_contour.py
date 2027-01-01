@@ -477,6 +477,9 @@ def main() -> int:
     ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
     ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
     ap.add_argument("--head", default=os.environ.get("GIT_HEAD", ""))
+    ap.add_argument("--branch-head", default=os.environ.get("GIT_BRANCH_HEAD", ""),
+                    help="the branch commit under test; on pull_request runs the checkout is the "
+                         "synthetic merge ref, so both are recorded rather than conflated")
     args = ap.parse_args()
 
     out = Path(args.output).resolve()
@@ -492,6 +495,7 @@ def main() -> int:
     profiles = args.profiles.split(",")
     head = args.head or subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                        capture_output=True, text=True).stdout.strip()
+    branch_head = args.branch_head or head
 
     ladder = json.loads(LADDER_LEDGER.read_text())["ladder"] if LADDER_LEDGER.exists() else []
     known = {(r["rung"], r["shape"]): r for r in ladder}
@@ -534,7 +538,8 @@ def main() -> int:
                   f"peak_kib={row['peak_kib']} bytes={row['source_bytes']} sha={row['source_sha256'][:12]} "
                   f"msg=\"{row['message'][:90]}\"", flush=True)
             (out / "contour.json").write_text(json.dumps(dict(
-                schema="golda.r2.scale-contour.v1", head=head, budget_seconds=args.budget,
+                schema="golda.r2.scale-contour.v1", head=head, branch_head=branch_head,
+            budget_seconds=args.budget,
                 repeats=args.repeats, elapsed_s=round((time.monotonic_ns() - started) / 1e9, 1),
                 inventory_fingerprint=inventory["fingerprint"],
                 inventory_counts=inventory.get("counts"), rows=table), indent=2) + "\n")
@@ -549,7 +554,7 @@ def main() -> int:
     summary = summarize(table, inventory["mask_domains"])
     summary["walls"] = walls
     failures = gate(table, summary)
-    receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head,
+    receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head, branch_head=branch_head,
                    method=("one compiler process per cell; wall time monotonic; cpu and peak RSS from "
                            "os.wait4 rusage of that process; objects counted from black_box declarations "
                            "in the generated source (sha256 recorded per cell); median of repeats; a cell "
@@ -570,6 +575,8 @@ def main() -> int:
     print(f"R2_SCALE_RECEIPTS {out / 'contour.json'} rows={len(table)}")
 
     body = markdown(summary, table, head, args.budget, args.repeats, inventory, failures)
+    if branch_head != head:
+        body = body.replace(f"head `{head[:7]}`", f"head `{head[:7]}` (merge ref), branch head `{branch_head[:7]}`", 1)
     (out / "contour.md").write_text(body)
     if args.annotate:
         # The sandbox driving this slice has no toolchain and cannot read Actions logs or job
