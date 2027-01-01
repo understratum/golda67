@@ -71,6 +71,7 @@
       "inline_policy_gate_tests",
       "input_budget_tests",
       "int_cast_bitint_tests",
+      "interner_core_tests",
       "interprocedural_byte_contract_tests",
       "interprocedural_owner_field_tests",
       "ip_address_parse_tests",
