@@ -20,7 +20,7 @@ jobs:
         run: |
           rc=0
           cargo test --release --test r1_1b_probe_tmp -- --nocapture --test-threads=1 --include-ignored > r1b.raw 2>&1 || rc=$?
-          { echo "rc=$rc sha=$GITHUB_SHA"; grep "^R1P \|^R1D \|^R1V \|^R1N \|panicked" r1b.raw | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-2500; } > r1b.txt
+          { echo "rc=$rc sha=$GITHUB_SHA"; grep "^R1P \|^R1D \|^R1V \|^R1N \|^R1S \|panicked" r1b.raw | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-2500; } > r1b.txt
           tail -3 r1b.txt
       - name: Post probe output to PR
         shell: bash
