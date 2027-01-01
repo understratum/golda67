@@ -55,7 +55,7 @@ return 37}
     #[test]
     fn partial_completion_and_collisions_never_clobber_or_launch_early(){
         let t=Temp::new();let entry=t.0.join("entry.gld");fs::write(&entry,"// root\n").unwrap();let input=child(&t);for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("driver{i}"));exe(bytes,&tool);
-            for(index,phase,bits)in[(1,4,0),(3,5,1),(5,6,3),(6,7,7),(7,7,7)]{let p=paths(&t,&format!("{i}-{index}"));fs::write(&p[index],b"preserve").unwrap();let r=ready(&tool,&entry,&input,&p);status(&r,1,&format!("driver status -17 phase {phase} completed {bits} cleanup 0 diagnostic 0 wait -1\n"));assert_eq!(fs::read(&p[index]).unwrap(),b"preserve");assert!(!p[0].exists()&&!p[2].exists()&&!p[4].exists());if index==7{assert!(!p[6].exists());}if index<6{assert!(!p[6].exists()&&!p[7].exists());}}
+            for(index,phase,bits)in[(1,4,0),(3,5,0),(5,6,3),(6,7,7),(7,7,7)]{let p=paths(&t,&format!("{i}-{index}"));fs::write(&p[index],b"preserve").unwrap();let r=ready(&tool,&entry,&input,&p);status(&r,1,&format!("driver status -17 phase {phase} completed {bits} cleanup 0 diagnostic 0 wait -1\n"));assert_eq!(fs::read(&p[index]).unwrap(),b"preserve");assert!(!p[0].exists()&&!p[2].exists()&&!p[4].exists());if index==3{assert!(!p[1].exists(),"bundle and map are never committed apart");}if index==7{assert!(!p[6].exists());}if index<6{assert!(!p[6].exists()&&!p[7].exists());}}
             let mut p=paths(&t,&format!("{i}-alias"));p[7]=p[6].clone();status(&ready(&tool,&entry,&input,&p),1,"driver status -17 phase 7 completed 7 cleanup 0 diagnostic 0 wait -1\n");assert!(!p[6].exists());
             let p=paths(&t,&format!("{i}-link"));symlink(&entry,&p[6]).unwrap();status(&ready(&tool,&entry,&input,&p),1,"driver status -17 phase 7 completed 7 cleanup 0 diagnostic 0 wait -1\n");assert_eq!(fs::read(&entry).unwrap(),b"// root\n");
         }
@@ -67,6 +67,197 @@ return 37}
     #[test]
     fn missing_and_invalid_ready_executables_are_not_source_compilation(){
         let t=Temp::new();let entry=t.0.join("entry");fs::write(&entry,b"this source is not parsed as a Golda program").unwrap();let invalid=t.0.join("invalid");fs::write(&invalid,[255,0,254]).unwrap();for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("driver{i}"));exe(bytes,&tool);let p=paths(&t,&format!("{i}-missing"));status(&ready(&tool,&entry,&t.0.join("missing"),&p),1,"driver status -2 phase 6 completed 3 cleanup 0 diagnostic 0 wait -1\n");assert!(!p[5].exists()&&!p[6].exists());let p=paths(&t,&format!("{i}-invalid"));status(&ready(&tool,&entry,&invalid,&p),1,"driver status -8 phase 8 completed 15 cleanup 0 diagnostic 0 wait -1\n");assert_eq!(fs::read(&p[5]).unwrap(),[255,0,254]);assert_eq!(fs::metadata(&p[6]).unwrap().len(),0);assert_eq!(fs::metadata(&p[7]).unwrap().len(),0);}
+    }
+    #[test]
+    fn binding_policy_refuses_symlink_and_dot_dot_paths_without_publishing(){
+        let t=Temp::new();let deep=t.0.join("deep dir");fs::create_dir(&deep).unwrap();
+        let sibling=t.0.join("sibling dir");fs::create_dir(&sibling).unwrap();let outside=sibling.join("outside.gld");fs::write(&outside,"// outside\n").unwrap();
+        fs::write(deep.join("entry.gld"),"import \"../sibling dir/outside.gld\"\n// root\n").unwrap();
+        let alias=deep.join("aliased module.gld");symlink(&outside,&alias).unwrap();
+        fs::write(deep.join("linked.gld"),"import \"aliased module.gld\"\n// root\n").unwrap();
+        fs::write(deep.join("plain.gld"),"import \"outside.gld\"\n// root\n").unwrap();fs::write(deep.join("outside.gld"),"// plain\n").unwrap();
+        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("bind{i}"));exe(bytes,&tool);
+            // A recorded path with a dot-dot component is refused with the kernel
+            // confinement errno, before any descriptor is opened for the policy pass.
+            let p=paths(&t,&format!("{i}-dots"));
+            status(&snapshot(&tool,&deep.join("entry.gld"),&p),1,"driver status -18 phase 3 completed 0 cleanup 0 diagnostic 0 wait -1\n");
+            for path in &p{assert!(!path.exists());}
+            // A symlinked dependency loads (the loader reads through the link) but the
+            // policy open refuses every symlink component, so nothing is published.
+            let p=paths(&t,&format!("{i}-alias"));
+            status(&snapshot(&tool,&deep.join("linked.gld"),&p),1,"driver status -40 phase 3 completed 0 cleanup 0 diagnostic 0 wait -1\n");
+            for path in &p{assert!(!path.exists());}
+            // A relative entry anchors the policy at the cwd and still publishes both
+            // names; confinement is not an absolute-path-only privilege.
+            let p=paths(&t,&format!("{i}-cwd"));
+            let mut c=crate::spawn::executable_command(Path::new(&tool));c.current_dir(&deep).arg("snapshot").arg("plain.gld").args(&p[..4]);
+            status(&crate::spawn::output_command(&mut c,Path::new(&tool)),0,"driver status 0 phase 9 completed 3 cleanup 0 diagnostic 0 wait -1\n");
+            let(size,records)=read_map(&p[3]);assert_eq!(records.len(),2);assert_eq!(size,fs::read(&p[1]).unwrap().len());
+            assert!(String::from_utf8_lossy(&records[0].1).ends_with("outside.gld"));assert!(String::from_utf8_lossy(&records[1].1).ends_with("plain.gld"));
+        }
+    }
+    #[test]
+    fn identity_gate_reforges_stale_records_without_leaving_descriptors(){
+        let t=Temp::new();let dir=t.0.join("dir with space");fs::create_dir(&dir).unwrap();
+        let sibling=t.0.join("sibling dir");fs::create_dir(&sibling).unwrap();fs::write(sibling.join("outside.gld"),"OUT\n").unwrap();
+        let first=dir.join("first file.gld");fs::write(&first,"AAAA\n").unwrap();
+        let second=dir.join("second file.gld");fs::write(&second,"BBBBB\n").unwrap();
+        let link=dir.join("link to first.gld");symlink(&first,&link).unwrap();
+        let dots=format!("{}/../sibling dir/outside.gld",dir.display());
+        let p=t.0.join("gate.gld");fs::write(&p,source("selfhost/driver/project_binding.gld",r#"
+fn copy(pool: &mut [u8], at: int, text: str) -> int {
+for i in 0..len(text) { pool[at + i] = u8(str_byte_at(text, i)) }
+return at + len(text) }
+fn recorded(pool: &[u8], at: int, end: int, out: &mut [int]) -> int {
+let name: &[u8] = pool
+let mut record: [u8; 144] = [u8(0); 144]
+let used = host_fstatat(bytes_as_str(name.slice(at, end)), &mut record, 0)
+if used < 0 { return used }
+out[0] = host_metadata_word(&record, 0)
+out[1] = host_metadata_word(&record, 8)
+out[2] = host_metadata_word(&record, 48)
+return 0 }
+fn descriptors(path: str) -> int {
+let fd = host_open_dir(path)
+if fd < 0 { return fd }
+let mut raw: [u8; 4096] = [u8(0); 4096]
+let data: &mut [u8] = &mut raw
+let mut total = 0
+let mut used = host_read_dir(fd, data)
+while used > 0 {
+let mut at = 0
+while at < used {
+let size = i64(data[at + 16]) + (i64(data[at + 17]) << 8)
+if size < 24 { total = -1
+used = 0
+break }
+total = total + 1
+at = at + size }
+used = host_read_dir(fd, data) }
+if host_close(fd) < 0 { return -5 }
+return total }
+fn main() -> int {
+let mut raw: [u8; 512] = [u8(0); 512]
+let pool: &mut [u8] = &mut raw
+let a_end = copy(pool, 0, host_arg_at(1))
+let b_end = copy(pool, a_end, host_arg_at(2))
+let l_end = copy(pool, b_end, host_arg_at(3))
+let e_end = copy(pool, l_end, host_arg_at(4))
+let used = copy(pool, e_end, host_arg_at(5))
+let paths: &[u8] = pool
+let text = paths.slice(0, used)
+let mut a: [int; 3] = [0; 3]
+assert(recorded(text, 0, a_end, &mut a) == 0)
+let mut b: [int; 3] = [0; 3]
+assert(recorded(text, a_end, b_end, &mut b) == 0)
+let mut l: [int; 3] = [0; 3]
+assert(recorded(text, b_end, l_end, &mut l) == 0)
+let mut r: [int; 3] = [0; 3]
+assert(recorded(text, e_end, used, &mut r) == 0)
+let mut sraw: [u8; 256] = [u8(0); 256]
+let scratch: &mut [u8] = &mut sraw
+let mut table: [int; 16] = [0; 16]
+let nodes: &mut [int] = &mut table
+let mut sequence: [int; 2] = [0; 2]
+let order: &mut [int] = &mut sequence
+order[0] = 0
+order[1] = 1
+let before = descriptors("/proc/self/fd")
+assert(before > 0)
+for round in 0..16 {
+nodes[2] = 0
+nodes[3] = a_end
+nodes[5] = a[2]
+nodes[10] = a_end
+nodes[11] = b_end - a_end
+nodes[13] = b[2]
+nodes[0] = a[0]
+nodes[1] = a[1]
+nodes[8] = b[0]
+nodes[9] = b[1]
+assert(project_bind_check(text, nodes, order, scratch) == 0)
+assert(project_bind_check(text, nodes, order, scratch) == 0)
+nodes[0] = a[0] + 1
+assert(project_bind_check(text, nodes, order, scratch) == -116)
+nodes[0] = a[0]
+nodes[9] = b[1] + 1
+assert(project_bind_check(text, nodes, order, scratch) == -116)
+nodes[9] = b[1]
+nodes[13] = b[2] + 1
+assert(project_bind_check(text, nodes, order, scratch) == -116)
+nodes[13] = b[2]
+nodes[10] = b_end
+nodes[11] = l_end - b_end
+nodes[8] = l[0]
+nodes[9] = l[1]
+nodes[13] = l[2]
+assert(project_bind_check(text, nodes, order, scratch) == -40)
+nodes[10] = a_end
+nodes[11] = b_end - a_end
+nodes[8] = b[0]
+nodes[9] = b[1]
+nodes[13] = b[2]
+nodes[10] = l_end
+nodes[11] = e_end - l_end
+assert(project_bind_check(text, nodes, order, scratch) == -18)
+nodes[10] = used
+assert(project_bind_check(text, nodes, order, scratch) == -22)
+nodes[2] = e_end
+nodes[3] = used - e_end
+nodes[5] = r[2]
+nodes[10] = e_end
+nodes[11] = used - e_end
+nodes[0] = r[0]
+nodes[1] = r[1]
+nodes[8] = r[0]
+nodes[9] = r[1]
+nodes[13] = r[2]
+assert(project_bind_check(text, nodes, order, scratch) == 0)
+nodes[2] = 0
+nodes[3] = a_end
+nodes[10] = a_end
+nodes[11] = b_end - a_end
+nodes[0] = a[0]
+nodes[1] = a[1]
+nodes[8] = b[0]
+nodes[9] = b[1]
+nodes[13] = b[2] }
+assert(descriptors("/proc/self/fd") == before)
+println("bound")
+return 0 }
+"#)).unwrap();
+        for(i,bytes)in arts(&p).iter().enumerate(){let tool=t.0.join(format!("gate{i}"));exe(bytes,&tool);
+            let mut c=crate::spawn::executable_command(Path::new(&tool));c.current_dir(&t.0).arg(&first).arg(&second).arg(&link).arg(&dots).arg("dir with space/first file.gld").env("SHOULD_NOT_REACH_CHILD","yes");
+            let r=crate::spawn::output_command(&mut c,Path::new(&tool));ok(&r);assert_eq!(r.stdout,b"bound\n");assert!(r.stderr.is_empty());}
+    }
+    #[test]
+    fn produced_driver_binaries_need_no_toolchain_in_path(){
+        let t=Temp::new();let trap=t.0.join("trap bin");fs::create_dir(&trap).unwrap();let log=trap.join("invoked.log");
+        for name in ["cargo","rustc","rustup","gcc","cc","g++","clang","ld","ld.lld","make","python","python3"]{
+            let p=trap.join(name);fs::write(&p,format!("#!/bin/sh\nprintf '%s\\n' {name} >> '{}'\nexit 127\n",log.display())).unwrap();
+            fs::set_permissions(&p,fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode()&0o111,0o111);}
+        // Positive control first: the trap really records, so an empty log means
+        // "no helper was executed", not "the trap was inert".
+        let mut probe=Command::new(trap.join("cargo"));run(&mut probe);assert_eq!(fs::read_to_string(&log).unwrap().trim(),"cargo");fs::remove_file(&log).unwrap();
+        let entry=t.0.join("entry with space.gld");fs::write(&entry,"// root\n").unwrap();let input=child(&t);
+        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("fresh{i}"));exe(bytes,&tool);
+            // No PT_INTERP and no PT_DYNAMIC: the emitted image is static, so no
+            // dynamic loader can pull a helper in either.
+            let image=fs::read(&tool).unwrap();assert_eq!(&image[..4],b"\x7fELF");
+            let phoff=u64::from_le_bytes(image[32..40].try_into().unwrap())as usize;
+            for n in 0..u16::from_le_bytes(image[54..56].try_into().unwrap())as usize{let at=phoff+n*56;let kind=u32::from_le_bytes(image[at..at+4].try_into().unwrap());assert_ne!(kind,3,"PT_INTERP");assert_ne!(kind,2,"PT_DYNAMIC");}
+            let p=paths(&t,&format!("fresh{i}"));
+            let snap=paths(&t,&format!("fresh{i}-snapshot"));
+            let mut snapshot=crate::spawn::executable_command(Path::new(&tool));
+            snapshot.arg("snapshot").arg(&entry).args(&snap[..4]).env_clear().env("PATH",&trap);
+            status(&crate::spawn::output_command(&mut snapshot,Path::new(&tool)),0,"driver status 0 phase 9 completed 3 cleanup 0 diagnostic 0 wait -1\n");
+            let mut run_ready=crate::spawn::executable_command(Path::new(&tool));
+            run_ready.arg("run-ready").arg(&entry).arg(&input).args(&p).args(["a b",""]).env_clear().env("PATH",&trap);
+            status(&crate::spawn::output_command(&mut run_ready,Path::new(&tool)),37,"driver status 0 phase 9 completed 31 cleanup 0 diagnostic 0 wait 9472\n");
+            assert_eq!(fs::read(&p[6]).unwrap().len(),81920);
+            assert!(!log.exists(),"the produced binaries invoked a toolchain helper through PATH");
+        }
     }
     #[test]
     fn allocator_failures_release_every_partial_owner_before_any_publication(){
