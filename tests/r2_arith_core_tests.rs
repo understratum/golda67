@@ -44,6 +44,16 @@ const CASES: &[(&str, &str, &str, bool, i64)] = &[
     ("mul", "4294967296", "4294967296", false, 0),
 ];
 
+// Indices of cases that also get a raw int kernel (div/mod, ok, divisor not 0 or -1).
+fn raw_cases() -> Vec<usize> {
+    CASES
+        .iter()
+        .enumerate()
+        .filter(|(_, (op, _, b, ok, _))| matches!(*op, "div" | "mod") && *ok && *b != "0" && *b != "-1")
+        .map(|(k, _)| k)
+        .collect()
+}
+
 fn program_source() -> String {
     let mut src = String::from(CORE);
     for (k, (op, a, b, _, _)) in CASES.iter().enumerate() {
@@ -54,15 +64,17 @@ fn program_source() -> String {
             "fn val_{k}() -> int {{\n    let r = chk_{op}({a}, {b})\n    return r.value\n}}\n"
         ));
     }
-    for (k, (op, a, b, ok, _)) in CASES.iter().enumerate() {
-        if matches!(*op, "div" | "mod") && *ok && *b != "0" && *b != "-1" {
-            let sym = if *op == "div" { "/" } else { "%" };
-            src.push_str(&format!("fn raw_{k}() -> int {{\n    return ({a}) {sym} ({b})\n}}\n"));
-        }
+    for k in raw_cases() {
+        let (op, a, b, _, _) = CASES[k];
+        let sym = if op == "div" { "/" } else { "%" };
+        src.push_str(&format!("fn raw_{k}() -> int {{\n    return ({a}) {sym} ({b})\n}}\n"));
     }
     src.push_str("fn main() {\n");
     for k in 0..CASES.len() {
         src.push_str(&format!("    println(ok_{k}())\n    println(val_{k}())\n"));
+    }
+    for k in raw_cases() {
+        src.push_str(&format!("    println(raw_{k}())\n"));
     }
     src.push_str("}\n");
     src
@@ -104,7 +116,16 @@ fn native_output(src: &str, tag: &str, tier: OptTier) -> Vec<String> {
 }
 
 fn check_native(lines: &[String], tag: &str) {
-    assert_eq!(lines.len(), CASES.len() * 2, "{tag}: line count");
+    let raw = raw_cases();
+    assert_eq!(lines.len(), CASES.len() * 2 + raw.len(), "{tag}: line count");
+    for (i, k) in raw.iter().enumerate() {
+        let (op, a, b, _, value) = CASES[*k];
+        assert_eq!(
+            lines[CASES.len() * 2 + i].parse::<i64>().expect("raw int line"),
+            value,
+            "{tag}: raw kernel mismatch for {op}({a}, {b})"
+        );
+    }
     for (k, (op, a, b, ok, value)) in CASES.iter().enumerate() {
         let got_ok = &lines[2 * k];
         let want_ok = if *ok { "true" } else { "false" };
