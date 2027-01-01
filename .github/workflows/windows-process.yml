@@ -8,7 +8,7 @@ permissions:
 jobs:
   process-native:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUST_MIN_STACK: '16777216'
     steps:
@@ -28,6 +28,35 @@ jobs:
           cargo test --test windows_process_tests native_windows_executes_process_images_and_compares_exit_codes -- --exact --nocapture 2>&1 | Tee-Object -FilePath tmp_bench/windows_process/test-stdout.txt
 
           exit $LASTEXITCODE
+      # C3: the suite above was previously the whole process gate - a bare
+      # `cargo test` with no validation that the PE images were really executed
+      # on this host, that every native image produced its marker, or that the
+      # manifest matches the built set. The gate re-runs it fail-closed.
+      - name: Validate process native evidence
+        shell: pwsh
+        run: |
+          python selfhost/tools/r1_compare_windows_linux.py process-gate
+          exit $LASTEXITCODE
+      - name: Execute R1 Linux<->Windows parity corpus on Windows
+        shell: pwsh
+        run: |
+          python selfhost/tools/r1_compare_windows_linux.py native-gate
+          exit $LASTEXITCODE
+      - name: Compare parity observations against the committed Linux baseline
+        shell: pwsh
+        run: |
+          python selfhost/tools/r1_compare_windows_linux.py compare --linux selfhost/tests/windows/observations-linux.json --windows tmp_bench/windows_parity/windows-all.json
+          exit $LASTEXITCODE
+      - name: Publish parity table into the run summary
+        if: always()
+        shell: pwsh
+        run: |
+          $table = 'tmp_bench/windows_parity/parity-table.md'
+          if (Test-Path $table) {
+            Get-Content $table | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } else {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'R1 parity table unavailable: no comparison was produced'
+          }
       - name: Comment failure tail on PR
         if: failure()
         shell: pwsh
@@ -54,6 +83,62 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-process-native-evidence
+          # Per-case run directories are deliberately not uploaded: a case may
+          # legally create a name that the artifact uploader rejects (':' is an
+          # alternate-data-stream separator on NTFS and an ordinary byte on
+          # ext4). The observation JSON already carries the hex-encoded name and
+          # size of every file left behind, so nothing is lost.
           path: |
-            tmp_bench/windows_process/
+            tmp_bench/windows_process/*.json
+            tmp_bench/windows_process/*.log
+            tmp_bench/windows_process/images/*.exe
+            tmp_bench/windows_process/images/manifest.json
+            tmp_bench/windows_parity/*.json
+            tmp_bench/windows_parity/images/windows/*.exe
+          if-no-files-found: warn
+  parity-linux:
+    # The Linux half of the same corpus, executed as ELF images on Linux. This
+    # is the leg that produced selfhost/tests/windows/observations-linux.json;
+    # keeping it in PR checks means a divergence can never be blamed on "the
+    # other host was never run".
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      # C3 (linux half): the corpus returns its invariant mask as the exit status,
+      # which Unix truncates to 8 bits, so a probe >= 8 could fail unseen here. The
+      # gate below reads the mask the corpus now emits on stdout instead, and it must
+      # run even when the test step is red - that is exactly when its annotations are
+      # the only readable report (Actions logs and artifacts are not always
+      # downloadable, hence R1_LINUX_EVIDENCE / R1_LINUX_MASKS).
+      - name: Execute R1 parity corpus as native Linux images
+        continue-on-error: true
+        run: |
+          mkdir -p tmp_bench/windows_parity
+          cargo test --test windows_process_tests r1_parity_windows_linux_corpus -- --exact --nocapture \
+            > tmp_bench/windows_parity/cargo.log 2>&1
+          echo $? > tmp_bench/windows_parity/cargo.rc
+          tail -n 60 tmp_bench/windows_parity/cargo.log
+      - name: Validate Linux native evidence (emitted invariant mask)
+        if: always()
+        run: |
+          python3 selfhost/tools/r1_compare_windows_linux.py linux-gate
+          exit $?
+      - name: Verify fresh observations against the committed Linux baseline
+        if: always()
+        run: |
+          python3 selfhost/tools/r1_compare_windows_linux.py verify-baseline \
+            --fresh tmp_bench/windows_parity/linux-all.json \
+            --baseline selfhost/tests/windows/observations-linux.json
+      - name: Preserve Linux observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-parity-linux-observations
+          path: |
+            tmp_bench/windows_parity/*.json
+            tmp_bench/windows_parity/cargo.log
+            tmp_bench/windows_parity/images/linux/*.elf
           if-no-files-found: warn
