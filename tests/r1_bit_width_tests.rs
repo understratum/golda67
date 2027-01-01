@@ -276,3 +276,93 @@ fn invalid_operand_and_shift_count_use_existing_diagnostics() {
         assert!(err.contains(code), "{name}: expected {code}, got {err}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// R1 slice 1c: shift results wrap to the BitInt operand width in int context.
+// Spec: shl = (x << k) wrapped to n bits; shr = x >> k (arithmetic for signed,
+// logical for unsigned) wrapped to n bits. Counts {0,1,n-1,n,n+1,63}; runtime
+// (@black_box) and constant (folded) forms. Expected values from the spec, not
+// from the compiler. Probe facts: PR #270 (measured before this slice).
+// ---------------------------------------------------------------------------
+
+const SHIFT_MATRIX: &[(&str, i64, &[&str], &[i64])] = &[
+    ("u8", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, 128, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u8", 128, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[128, 128, 128, 128, 0, 64, 0, 64, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u8", 255, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[255, 255, 255, 255, 254, 127, 254, 127, 128, 1, 128, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u16", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, 32768, 0, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u16", 32768, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[32768, 32768, 32768, 32768, 0, 16384, 0, 16384, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u16", 65535, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[65535, 65535, 65535, 65535, 65534, 32767, 65534, 32767, 32768, 1, 32768, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u32", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k31", "shr_k31", "shlc_k31", "shrc_k31", "shl_k32", "shr_k32", "shlc_k32", "shrc_k32", "shl_k33", "shr_k33", "shlc_k33", "shrc_k33", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, 2147483648, 0, 2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("u32", 2147483648, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k31", "shr_k31", "shlc_k31", "shrc_k31", "shl_k32", "shr_k32", "shlc_k32", "shrc_k32", "shl_k33", "shr_k33", "shlc_k33", "shrc_k33", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[2147483648, 2147483648, 2147483648, 2147483648, 0, 1073741824, 0, 1073741824, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("i8", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, -128, 0, -128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("i8", -1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-1, -1, -1, -1, -2, -1, -2, -1, -128, -1, -128, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+    ("i8", -128, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k7", "shr_k7", "shlc_k7", "shrc_k7", "shl_k8", "shr_k8", "shlc_k8", "shrc_k8", "shl_k9", "shr_k9", "shlc_k9", "shrc_k9", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-128, -128, -128, -128, 0, -64, 0, -64, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+    ("i16", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, -32768, 0, -32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("i16", -1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-1, -1, -1, -1, -2, -1, -2, -1, -32768, -1, -32768, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+    ("i16", -32768, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k15", "shr_k15", "shlc_k15", "shrc_k15", "shl_k16", "shr_k16", "shlc_k16", "shrc_k16", "shl_k17", "shr_k17", "shlc_k17", "shrc_k17", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-32768, -32768, -32768, -32768, 0, -16384, 0, -16384, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+    ("i32", 1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k31", "shr_k31", "shlc_k31", "shrc_k31", "shl_k32", "shr_k32", "shlc_k32", "shrc_k32", "shl_k33", "shr_k33", "shlc_k33", "shrc_k33", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[1, 1, 1, 1, 2, 0, 2, 0, -2147483648, 0, -2147483648, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("i32", -1, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k31", "shr_k31", "shlc_k31", "shrc_k31", "shl_k32", "shr_k32", "shlc_k32", "shrc_k32", "shl_k33", "shr_k33", "shlc_k33", "shrc_k33", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-1, -1, -1, -1, -2, -1, -2, -1, -2147483648, -1, -2147483648, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+    ("i32", -2147483648, &["shl_k0", "shr_k0", "shlc_k0", "shrc_k0", "shl_k1", "shr_k1", "shlc_k1", "shrc_k1", "shl_k31", "shr_k31", "shlc_k31", "shrc_k31", "shl_k32", "shr_k32", "shlc_k32", "shrc_k32", "shl_k33", "shr_k33", "shlc_k33", "shrc_k33", "shl_k63", "shr_k63", "shlc_k63", "shrc_k63"], &[-2147483648, -2147483648, -2147483648, -2147483648, 0, -1073741824, 0, -1073741824, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1]),
+];
+
+fn shift_matrix_program(ty: &str, v: i64, names: &[&str]) -> String {
+    let mut s = String::new();
+    for name in names {
+        let (op, k) = name.split_once("_k").expect("shift name");
+        let k: i64 = k.parse().expect("count");
+        let (sym, constant) = match op {
+            "shl" => ("<<", false),
+            "shr" => (">>", false),
+            "shlc" => ("<<", true),
+            _ => (">>", true),
+        };
+        if constant {
+            s.push_str(&format!("fn {name}() -> int {{\n    return @int_cast(int, {ty}({v}) {sym} {k})\n}}\n"));
+        } else {
+            s.push_str(&format!(
+                "fn {name}() -> int {{\n    let x: {ty} = {ty}(@black_box({v}))\n    let k: int = @black_box({k})\n    return @int_cast(int, x {sym} k)\n}}\n"
+            ));
+        }
+    }
+    s.push_str("fn main() {\n");
+    for name in names {
+        s.push_str(&format!("    println({name}())\n"));
+    }
+    s.push_str("}\n");
+    s
+}
+
+fn reference_named(src: &str, names: &[&str]) -> Vec<i64> {
+    let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("sir");
+    names
+        .iter()
+        .map(|n| {
+            let mut fuel = 1_000_000usize;
+            match evaluate(&p, n, &[], &mut fuel) {
+                Ok(Value::Int(i)) => i,
+                other => panic!("reference {n}: unexpected {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn shift_results_wrap_to_operand_width_native_and_reference() {
+    for &(ty, v, names, want) in SHIFT_MATRIX {
+        let tag = format!("shiftm_{ty}_{}", v.to_string().replace('-', "m"));
+        let src = shift_matrix_program(ty, v, names);
+        assert_eq!(reference_named(&src, names), want, "reference_eval {ty} {v}");
+        for (tier, label) in [
+            (OptTier::O0, "O0"),
+            (OptTier::O1, "O1"),
+            (OptTier::O2, "O2"),
+            (OptTier::O3, "O3"),
+        ] {
+            assert_eq!(
+                native_run(&src, &format!("{tag}_{label}"), tier),
+                want,
+                "native {label} {ty} {v}"
+            );
+        }
+    }
+}
