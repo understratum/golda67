@@ -356,6 +356,10 @@ probe, not by preference (each shape was compiled with `golda build` and rejecte
 | slice taken from an `OwnedBuf` directly (`(&mut buf).slice(…)`) | `E0100` — use `buf_slice` |
 | helper takes `state: &mut [int]`, writes it, then returns `empty_buf()`; called twice in one scope | `E0901` in the **caller** |
 | fixed array indexed by a loop variable with no bound proof | `E0102` — needs `assert(i < N)` in scope |
+| owner consumed in one `match` arm, rebound in the sibling arm | `E0201` — arms are not treated as exclusive |
+| `defer { free(owner) }` plus a later `buf_slice(owner, …)`, or a later rebind in a loop | `E0901` indirect loan escapes / `E0201` use of moved |
+| nine owner round-trips in one function (`project_graph` shape) | `E0901: borrow solver work limit` at `-O2`/`-O3`; `-O0`/`-O1` pass |
+| `buf_slice` loan of an owner returned by a container function, passed on with its state array | `E0901` (both wordings); the same shape over an owner from `r2_alloc_words` and a fixed array compiles |
 
 So every container in §4.1–§4.3 uses the **split-owner form**, which is also what the merged A6
 core (`selfhost/core/*.gld`) already does:
@@ -465,6 +469,22 @@ dropped, see §4.2 note 8 and §8.1.
    `nodes[node*8+7]` for `node ≥ capacity` writes **into the next record's `device` field**
    rather than faulting — the only thing preventing it is `:26`'s node cap. `bits_*` return
    `-22` for `index < 0`, `index >= nbits`. This closes §R2 exit 3's "no silent alias". (I2)
+9. **Two caller shapes, both shipped, pinned against each other (step 2).** `project_bits_read`
+   answers a point query through the owner (`state[4]` = 0 | 1 | −1, reason in `state[5]`), and
+   `project_bits_set_view` / `clear_view` / `read_view` answer the same operations through a
+   caller-owned `&mut [int]` of exactly `state[1]` words. The view forms exist because a traversal
+   cannot use the owner forms at all four tiers: nine owner round-trips in `project_graph` clear
+   `-O0`/`-O1` and fail `-O2`/`-O3` with `E0901: borrow solver work limit`, while a `buf_slice` loan
+   of an owner that a container function returned cannot escape into a call alongside its own state
+   array (`E0901`, both wordings, measured in `selfhost/core` probes). `project_bits_retire` is the
+   metadata half of `project_bits_free`, for callers that retire with the `free_buf` builtin the way
+   `project_heap.gld:87-92` does. **T-B10** runs one operation sequence through both forms and
+   compares `state[0]`, `state[3]`, `state[4]`, `state[5]` and every bit, so the forms cannot drift.
+   Consequence for the migration: the graph bitmaps must be **caller-owned word arrays passed in as
+   lane slices** (the `stack`/`order` pattern), not `OwnedBuf`s created inside `project_graph`.
+   That is the shape step 2's loader patch will take; the patch as written first (owners inside
+   `project_graph`) was reverted rather than shipped at two tiers out of four.
+
 2. **Three colours as two bitmaps** (`gray`, `black`), never a 2-bit-packed word: packing
    invites `1u128 << 2*i` shift idioms that A2's pins guard (`#270`/`#271` must not regress).
    `color(i) = black(i) ? 2 : gray(i) ? 1 : 0` is a **pure function**, so
@@ -780,10 +800,17 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
    not a driver constraint to keep forever.
 2. **Bits** (§4.2) in `project_loader.gld` / `project_bundle*.gld`; colour leaves `word 7`.
    Fixes §0c/§1.1. T-B1…T-B6, T-B3 equivalence, R-B1.
-   *In progress*: `selfhost/core/project_bits.gld` landed — dense form, split-owner per §4.0,
-   T-B1…T-B6 plus the representation half of T-B3 and the sign-bit case, **8/8 green at
-   -O0, -O1, -O2, -O3**; R-B1 landed above. Open: the graph-level half of T-B3, the four colour
-   sites in `project_loader.gld:100,112,131,132`, and the `#267` byte-identity re-run after them.
+   *Container landed, migration did not.* `selfhost/core/project_bits.gld` — dense form, both
+   caller shapes of §4.2 note 9, T-B1…T-B10 (incl. the representation half of T-B3 and the sign-bit
+   word): **10/10 green at -O0, -O1, -O2, -O3**. R-B1 landed above (31 s, all eight artifacts).
+   The loader patch was written — all four colour sites at
+   `project_loader.gld:100,112,131,132` moved to Bits, word 7 kept as a shadow because
+   `project_source_map.gld:51` still reads it — and it reached 28 passed at -O0 and -O1, but
+   `E0901: borrow solver work limit` at -O2 and -O3 in `project_graph`, and every alternative
+   receiver shape measured in §4.0's last four rows. It was **reverted** rather than ship a loader
+   that is green on two tiers instead of four; `project_loader.gld` is byte-identical to main again.
+   Still open in step 2: the migration itself in caller-owned-array form, the graph-level half of
+   T-B3, and the `#267` byte-identity re-run after them.
 3. **Worklist** (§4.1); cursor leaves `word 6`, `word 7` removed from the record ⇒
    record table becomes immutable-after-publish. Fixes §0d. T-W1…T-W7, T-R1, R-B2.
 4. **Map** (§4.3) inside `project_source_map.gld` / `project_map_artifact.gld`; kills the
@@ -793,6 +820,22 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
 
 Steps 2 and 3 each land alone so a reviewer sees one representation change at a time, and so
 the `#267` byte-identity gate keeps its authority at every step.
+
+### 8.8 Step-2 follow-ups for B0 (measured, not stylistic)
+
+1. **`borrow solver work limit` is reachable from ordinary driver code.** A single function with two
+   linear owners and nine owner round-trips compiles at -O0/-O1 and fails at -O2/-O3. Every §4
+   container will hit this in a traversal, so either the limit rises or the containers must ship the
+   view forms as primary — which in turn needs (2).
+2. **Loan provenance is inconsistent.** A `buf_slice` view of an owner produced by `r2_alloc_words`
+   can be passed to a function; the same view of an owner produced by `project_bits_init` (which
+   calls `r2_init_storage`, which calls the same allocator) cannot. That makes "the owner came from a
+   container" a semantic difference in the verifier, which no amount of driver-side restructuring
+   should have to respect.
+3. **Match arms merge linear state.** Consuming an owner in one arm and rebinding it in the sibling
+   arm is sound control flow (the arms are exclusive and both diverge or continue), yet it reports
+   `E0201`. This is what forced the single-exit rewrite and is the reason `defer` cannot retire
+   container owners.
 
 ## 8. Open questions for D-R2 / review
 

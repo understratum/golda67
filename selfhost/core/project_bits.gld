@@ -139,6 +139,21 @@ fn project_bits_init(owner_id: int, nbits: int, state: &mut [int]) -> OwnedBuf {
     return r2_init_storage(owner_id, words, words, nbits, state)
 }
 
+// The metadata half of `project_bits_free`, for the one caller shape that cannot use it. A
+// traversal that keeps `buf_slice` views for its whole life cannot also hand the owner to a
+// function afterwards: once a loan derived from the owner has escaped into a call, consuming the
+// owner is E0901 "indirect loan escapes to external memory" (measured migrating `project_graph`).
+// The driver's six storage lanes retire the same way, with the `free_buf` builtin
+// (`project_heap.gld:87-92`), so Bits exposes the state bookkeeping separately and the lifecycle
+// word still lands on FREED instead of dangling as LIVE over retired memory.
+fn project_bits_retire(state: &mut [int]) -> int {
+    if len(state) < R2_STATE_WORDS { return R2_ERR_BOUNDS }
+    state[4] = -1
+    state[5] = R2_OK
+    state[6] = R2_LIFE_FREED
+    return R2_OK
+}
+
 fn project_bits_free(bits: OwnedBuf, state: &mut [int]) -> int {
     return r2_free(bits, state)
 }
@@ -297,6 +312,126 @@ fn project_bits_next_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsH
 // These take a view the caller re-acquires from the owner (`bits.slice(0, n)`); they never move
 // the owner and never store the view, because holding a `buf_slice` across a mutating call is
 // exactly what E0901 rejects.
+
+// --------------------------------------------------------------- view-form mutators
+//
+// §4.0's split-owner form says a mutation hands the owner back. That is the right shape for code
+// that may retire or re-establish the buffer, but a *traversal* cannot use it: `project_graph`
+// registers its owners once and frees them on scope exit, and every owner rebind inside the node
+// loop then collides with that deferred free (`E0201: use of moved/freed linear resource`, even
+// when the rebinds are the only other use). The driver's own lanes already solve this shape —
+// `project_heap.gld:69-74` takes one `buf_slice` view per owner and mutates through it — so Bits
+// exposes the same idiom: the caller keeps the owner parked and passes a `&mut [int]` view of
+// exactly `state[1]` words. Same checks, same state fields, same codes; only the receiver differs.
+// `project_bits_forms_agree` pins that the two forms cannot drift.
+
+fn project_bits_set_view(words: &mut [int], state: &mut [int], handle: ProjectBitsHandle,
+        index: int) -> int {
+    let why = project_bits_refuse(state, len(words), handle)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if index < 0 or index >= state[7] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let bit = project_bits_bit_index(index)
+    let word = project_bits_word_index(index)
+    // The prover does not infer `word < ceil(nbits/64)` from `index < state[7]`, and a dynamic
+    // index into a slice needs the bound in scope, so the arithmetic is stated where it is used.
+    assert(word >= 0 and word < len(words))
+    let mask = project_bits_mask(bit)
+    let current = words[word]
+    if current & mask == mask {
+        state[4] = 0
+        state[5] = R2_OK
+        return R2_OK
+    }
+    words[word] = current | mask
+    state[0] = state[0] + 1
+    state[4] = 1
+    state[5] = R2_OK
+    return R2_OK
+}
+
+fn project_bits_clear_view(words: &mut [int], state: &mut [int], handle: ProjectBitsHandle,
+        index: int) -> int {
+    let why = project_bits_refuse(state, len(words), handle)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if index < 0 or index >= state[7] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let bit = project_bits_bit_index(index)
+    let word = project_bits_word_index(index)
+    assert(word >= 0 and word < len(words))
+    let mask = project_bits_mask(bit)
+    let current = words[word]
+    if current & mask == 0 {
+        state[4] = 0
+        state[5] = R2_OK
+        return R2_OK
+    }
+    words[word] = current & (~mask)
+    state[0] = state[0] - 1
+    state[4] = 1
+    state[5] = R2_OK
+    return R2_OK
+}
+
+fn project_bits_read_view(words: &[int], state: &mut [int], handle: ProjectBitsHandle,
+        index: int) -> int {
+    let why = project_bits_refuse(state, len(words), handle)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if index < 0 or index >= state[7] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let word = project_bits_word_index(index)
+    assert(word >= 0 and word < len(words))
+    let mask = project_bits_mask(project_bits_bit_index(index))
+    if words[word] & mask == mask { state[4] = 1 } else { state[4] = 0 }
+    state[5] = R2_OK
+    return R2_OK
+}
+
+// Point query in the split-owner form: the owner goes in and comes back, so the read cannot leave
+// a live borrow behind. `project_bits_test` stays for callers that already hold a view, but a loop
+// that rebinds the owner must use this form: a `buf_slice` view bound by `let`, or taken in an `if`
+// condition, stays live across the rebind, and the verifier then reports E0201 on the next touch of
+// *either* owner (measured while migrating `project_graph`, docs §4.2 note 9). Answer in `state[4]`:
+// 0 | 1 | -1 refused, with the reason in `state[5]`.
+fn project_bits_read(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, index: int) -> OwnedBuf {
+    let why = project_bits_refuse(state, buf_len(bits), handle)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return bits
+    }
+    if index < 0 or index >= state[7] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return bits
+    }
+    let current = buf_read(bits, project_bits_word_index(index), 0)
+    let mask = project_bits_mask(project_bits_bit_index(index))
+    if current & mask == mask { state[4] = 1 } else { state[4] = 0 }
+    state[5] = R2_OK
+    return bits
+}
 
 fn project_bits_test(bits: &[int], nbits: int, index: int) -> int {
     if nbits < 0 or index < 0 or index >= nbits { return R2_ERR_BOUNDS }
@@ -860,6 +995,121 @@ fn bits_handles_and_lifecycle() -> int {
 // Bit 63 is the awkward case in a signed word: a word holding only bit 63 is negative, yet every
 // derivation must still be right, including the arithmetic shift.
 
+// T-B9: the observer that a traversal can actually use. Reads and writes alternate on the same
+// owner inside a loop — the shape that made `buf_slice`-based reads illegal — and the domain is
+// probed from both sides of it, including the word-0/word-1 boundary and bit 63.
+fn bits_point_query() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut bits = project_bits_init(900, 130, &mut state)
+    assert(state[5] == R2_OK)
+    let handle = project_bits_handle(&state)
+    let mut probed = 0
+    for index in 0..130 {
+        bits = project_bits_read(bits, &mut state, handle, index)
+        assert(state[5] == R2_OK)
+        assert(state[4] == 0)
+        probed = probed + 1
+    }
+    assert(probed == 130)
+    for index in 0..130 {
+        if index % 3 == 0 {
+            bits = project_bits_set(bits, &mut state, handle, index)
+            assert(state[4] == 1)
+        }
+        bits = project_bits_read(bits, &mut state, handle, index)
+        if index % 3 == 0 { assert(state[4] == 1) } else { assert(state[4] == 0) }
+    }
+    assert(project_bits_count(&state) == 44)
+    // 63 is divisible by 3, so the loop above already lit it: the set must answer "unchanged" and
+    // the read must still answer 1 across the sign-bit position of word 0.
+    bits = project_bits_set(bits, &mut state, handle, 63)
+    assert(state[4] == 0)
+    bits = project_bits_read(bits, &mut state, handle, 63)
+    assert(state[4] == 1)
+    // 129 = 43 * 3, so the loop lit it too; it is word 2 bit 1, which also pins a read crossing
+    // two word boundaries.
+    bits = project_bits_read(bits, &mut state, handle, 129)
+    assert(state[4] == 1)
+    bits = project_bits_read(bits, &mut state, handle, -1)
+    assert(state[4] == -1 and state[5] == R2_ERR_BOUNDS)
+    bits = project_bits_read(bits, &mut state, handle, 130)
+    assert(state[4] == -1 and state[5] == R2_ERR_BOUNDS)
+    bits = project_bits_reset(bits, &mut state, handle)
+    assert(state[5] == R2_OK)
+    bits = project_bits_read(bits, &mut state, handle, 3)
+    assert(state[4] == -1 and state[5] == R2_ERR_STALE)
+    let live = project_bits_handle(&state)
+    bits = project_bits_read(bits, &mut state, live, 3)
+    assert(state[4] == 0 and state[5] == R2_OK)
+    assert(project_bits_free(bits, &mut state) == R2_OK)
+    return 0
+}
+
+// T-B10: the two caller shapes of the same container must answer identically. The owner form
+// round-trips the `OwnedBuf`; the view form works on a caller-owned word array, which is the shape
+// a traversal can use when the verifier will not let a `buf_slice` loan of a container-produced
+// owner escape into a call alongside its state array (docs §4.2 note 9). Both sides run the same
+// sequence, so neither form can drift from the other without this failing.
+fn bits_forms_agree() -> int {
+    let mut owner_state: [int; 8] = [0; 8]
+    let mut bits = project_bits_init(950, 200, &mut owner_state)
+    let owner_handle = project_bits_handle(&owner_state)
+    let mut words: [int; 4] = [0; 4]
+    let view: &mut [int] = (&mut words).slice(0, 4)
+    let mut view_state: [int; 8] = [0; 8]
+    for lane in 0..8 { view_state[lane] = owner_state[lane] }
+    let view_handle = project_bits_handle(&view_state)
+    assert(project_bits_nwords(&owner_state) == 4)
+    assert(project_bits_nwords(&view_state) == 4)
+    let mut seed = 1
+    let mut step = 0
+    while step < 240 {
+        seed = bits_seed_next(seed)
+        let index = mod_or(seed, 200, 0)
+        let action = mod_or(seed >> 7, 4, 0)
+        if action == 0 {
+            bits = project_bits_set(bits, &mut owner_state, owner_handle, index)
+            project_bits_set_view(view, &mut view_state, view_handle, index)
+        } else if action == 1 {
+            bits = project_bits_clear(bits, &mut owner_state, owner_handle, index)
+            project_bits_clear_view(view, &mut view_state, view_handle, index)
+        } else if action == 2 {
+            bits = project_bits_read(bits, &mut owner_state, owner_handle, index)
+            project_bits_read_view(view, &mut view_state, view_handle, index)
+        } else {
+            // `next_set` has no view form — a scan is the one operation the caller should do over a
+            // stored view of its own — so this step compares only what it must not disturb.
+            bits = project_bits_next_set(bits, &mut owner_state, owner_handle, index)
+            assert(owner_state[5] == R2_OK)
+            assert(owner_state[4] >= -1)
+        }
+        assert(owner_state[0] == view_state[0])
+        assert(owner_state[3] == view_state[3])
+        if action != 3 {
+            assert(owner_state[5] == view_state[5])
+            assert(owner_state[4] == view_state[4])
+        }
+        step = step + 1
+    }
+    let mut checked = 0
+    while checked < 200 {
+        bits = project_bits_read(bits, &mut owner_state, owner_handle, checked)
+        project_bits_read_view(view, &mut view_state, view_handle, checked)
+        assert(owner_state[4] == view_state[4])
+        assert(project_bits_test(view, 200, checked) == owner_state[4])
+        checked = checked + 1
+    }
+    assert(project_bits_count(&owner_state) == project_bits_count(&view_state))
+    assert(project_bits_count(&owner_state) == bits_popcount_view(view, 200))
+    bits = project_bits_next_set(bits, &mut owner_state, owner_handle, 0)
+    assert(owner_state[5] == R2_OK)
+    assert(project_bits_free(bits, &mut owner_state) == R2_OK)
+    assert(project_bits_retire(&mut view_state) == R2_OK)
+    assert(project_bits_shape(&owner_state) == false)
+    assert(project_bits_shape(&view_state) == false)
+    return 0
+}
+
 fn bits_sign_bit_word() -> int {
     let nbits = 65
     let mut state: [int; 8] = [0; 8]
@@ -913,6 +1163,14 @@ test "T-B6 reuse against a larger table is refused inertly" {
 
 test "handles are invalidated by free and reset and -61 is diagnosed" {
     assert(bits_handles_and_lifecycle() == 0)
+}
+
+test "T-B9 point query round-trips the owner and diagnoses the domain" {
+    assert(bits_point_query() == 0)
+}
+
+test "T-B10 owner form and view form answer identically" {
+    assert(bits_forms_agree() == 0)
 }
 
 test "bit 63 works as a sign bit in a signed word" {
