@@ -1,5 +1,6 @@
 import "project_map_artifact.gld"
 import "project_source_diagnostic.gld"
+import "project_binding.gld"
 import "../../runtime/host/try_owned_buffer.gld"
 
 // report: [phase, secondary_cleanup_errno, diagnostic_errno, completed_bits, raw_wait].
@@ -17,8 +18,20 @@ fn project_driver_retry(error: int, capacity: &[int], limits: &[int]) -> bool {
     if error == -36 { return capacity[1] < limits[1] or capacity[3] < limits[3] }
     return false
 }
-// One immutable loaded snapshot feeds BOTH artifacts. No file reopen between
-// bundle and map; no claim of atomic filesystem snapshot or two-file commit.
+
+// Binding is a read-only gate, so an Err is reported verbatim; it never leaves a
+// descriptor or a stage behind.
+fn project_graph_binding(paths: &[u8], nodes: &[int], order: &[int], scratch: &mut [u8]) -> Result[int, int] {
+    let status = project_bind_check(paths, nodes, order, scratch)
+    if status != 0 { return Err(status) }
+    return Ok(0)
+}
+// One immutable loaded snapshot feeds BOTH artifacts, after the C1 identity
+// binding pass has re-opened every recorded source under one confined root.
+// The bundle and the source map form a two-name transaction: either both
+// destinations exist or neither does. This is NOT a claim of an atomic
+// filesystem snapshot or of durability: the tree may still change between the
+// binding pass and the renames, and no fsync is performed.
 fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8], capacity: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
     let mut state: [int; 8] = [0; 8]
     report[0] = 3
@@ -36,6 +49,12 @@ fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_st
             let sequence: &[int] = order.slice(0, count)
             // Validate before ANY stage creation, not after writing a prefix.
             match project_map_validate(paths, sources, table, sequence) { Err(error) => { return error }, Ok(size) => {}, }
+            // C1 policy gate: every recorded source must still re-resolve, under
+            // one confined root and without following a symlink, to the identity
+            // and length the loader recorded. Still phase 3, because a -36 here is
+            // a capacity signal the caller may grow into; every other rejection is
+            // terminal and creates no stage.
+            match project_graph_binding(paths, table, sequence, scratch) { Err(error) => { return error }, Ok(verified) => {}, }
             report[0] = 4
             let fd = host_create_new(bundle_stage)
             if fd < 0 { return fd }
@@ -48,7 +67,24 @@ fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_st
             report[0] = 5
             let mapped = project_map_artifact_publish(map_stage, map, paths, sources, table, sequence)
             report[1] = mapped.cleanup
-            if mapped.status != 0 { return mapped.status }
+            if mapped.status != 0 {
+                // Two-artifact transaction: the bundle and the source map describe
+                // one snapshot and are never committed apart. The bundle name was
+                // created by the no-clobber rename above, so removing it here can
+                // only undo this call's own work; a pre-existing destination would
+                // have failed the first commit instead. The completed bit is cleared
+                // only once the name is really gone: if the unlink fails the bundle
+                // IS committed, so the bit stays and the unlink becomes the reported
+                // cleanup error while the map failure stays the primary status.
+                let removed = host_remove(bundle, 0)
+                if removed == 0 {
+                    if mapped.cleanup != 0 { report[1] = mapped.cleanup }
+                    report[3] = 0
+                } else {
+                    if report[1] == 0 { report[1] = removed }
+                }
+                return mapped.status
+            }
             report[3] = 3
             report[0] = 9
             return 0
