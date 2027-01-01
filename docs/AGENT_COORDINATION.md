@@ -4902,3 +4902,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   #285 и #288, resync по сигналу. Следующий
   срез A3 (конвергенция maps на foundation)
   - после мержа #284.
+- 2027-01-01: A5 шаг 1 (Budget) СМЕРЖЕН
+  #286 `f2548e6` (head a2d1c3c; coordinator
+  прочитал полный diff 1376 строк:
+  project_budget.gld - единственный владелец
+  лимитов/лестниц/реификации, подключены 7
+  владельцев, R-B3/R-B4 в существующем
+  Rust-таргете, partition не тронут; 21/21
+  exact head, merge-tree vs 9b03ecd чист).
+  Behavior-preserving по замерам до/после
+  (driver 13->15 с новыми гейтами, остальные
+  счёты равны). Находки - B0-хендофф §8.8:
+  scan-free decode отвергнут верификатором
+  (E0901 resource lifetime); O3 codegen-
+  дефект на двух scan-вызовах в цикле, обход
+  в тестах. §4.0 split-owner нормативен в
+  самой спеке. Срез 2 A5 (Bits) выдан.
