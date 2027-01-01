@@ -24,6 +24,11 @@
   сохранение volatile XMM0..5 для live scalar FP значений Golda;
 - PE IAT/ILT/descriptor/name layout, вычисляемый из количества imports,
   `VirtualAlloc`/`VirtualFree` imports и RIP-relative call relocations.
+- Optional header: `SizeOfStackCommit == SizeOfStackReserve` (2 MiB). Golda входит
+  во фрейм одним `sub rsp, imm` без probe-последовательности и без `__chkstk`,
+  поэтому программа имеет право трогать только уже закоммиченный стек; кадра глубже
+  резерва по-прежнему дают STATUS_ACCESS_VIOLATION (и теряют буферизованный stdout),
+  но 64 KiB commit больше не ограничивает большие локальные массивы.
 
 Production executables не вызывают CRT, Rust/Python/C helper, DLL wrapper,
 assembler или linker. Это **временное B0 lowering в Rust compiler**, аналогичное

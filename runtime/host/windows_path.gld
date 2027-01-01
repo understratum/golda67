@@ -54,7 +54,8 @@ fn windows_path_is_directory(m: WindowsPathMetadata) -> bool {
 fn windows_path_same_file(a: WindowsPathMetadata, b: WindowsPathMetadata) -> bool {
     return a.volume_serial == b.volume_serial and a.file_index == b.file_index
 }
-// Default inherited DACL. Nonzero POSIX modes are unsupported (-95), not ignored.
+// Default inherited DACL. The primitive accepts a 0..511 POSIX mode and IGNORES it
+// (masked out of dwFlagsAndAttributes); modes above 511 are -22.
 fn windows_create_directory(path: str) -> Result[int,int] {
     let status = host_mkdir(path, 0)
     if status < 0 { return Err(status) }

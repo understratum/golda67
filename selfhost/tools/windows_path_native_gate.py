@@ -15,7 +15,8 @@ from windows_memory_native_gate import failure_annotation
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ('success','bounds','identity','junction','broken_junction','lifecycle','large_record',
          'alloc_refused','second_query_failed','second_convert_failed','convert_mismatch','path_too_long',
-         'rename_denied','rename_conflict','cross_device','rename_unknown','mkdir_denied','remove_nonempty',
+         'rename_denied','rename_conflict','self_rename','case_self_rename','cross_device','rename_unknown',
+         'mkdir_denied','remove_nonempty',
          'open_failed','gettype_failed','non_disk','info_partial_failure','tag_partial_failure','size_overflow',
          'free_fatal','close_fatal')
 NATIVE = frozenset(('success','bounds','identity','junction','broken_junction','lifecycle'))
@@ -33,7 +34,7 @@ def validate_native_output(exit_code, stdout, manifest, stable):
                   native_tests_executed='test result: ok. 3 passed; 0 failed; 0 ignored' in stdout,
                   manifest_schema=manifest.get('schema') == 'golda.windows-path.images.v1',
                   native_target=manifest.get('native_windows_host') is True,
-                  exact_images=len(names) == 208 and set(names) == expected,
+                  exact_images=len(names) == 224 and set(names) == expected,
                   record_contracts=all(r.get('case') in CASES and
                     r.get('native') is (r.get('case') in NATIVE) and
                     r.get('file') == str(r.get('name'))+'.exe' and
