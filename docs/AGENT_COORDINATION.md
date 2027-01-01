@@ -4177,3 +4177,36 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   stack. Агент 6 пакет R1 завершён.
   Осталось: #270 A2-1b, #268 A7,
   #266 A5, #263 A1 последним.
+- 2027-01-01: A2 срез 1b СМЕРЖЕН #270
+  `661012f` (head 659e80f, +145/-0,
+  только tests/r1_bit_width_tests.rs;
+  coordinator diff прочитан полностью;
+  20/20 exact head лично;
+  MERGEABLE/CLEAN). Пины: bit_reverse
+  fold native O0-O3 + reference
+  (runtime — текущие E0902 native /
+  Unsupported reference как состояние,
+  не поддержка); нормализация сдвигов
+  через typed let/cast; 10 негативных
+  пинов существующими диагностиками.
+  Правок src/ в срезе нет. РЕШЕНИЕ
+  coordinator по сдвиговому
+  расхождению: wrap на узле сдвига
+  для BitInt-операнда (n=1..63) —
+  нормализация к ширине левого
+  операнда в lowering и comptime-fold
+  по образцу среза 1, SIR-семантика
+  узлов не меняется; reject расширения
+  отклонён (программы детерминированы
+  и согласованы между движками).
+  Срез 1c отдельным PR той же ветки
+  после sync main: int-контекст пины
+  shl/shr, негативные пины #270
+  (вкл. E0103 const typed-let) без
+  изменения ожиданий, сломается —
+  стоп и отчёт. rotl/rotr на BitInt
+  остаются E0901, bit_reverse runtime
+  вне среза. Осталось: #268 A7
+  (process-native fail, промпт выдан),
+  #266 A5 (delta-review coordinator),
+  #263 A1 последним.
