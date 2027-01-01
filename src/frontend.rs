@@ -13693,15 +13693,6 @@ impl SinglePassCompiler {
 
         let l_iv = lhs.ty.interval();
         let r_iv = rhs.ty.interval();
-        // R1 slice 1c: a shift of a narrow BitInt operand (width 1..=63) wraps
-        // its result to the operand width on the shift node itself, with the
-        // same normalization as `@int_cast(int, x)`. Other operands are unchanged.
-        let bitint_shift = match (op, &lhs.ty) {
-            (BinOp::Shl | BinOp::Shr, Type::BitInt { signed, bits }) if *bits >= 1 && *bits <= 63 => {
-                Some((*signed, *bits))
-            }
-            _ => None,
-        };
 
         // SAFETY PROOF 1: Division / Modulo by zero check!
         if matches!(op, BinOp::Div | BinOp::Rem) {
@@ -13854,17 +13845,6 @@ impl SinglePassCompiler {
             _ => None,
         };
 
-        // Comptime fold of a narrow BitInt shift: the folded value is wrapped to
-        // the operand width, the same normalization as the runtime node below.
-        let ct = match (ct, bitint_shift) {
-            (Some(ComptimeVal::Int(v)), Some((signed, bits))) => {
-                match Self::normalize_bitint_to_int(SirExpr::Int(v), bits, signed) {
-                    SirExpr::Int(w) => Some(ComptimeVal::Int(w)),
-                    _ => Some(ComptimeVal::Int(v)),
-                }
-            }
-            (other, _) => other,
-        };
         let clamped_iv = if let Some(ComptimeVal::Int(v)) = ct {
             Interval::exact(v)
         } else {
@@ -13874,16 +13854,12 @@ impl SinglePassCompiler {
         let sir = if let Some(ComptimeVal::Int(v)) = ct {
             SirExpr::Int(v)
         } else {
-            let raw = SirExpr::Binary {
+            SirExpr::Binary {
                 op,
                 lhs: Box::new(lhs.sir),
                 rhs: Box::new(rhs.sir),
                 lhs_iv: l_iv,
                 rhs_iv: r_iv,
-            };
-            match bitint_shift {
-                Some((signed, bits)) => Self::normalize_bitint_to_int(raw, bits, signed),
-                None => raw,
             }
         };
 
