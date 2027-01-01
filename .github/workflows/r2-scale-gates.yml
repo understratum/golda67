@@ -49,20 +49,24 @@ jobs:
           }
 
       - name: Limits inventory matches the sources
+        if: always()
         shell: bash
         run: |
           python3 selfhost/tools/r2_limits_inventory.py --check | tee gate-logs/inventory.txt
           python3 selfhost/tools/r2_limits_inventory.py --markdown gate-logs/limits.md
 
       - name: Silent-wrap detector fires
+        if: always()
         shell: bash
         run: python3 selfhost/tools/r2_wrap_gates.py --selftest | tee gate-logs/wrap-selftest.txt
 
       - name: Silent-wrap ledger is closed
+        if: always()
         shell: bash
         run: python3 selfhost/tools/r2_wrap_gates.py | tee gate-logs/wrap-gate.txt
 
       - name: Contour gates fire on fake compilers
+        if: always()
         shell: bash
         run: python3 selfhost/tools/r2_scale_contour.py --selftest | tee gate-logs/contour-selftest.txt
 
@@ -76,14 +80,16 @@ jobs:
             echo "Fixed-width mask families in the model, and the silent-wrap debt pinned against them:"
             echo
             echo '```'
-            head -2 gate-logs/inventory.txt 2>/dev/null
-            head -2 gate-logs/wrap-gate.txt 2>/dev/null
-            echo
+            head -3 gate-logs/inventory.txt 2>/dev/null || echo "(no inventory output)"
+            head -2 gate-logs/wrap-gate.txt 2>/dev/null || echo "(no wrap-gate output)"
             echo "detectors:"
-            tail -2 gate-logs/wrap-selftest.txt 2>/dev/null
-            tail -2 gate-logs/contour-selftest.txt 2>/dev/null
+            tail -2 gate-logs/wrap-selftest.txt 2>/dev/null || echo "(no wrap selftest output)"
+            tail -2 gate-logs/contour-selftest.txt 2>/dev/null || echo "(no contour selftest output)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # Every detector above has if: always(), so a broken one is still reported; the job
+          # verdict comes from the steps themselves, not from this formatting step.
+          test -f gate-logs/contour-selftest.txt
 
       - name: Upload static-gate logs
         if: always()

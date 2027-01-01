@@ -237,9 +237,25 @@ def main() -> int:
     target = Path(args.json)
     if args.check:
         if not target.exists():
-            print(f"LIMITS_LEDGER_MISSING: {target}", file=sys.stderr)
+            print(f"::error::LIMITS_LEDGER_MISSING: {target}")
             return 2
         if target.read_text() != payload:
+            # Say *what* moved: a stale ledger on a runner with no toolchain is otherwise
+            # undiagnosable, and "re-run --write" is not an explanation of the difference.
+            committed = target.read_text().splitlines()
+            fresh = payload.splitlines()
+            print(f"LIMITS_LEDGER_STALE rows_committed={len(committed)} rows_regenerated={len(fresh)}",
+                  file=sys.stderr)
+            shown = 0
+            for i, (a, b) in enumerate(zip(committed, fresh)):
+                if a != b:
+                    print(f"::error::LIMITS_DIFF line {i + 1}: committed={a.strip()[:160]} "
+                          f"regenerated={b.strip()[:160]}", file=sys.stderr)
+                    shown += 1
+                    if shown >= 3:
+                        break
+            if shown == 0:
+                print("::error::LIMITS_DIFF only trailing lines differ", file=sys.stderr)
             print("LIMITS_LEDGER_STALE: re-run r2_limits_inventory.py --write", file=sys.stderr)
             return 1
         print(f"LIMITS_LEDGER current ({inventory['counts']})")
