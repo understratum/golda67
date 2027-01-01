@@ -4886,3 +4886,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   memory), реализация - только по
   замеренным фактам; wide-128 без рабочей
   базы не выдумывать, STOP с таблицей.
+- 2027-01-01: A3 фикс квадратичности #284
+  ДОСТАВЛЕН и принят coordinator по дельте
+  (947 строк, 4 файла, один коммит поверх
+  merge-sync 4f31881): горячий путь без
+  попарной валидации (header O(1) + anchor +
+  touched-record), probe по capacity с
+  остановкой на empty, in-place rehash при
+  growth, container_self_check явный.
+  Бенчмарк в репо: insert 1.99-2.22x,
+  present 0.73-1.59x, absent 1.93-2.02x на
+  удвоение (критерий <4x выполнен), receipt
+  честен про worst-case/growth. merge-tree
+  vs 9b03ecd чист; позиция мержа - после
+  #285 и #288, resync по сигналу. Следующий
+  срез A3 (конвергенция maps на foundation)
+  - после мержа #284.
