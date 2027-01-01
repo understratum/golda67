@@ -123,9 +123,14 @@ Linux ABI, 144-byte stat, mkdir permissions и rename semantics не измен�
 
 ## Проверки и воспроизведение
 
-[`windows_path_tests.rs`](../tests/windows_path_tests.rs) создаёт **208 images**:
-26 cases × O0–O3 × normal/diagnostic. Из них **48 native-eligible**, остальные
-160 — raw/fault scenarios только для инструментированного стенда.
+[`windows_path_tests.rs`](../tests/windows_path_tests.rs) создаёт **224 images**:
+28 cases × O0–O3 × normal/diagnostic. Из них **48 native-eligible**, остальные
+176 — raw/fault scenarios только для инструментированного стенда. Два новых
+случая — `self_rename` и `case_self_rename`: no-replace publication отказывает
+`-17` на имени, которое указывает на тот же файл (тот же код или другой регистр),
+и стенд проверяет, что до этого отказа не было ни одной мутации. `bounds`
+добавил `host_mkdir(...,448)==0`, повтор `-17` и `host_mkdir(...,511)==0` с
+последующим удалением, а стенд явно утверждает `dwFlagsAndAttributes == 0`.
 
 Независимый [`CPU/WinAPI стенд`](../tests/support/windows_path_emulate.py) проверяет
 high HANDLE/volume/index/FILETIME bits, >4 GiB metadata size без большой allocation,
