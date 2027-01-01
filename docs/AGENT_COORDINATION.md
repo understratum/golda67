@@ -5049,3 +5049,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   с актуальным main, перегенерация partition
   и ledgers, дедуп §7). После мержа #282:
   сигнал A3 (resync #284), этап 2 A7.
+- 2027-01-01: A6 foundation consumer audit
+  (срез 3, design-only) принят; решения
+  coordinator: r2_vec_reserve ОДОБРЕН -
+  срез 4 A6 (зеркало builder reserve,
+  required = полная capacity в словах,
+  failed reserve сохраняет len/cap/rev/
+  contents/lifecycle); reserve-overflow
+  оставляет LIVE (-75, retryable) -
+  ратифицировано как исключение семейства
+  reserve против LIFE_FREED у push/clear,
+  запинить тестом обоих reserve; batch
+  append - consumer-local протокол
+  (reserve обоих owners -> capacity-only
+  appends -> verify -> retire при сбое),
+  foundation r2_vec_append_batch НЕ одобрен
+  в этом раунде; MapResult (два owner) -
+  кандидат, гейт compile-probe в начале
+  среза A3, провал пробы - отчёт
+  coordinator без тихого редизайна. A5 Bits:
+  прямой storage.gld + project_bits_shape
+  одобрены, status-returning free ratified
+  как исключение §4.0, next_set(from<0)
+  -> -22 запинить. A3 получит решения в
+  сигнале после #284; A5 - addendum сейчас.
