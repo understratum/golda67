@@ -4525,3 +4525,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Осталось: #275 A7 defect-fix,
   #263 A1 финальным обновлением
   последним.
+- 2027-01-01: A7 defect-fix СМЕРЖЕН #275
+  `1ee46a4` (head 3ad5461, 19 файлов
+  +296/-176, base 35cbdd6; coordinator
+  diff прочитан полностью, 21/21 exact
+  head лично, включая process-native/
+  parity-linux/memory-native на реальном
+  windows-2022 с пустым expected_defects).
+  Четыре дефекта закрыты: self-rename
+  -17 до мутации (lstrcmpiW, импорт
+  добавлен 34-м в конец таблицы);
+  mkdir 0..511 принимается и маскируется
+  в 0 (>511/отриц. -22); AV file-transfer
+  - корень SizeOfStackCommit 64KiB при
+  reserve 2MiB без probe (commit=reserve,
+  запинен stack_sizes); endian - посылка
+  задачи была неверна, писатели валидны,
+  баг в probe (общий буфер двух провайдеров
+  в windows_parity.rs), биты 4/5 усилены
+  до extent==байты провайдера, host_values
+  сужены до синглтонов. Реестр дефектов
+  пуст; добавлен R1_PARITY_ALL_MASKS
+  (положительный замер всех 39 кейсов при
+  зелёном гейте); free/polarity не тронуты.
+  Сознательно оставлено: stack-probe для
+  фреймов >2MiB, 8.3/trailing-dot алиасы,
+  host_chmod E0902, stale images:208 в
+  двух signed receipt'ах (проверено
+  coordinator: только там, не гейтит).
+  Пакет A7 завершён. Осталось: #263 A1
+  финальным обновлением последним.
