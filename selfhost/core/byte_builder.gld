@@ -217,3 +217,49 @@ fn r2_builder_capacity(state: &[int]) -> int {
 fn r2_builder_free(storage: OwnedBuf, state: &mut [int]) -> int {
     return r2_free(storage, state)
 }
+
+// Capacity-only transactional reserve used by the interner preflight.
+fn r2_builder_reserve(storage: OwnedBuf, state: &mut [int], required: int) -> OwnedBuf {
+    r2_require_state(state)
+    if !r2_builder_storage_valid(buf_len(storage), state) or required < state[0] {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return storage
+    }
+    if required <= state[1] {
+        state[4] = -1
+        state[5] = R2_OK
+        return storage
+    }
+    let growth = r2_checked_growth(state[1], required)
+    if growth <= state[1] or growth < required {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let words = r2_bytes_to_words(growth)
+    if words <= 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let next_revision = r2_checked_add(state[3], 1)
+    if next_revision < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return storage
+    }
+    let mut status: [int; 1] = [0]
+    let next = try_resize_buf(storage, words, &mut status)
+    state[4] = -1
+    if status[0] == R2_OK {
+        state[1] = growth
+        state[3] = next_revision
+        state[5] = R2_OK
+        state[6] = R2_LIFE_LIVE
+    } else {
+        state[5] = status[0]
+        state[6] = R2_LIFE_LIVE
+    }
+    return next
+}
