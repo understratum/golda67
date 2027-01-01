@@ -8,7 +8,6 @@ use golda::ast::{OptTier, TargetOs};
 use golda::cpu::CpuFeatures;
 use golda::reference_eval::{evaluate, Value};
 
-const DEPTHS: [usize; 8] = [255, 256, 257, 300, 400, 511, 512, 513];
 
 fn short(e: &str) -> String {
     let clean: String = e.replace('\u{1b}', "");
@@ -71,7 +70,7 @@ fn reference_main(src: &str) -> String {
         Err(e) => return format!("CERR {}", short(&e)),
     };
     let mut fuel = 5_000_000usize;
-    match evaluate(&p, "main", &[], &mut fuel) {
+    match evaluate(&p, "f", &[], &mut fuel) {
         Ok(Value::Int(i)) => format!("VAL {i}"),
         Ok(other) => format!("VAL {other:?}"),
         Err(e) => format!("ERR {e:?}"),
@@ -96,7 +95,7 @@ fn measure(family: &str, n: usize, src: &str) {
 
 fn unary_chain(n: usize) -> String {
     format!(
-        "fn main() -> int {{\n    return {}black_box(1)\n}}\n",
+        "fn f() -> int {{\n    return {}black_box(1)\n}}\nfn main() {{ println(f()) }}\n",
         "- ".repeat(n)
     )
 }
@@ -107,14 +106,14 @@ fn add_chain(n: usize) -> String {
         terms.push("x");
     }
     format!(
-        "fn main() -> int {{\n    let x: int = black_box(1)\n    return {}\n}}\n",
+        "fn f() -> int {{\n    let x: int = black_box(1)\n    return {}\n}}\nfn main() {{ println(f()) }}\n",
         terms.join(" + ")
     )
 }
 
 fn nested_if(n: usize) -> String {
     format!(
-        "fn main() -> int {{\n    let x: int = black_box(1)\n{}    return x\n{}}}\n",
+        "fn f() -> int {{\n    let x: int = black_box(1)\n{}    return x\n{}    return 0\n}}\nfn main() {{ println(f()) }}\n",
         "    if x == 1 {\n".repeat(n),
         "    }\n".repeat(n)
     )
@@ -122,7 +121,7 @@ fn nested_if(n: usize) -> String {
 
 fn nested_parens(n: usize) -> String {
     format!(
-        "fn main() -> int {{\n    let x: int = black_box(1)\n    return {}x{}\n}}\n",
+        "fn f() -> int {{\n    let x: int = black_box(1)\n    return {}x{}\n}}\nfn main() {{ println(f()) }}\n",
         "(".repeat(n),
         ")".repeat(n)
     )
@@ -130,7 +129,7 @@ fn nested_parens(n: usize) -> String {
 
 fn nested_calls(n: usize) -> String {
     format!(
-        "fn id(v: int) -> int {{\n    return v\n}}\nfn main() -> int {{\n    let x: int = black_box(1)\n    return {}x{}\n}}\n",
+        "fn id(v: int) -> int {{\n    return v\n}}\nfn f() -> int {{\n    let x: int = black_box(1)\n    return {}x{}\n}}\nfn main() {{ println(f()) }}\n",
         "id(".repeat(n),
         ")".repeat(n)
     )
@@ -157,7 +156,7 @@ fn run_all() {
         ("calls", nested_calls),
     ];
     for (name, gen) in families {
-        for n in DEPTHS {
+        for n in (250..=260).chain(508..=514) {
             let src = gen(n);
             measure(name, n, &src);
         }
