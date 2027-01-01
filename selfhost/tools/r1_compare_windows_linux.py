@@ -342,6 +342,10 @@ def cmd_compare(args):
         print(f"R1_PARITY_COMPARE FAIL ({len(violations)} violations)", file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS") == "true":
             print("::error::R1 Linux<->Windows parity violations: " + str(len(violations)))
+            # Job logs are not readable from a review sandbox, so each violation
+            # has to arrive as an annotation of its own.
+            for line in violations[:24]:
+                print("::error::R1_PARITY_VIOLATION " + line[:460])
         return 1
     print(f"R1_PARITY_COMPARE PASS cases={len({k[0] for k in linux})} records={len(linux)}")
     return 0
