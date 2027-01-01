@@ -199,6 +199,8 @@ integration harness runs the suite at O0, O1, O2, and O3, checks the nominal-ID
 compile failure, and performs import-aware compile/translation validation
 through `compile_file_with_options` at every tier.  The CLI `check` path uses
 the same local-import bundling as the file APIs; its import-aware checks and the
-`input_budget_tests` regression are recorded in `receipt.json`.  Exact commands,
-hashes, and targeted limitations are recorded there.  This is not a full R2 or
-compiler completion claim, and no maps/sets convergence is included.
+`input_budget_tests` regression are recorded in `receipt.json`.  Local import
+bundling also accepts hyphenated absolute paths, with a regression covering that
+case.  Exact commands, hashes, and targeted limitations are recorded there.
+This is not a full R2/compiler completion claim, and no maps/sets convergence is
+included.
