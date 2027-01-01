@@ -4159,3 +4159,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Агент 3 пакет R1 завершил, свободен.
   Осталось: A6 delivery, #268 A7,
   #266 A5, #263 A1 последним.
+- 2027-01-01: A6 R1 СМЕРЖЕН #269
+  `f862090` (head 2da3a24, +164/-67,
+  только host_runtime_x86.rs
+  process_run + stage5 reduced-stack
+  тест; coordinator diff прочитан
+  полностью; 20/20 exact head лично;
+  MERGEABLE/CLEAN). mmap-frame 37000
+  через rbp, реальный rsp сохранён,
+  argv-index в r11d, munmap cleanup
+  (fault-injection -12/-22 пинами);
+  baseline SIGSEGV родителя при 32KiB
+  закрыт, 24KiB regression O0-O3 в CI.
+  Ограничения пробы в body PR:
+  нестабильная граница 8-10KiB startup,
+  E2BIG на 64KiB argv под reduced
+  stack. Агент 6 пакет R1 завершён.
+  Осталось: #270 A2-1b, #268 A7,
+  #266 A5, #263 A1 последним.
