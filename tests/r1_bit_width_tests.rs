@@ -79,9 +79,19 @@ fn native_run(src: &str, tag: &str, tier: OptTier) -> Vec<i64> {
         None,
     )
     .unwrap_or_else(|e| panic!("compile {tag}: {e}"));
-    let out = std::process::Command::new(&bin_path)
-        .output()
-        .unwrap_or_else(|e| panic!("run {tag}: {e}"));
+    // ETXTBSY: a concurrently forked child may still hold the freshly written
+    // file open for writing; retry, as `exec_bin_retry_etxtbsy` does in compiler_tests.
+    let mut attempt = 0;
+    let out = loop {
+        match std::process::Command::new(&bin_path).output() {
+            Ok(o) => break o,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 50 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("run {tag}: {e}"),
+        }
+    };
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&bin_path);
     String::from_utf8_lossy(&out.stdout)
