@@ -157,6 +157,12 @@ def run(image, expected):
             elif name == 'RemoveDirectoryW' and path in directories: directories.remove(path);stats['mutations'] += 1;result = 1
             elif name == 'DeleteFileW' and path in files: del files[path];stats['mutations'] += 1;result = 1
             else: result = fail(5)
+        elif name == 'lstrcmpiW':
+            # Case-insensitive wide compare, the branch __rt_host_rename_new uses to
+            # refuse a self-rename: only equality matters to the caller, so 0/1 is
+            # enough and no last-error is consumed on this path.
+            a, b = wide(rcx).lower(), wide(rdx).lower()
+            result = 0 if a == b else 1
         elif name == 'MoveFileExW':
             source,dest = wide(rcx),wide(rdx)
             assert r8 == 0, 'replace/cross-volume-copy flags are forbidden'

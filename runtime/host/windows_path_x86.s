@@ -242,6 +242,18 @@
     CONVERT .L\name\()_convert_second, 352, 360, 392, 65536, \name
     mov rcx, rbx
     lea rdx, [rbx+65536]
+    # No-replace publication refuses an existing destination, and to Win32 a
+    # case-insensitively equal name IS that destination. MoveFileExW(flags=0) answers
+    # ERROR_ALREADY_EXISTS for a colliding but different file yet SUCCEEDS when source
+    # and target resolve to one file, so the self-rename is refused here, before any
+    # mutation, with -17 EEXIST: the code Linux renameat2(RENAME_NOREPLACE) returns.
+    # Known gap, not covered by string identity: 8.3 aliases and trailing dot/space
+    # variants name the same file too.
+    WIN lstrcmpiW
+    test eax, eax
+    jz .L\name\()_selfrename
+    mov rcx, rbx
+    lea rdx, [rbx+65536]
     xor r8d, r8d
     # No REPLACE_EXISTING, COPY_ALLOWED or copy/delete fallback.
     WIN MoveFileExW
@@ -347,6 +359,10 @@
     jmp .L\name\()_cleanup
 .L\name\()_unsupported: mov rax, -95
     jmp .L\name\()_cleanup
+.if \operation == 1
+.L\name\()_selfrename: mov rax, -17
+    jmp .L\name\()_cleanup
+.endif
 .L\name\()_oom: mov rax, -12
 .L\name\()_cleanup:
     mov [rsp+328], rax
