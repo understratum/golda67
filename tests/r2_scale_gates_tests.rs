@@ -180,6 +180,9 @@ fn r2_scale_records_publish_located_walls_and_growth_fits() {
         "--output",
         out_dir.to_str().unwrap(),
     ]);
+    // Read the report *before* removing the temp dir - it lives inside it.
+    let report = std::fs::read_to_string(out_dir.join("contour.md"))
+        .expect("contour.md must always be written, even when nothing failed");
     let cleanup = std::fs::remove_dir_all(&root);
     assert_eq!(code, 0, "the contour run itself failed:\n{text}");
     assert!(cleanup.is_ok(), "temp dir left behind: {root:?}");
@@ -203,7 +206,6 @@ fn r2_scale_records_publish_located_walls_and_growth_fits() {
     let notices = text.lines().filter(|l| l.starts_with("::notice::")).count();
     assert!(notices > 0 && notices <= 8, "annotation groups must stay under the per-step cap: {notices}");
 
-    let report = std::fs::read_to_string(out_dir.join("contour.md")).expect("contour.md must always be written");
     for heading in ["Located walls", "Growth of the accepted region", "### Method"] {
         assert!(report.contains(heading), "report lost {heading:?}:\n{report}");
     }
