@@ -23,19 +23,9 @@ fn u_carry(a: int, b: int) -> bool {
     let s = a + b
     return ((a & b) | ((a | b) & ~s)) < 0
 }
-fn sdiv(a: int, b: int) -> int {
-    let bad = b == 0 or (a == -9223372036854775807 - 1 and b == -1)
-    let d = if bad { 1 } else { b }
-    return a / d
-}
-fn srem(a: int, b: int) -> int {
-    let bad = b == 0 or (a == -9223372036854775807 - 1 and b == -1)
-    let d = if bad { 1 } else { b }
-    return a % d
-}
 ";
 
-const FNS: &[(&str, &str, &str)] = &[
+const ENTRIES: &[(&str, &str, &str)] = &[
     ("add_ovf", "bool", "let r = chk_add(@black_box(9223372036854775807), @black_box(1))\n    return not r.ok"),
     ("add_val", "int", "let r = chk_add(@black_box(2), @black_box(3))\n    return r.value"),
     ("add_ok", "bool", "let r = chk_add(@black_box(2), @black_box(3))\n    return r.ok"),
@@ -46,21 +36,26 @@ const FNS: &[(&str, &str, &str)] = &[
     ("carry_none", "bool", "return u_carry(@black_box(1), @black_box(2))"),
     ("carry_m1_m1", "bool", "return u_carry(@black_box(-1), @black_box(-1))"),
     ("carry_almost", "bool", "return u_carry(@black_box(-2), @black_box(1))"),
-    ("sdiv_zero", "int", "return sdiv(@black_box(7), @black_box(0))"),
-    ("sdiv_min_m1", "int", "return sdiv(@black_box(-9223372036854775807 - 1), @black_box(-1))"),
-    ("sdiv_trunc", "int", "return sdiv(@black_box(-7), @black_box(2))"),
-    ("srem_trunc", "int", "return srem(@black_box(-7), @black_box(2))"),
-    ("srem_zero", "int", "return srem(@black_box(7), @black_box(0))"),
+    ("div_guard_zero", "int", "let b = @black_box(0)\n    if b == 0 { return -1 }\n    return @black_box(7) / b"),
+    ("div_guard_min_m1", "int", "let b = @black_box(-1)\n    if b == 0 { return -1 }\n    return @black_box(-9223372036854775807 - 1) / b"),
+    ("div_guard_trunc", "int", "let b = @black_box(2)\n    if b == 0 { return -1 }\n    return @black_box(-7) / b"),
+    ("rem_guard_trunc", "int", "let b = @black_box(2)\n    if b == 0 { return -1 }\n    return @black_box(-7) % b"),
+    ("rem_guard_zero", "int", "let b = @black_box(0)\n    if b == 0 { return -1 }\n    return @black_box(7) % b"),
+    ("div_total_zero", "int", "return @black_box(7) /? @black_box(0)"),
+    ("div_total_min_m1", "int", "return @black_box(-9223372036854775807 - 1) /? @black_box(-1)"),
+    ("intr_div_trunc_zero", "int", "return @div_trunc(@black_box(7), @black_box(0))"),
+    ("raw_div_unguarded", "int", "return @black_box(7) / @black_box(0)"),
 ];
 
-fn native_lines(src: &str, tag: &str, tier: OptTier) -> (Vec<String>, String) {
+fn native_run(src: &str, tag: &str, tier: OptTier) -> String {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let src_path = dir.join(format!("r2a_{tag}_{pid}.gld"));
     let bin_path = dir.join(format!("r2a_{tag}_{pid}.bin"));
     std::fs::write(&src_path, src).expect("write");
     if let Err(e) = golda::compile_file_to_path_with_options(&src_path, &bin_path, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None) {
-        return (vec![], format!("CERR {}", e.to_string().replace('\u{1b}', "").lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect::<String>()));
+        let msg: String = e.replace('\u{1b}', "").lines().find(|l| l.contains("error")).unwrap_or("").chars().take(120).collect();
+        return format!("CERR[{msg}]");
     }
     let mut attempt = 0;
     let out = loop {
@@ -70,80 +65,44 @@ fn native_lines(src: &str, tag: &str, tier: OptTier) -> (Vec<String>, String) {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(e) => return (vec![], format!("RUNERR {e}")),
+            Err(e) => return format!("RUNERR[{e}]"),
         }
     };
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&bin_path);
-    let lines = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
-    (lines, format!("status={:?}", out.status.code()))
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    format!("OUT[{stdout}] exit={:?}", out.status.code())
 }
 
 fn run_all() {
-    let mut src = String::from(PRELUDE);
-    for (name, ty, body) in FNS {
-        src.push_str(&format!("fn {name}() -> {ty} {{\n    {body}\n}}\n"));
-    }
-    src.push_str("fn main() {\n");
-    for (name, _, _) in FNS {
-        src.push_str(&format!("    println({name}())\n"));
-    }
-    src.push_str("}\n");
-    let compiled = golda::compile_to_sir_with_tier(&src, OptTier::O0);
-    let prog = match &compiled {
-        Ok(p) => Some(p),
-        Err(e) => {
-            println!("R2P COMPILE_ERR {}", e.replace('\u{1b}', "").lines().next().unwrap_or(""));
-            None
-        }
-    };
-    let vm = prog.and_then(|p| PreparedProgram::new(p).ok());
-    let mut native_o0 = native_lines(&src, "o0", OptTier::O0);
-    let mut native_o2 = native_lines(&src, "o2", OptTier::O2);
-    println!("R2P native_O0 {} lines={:?}", native_o0.1, native_o0.0);
-    println!("R2P native_O2 {} lines={:?}", native_o2.1, native_o2.0);
-    let _ = (&mut native_o0, &mut native_o2);
-    for (i, (name, _, _)) in FNS.iter().enumerate() {
-        let r = match prog {
-            Some(p) => {
+    for (name, ty, body) in ENTRIES {
+        let src = format!("{PRELUDE}fn t() -> {ty} {{\n    {body}\n}}\nfn main() {{\n    println(t())\n}}\n");
+        let sir = golda::compile_to_sir_with_tier(&src, OptTier::O0);
+        let (sir_s, ref_s, ora_s) = match &sir {
+            Err(e) => (format!("ERR[{}]", e.replace('\u{1b}', "").lines().find(|l| l.contains("error")).unwrap_or("").chars().take(120).collect::<String>()), "-".to_string(), "-".to_string()),
+            Ok(p) => {
                 let mut fuel = 2_000_000usize;
-                match evaluate(p, name, &[], &mut fuel) {
-                    Ok(Value::Int(v)) => format!("VAL {v}"),
-                    Ok(Value::Bool(b)) => format!("VAL {b}"),
-                    Ok(other) => format!("VAL {other:?}"),
-                    Err(e) => format!("ERR {e:?}"),
-                }
+                let r = match evaluate(p, "t", &[], &mut fuel) {
+                    Ok(v) => format!("VAL[{v:?}]"),
+                    Err(e) => format!("ERR[{e:?}]"),
+                };
+                let o = match PreparedProgram::new(p) {
+                    Ok(vm) => {
+                        let mut fuel = 2_000_000usize;
+                        let mut scratch = Scratch::default();
+                        match vm.execute("t", &[], &mut fuel, &mut scratch) {
+                            Ok(v) => format!("VAL[{v:?}]"),
+                            Err(e) => format!("ERR[{e:?}]"),
+                        }
+                    }
+                    Err(e) => format!("PREP_ERR[{e:?}]"),
+                };
+                ("OK".to_string(), r, o)
             }
-            None => "-".into(),
         };
-        let o = match &vm {
-            Some(v) => {
-                let mut fuel = 2_000_000usize;
-                let mut scratch = Scratch::default();
-                match v.execute(name, &[], &mut fuel, &mut scratch) {
-                    Ok(Value::Int(x)) => format!("VAL {x}"),
-                    Ok(Value::Bool(b)) => format!("VAL {b}"),
-                    Ok(other) => format!("VAL {other:?}"),
-                    Err(e) => format!("ERR {e:?}"),
-                }
-            }
-            None => "-".into(),
-        };
-        let n0 = native_o0.0.get(i).cloned().unwrap_or_else(|| "-".into());
-        let n2 = native_o2.0.get(i).cloned().unwrap_or_else(|| "-".into());
-        println!("R2P {name} native_O0={n0} native_O2={n2} ref={r} oracle={o}");
-    }
-    // Raw division by zero, separate program (native behaviour).
-    let raw = "fn raw(a: int, b: int) -> int {\n    return a / b\n}\nfn main() {\n    println(raw(@black_box(7), @black_box(0)))\n}\n";
-    let (lines, st) = native_lines(raw, "raw", OptTier::O0);
-    println!("R2P raw_div_zero native_O0 {st} lines={lines:?}");
-    let rp = golda::compile_to_sir_with_tier(
-        "fn raw(a: int, b: int) -> int {\n    return a / b\n}\nfn main() -> int {\n    return raw(7, 0)\n}\n",
-        OptTier::O0,
-    );
-    if let Ok(p) = rp {
-        let mut fuel = 100_000usize;
-        println!("R2P raw_div_zero ref={:?}", evaluate(&p, "raw", &[Value::Int(7), Value::Int(0)], &mut fuel));
+        let n0 = native_run(&src, &format!("{name}_o0"), OptTier::O0);
+        let n2 = native_run(&src, &format!("{name}_o2"), OptTier::O2);
+        println!("R2P {name} sir={sir_s} ref={ref_s} oracle={ora_s} native_O0={n0} native_O2={n2}");
     }
 }
 
