@@ -4971,3 +4971,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   этап 2 гейтится мержом #282. СИГНАЛ A1
   выдан: resync #288 на актуальный main +
   счётчик строки 101 тем же коммитом.
+- 2027-01-01: A3 таблица конвергенции maps
+  принята; coordinator зафиксировал конвенции
+  среза (старт - после мержа #284): two-owner
+  foundation (ключи - byte_builder, records+
+  values - word-vector, values в record word,
+  arena отклонён), явный MapMetadata (builder
+  state + vec state + header 5..7); public
+  revision = container revision, foundation
+  revisions внутренние; ошибки foundation-
+  native: любой owner/revision mismatch -61
+  (старые -18/-116 не сохраняем: срез до
+  мержа #284, breaking-цена низкая), shape
+  -22, nomem -12, overflow -75; explicit
+  grow через realloc+rehash, один bump на
+  committed grow; failed grow публично
+  транзакционен (owners rebind везде);
+  auto-growth нет; record append батчем.
