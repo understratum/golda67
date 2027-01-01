@@ -46,7 +46,7 @@ LADDER = (127, 1_000, 16_000, 64_000)
 # so that a spread rung measures program-level scaling and not the per-function wall.
 SPREAD_PER_FUNCTION = 50
 # Third shape: same total objects, but each function is small and the call graph is a balanced
-# binary tree, so the call *depth* stays log2(F). That separates "the budget is per function" from
+# binary tree of depth log2(F), so a refusal cannot be blamed on call depth. That separates "the budget is per function" from
 # "the budget is per program", which the dense/spread pair alone cannot answer.
 TREE_PER_FUNCTION = 2
 MAX_WIDTH_LITERAL = 63  # positive literals above 2**63-1 are not accepted by the frontend
@@ -87,11 +87,17 @@ def dense(rung: int) -> str:
 
 
 def spread(rung: int) -> str:
+    """Chain of reachable functions, SPREAD_PER_FUNCTION objects each.
+
+    Functions are emitted back to front: the B0 front end resolves calls in source order and
+    answers E0012 `unknown function` for a forward reference, which the contour measured on the
+    first spread run (docs/GOLDA_R2_SCALE_BASELINE.md, section 4). Emitting the callee before its
+    caller keeps the shape a legal program today instead of a measurement of that ordering limit.
+    """
     functions = (rung + SPREAD_PER_FUNCTION - 1) // SPREAD_PER_FUNCTION
     parts = [HEADER.format(rung=rung, shape="spread", objects=rung)]
-    for f in range(functions):
+    for f in reversed(range(functions)):
         parts.append(f"fn ladder{f:05d}() -> int {{\n")
-        # Widths continue across functions so the whole rung cycles i1..i64/u1..u64 evenly.
         start = f * SPREAD_PER_FUNCTION
         stop = min(rung, start + SPREAD_PER_FUNCTION)
         for index in range(start, stop):
@@ -105,7 +111,7 @@ def spread(rung: int) -> str:
 def tree(rung: int) -> str:
     functions = (rung + TREE_PER_FUNCTION - 1) // TREE_PER_FUNCTION
     parts = [HEADER.format(rung=rung, shape="tree", objects=rung)]
-    for f in range(functions):
+    for f in reversed(range(functions)):
         parts.append(f"fn ladder{f:05d}() -> int {{\n")
         start = f * TREE_PER_FUNCTION
         stop = min(rung, start + TREE_PER_FUNCTION)
