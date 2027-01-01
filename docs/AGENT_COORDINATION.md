@@ -479,3 +479,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   in `full-c2-rest-b2` is a new STOP; no further splitting without a signal.
   Acceptance is the actual `gh pr checks` result for PR #254 on the merged
   tree, not a fixed 6/6.
+- 2027-01-01: A7 defect-fix package PR #275 (same branch
+  `arena/fa803d71-golda67`, base `main` at `35cbdd6` carried by merge `c9b199d`).
+  The four Windows-primitive defects registered by #268 are fixed and
+  `expected_defects` is empty again. Every mask below is the `process-native`
+  measurement on a real `windows-2022` host: before = `31714dd` (identical tree for
+  the corpus, primitives, model and PE emitter), after = this branch's head.
+  `identity-rename` 256 -> 0 (`__rt_host_rename_new` refuses a self-rename with -17
+  via lstrcmpiW before mutating; Linux untouched); `path-remove-kind-matrix`
+  3072 -> 0 (`__rt_host_mkdir` masks the POSIX mode out of dwFlagsAndAttributes
+  instead of refusing it with -95); `endian-real-extent` 48 -> 0 (the case decoded a
+  descriptor record from a buffer a later `host_lstat` had rewritten - the writers
+  were right, the probe was not; each bit now requires the decoded header extent to
+  equal the byte count its provider returned); `file-transfer-cap` -1073741819 -> 0
+  (the emitted PE asked for a 2 MiB stack reservation but only 64 KiB of commit while
+  Golda emits no stack probe, and the case's 70000-byte local frame walked off it).
+  All 39 cases measure mask 0 (`R1_PARITY_ALL_MASKS`, the notice added in `2be8f22`),
+  and no `free`/`polarity` rule was relaxed - the endian `host_values` sets were
+  narrowed. Two stops recorded honestly: the path probe hit
+  `E0901 borrow-state memory budget` and the path native gate duplicates the suite
+  case list (208 -> 224 images), both fixed in-branch. Self-merge not performed.
