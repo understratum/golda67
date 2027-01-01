@@ -4853,3 +4853,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   движках работает. Unsupported-пины по
   @overflow_* перевернёт A4 в #285 после
   мержа #278. Следующий шаг A2: resync.
+- 2027-01-01: A2 checked i64 СМЕРЖЕН #278
+  `9b03ecd` (resync head 67e9591 поверх
+  4f31881; coordinator прочитал полный diff
+  329 строк - partition +1 таргет, arith.gld,
+  doc, тест 26 кейсов; 21/21 exact head).
+  Сигнал A4 выдан: фаза A шаг 2 исполняется
+  сейчас (merge-sync + флип pin add/sub/mul);
+  фаза B - после мержа #285. В очереди
+  новые PR: #286 (A5 Budget шаг 1), #287
+  (interner converge на byte builder), #288
+  (A1 X-3 измеренные пины по N).
