@@ -1,0 +1,240 @@
+{
+  "schema": "golda.r2.core.receipt.v1",
+  "date_utc": "2026-12-25",
+  "receipt_scope": "targeted transitional A6 storage-core observations from the delivery worktree; not full R2 or full-build certification",
+  "passed": true,
+  "full_build_tests": false,
+  "target": "linux-x86_64",
+  "tiers": [
+    "O0",
+    "O1",
+    "O2",
+    "O3"
+  ],
+  "compiler": {
+    "path": "/tmp/golda-r2-target/debug/golda",
+    "version": "Golda 1.0.0",
+    "built_from": "/tmp/golda-r2-a6-cfe3839c"
+  },
+  "scope": {
+    "implemented": [
+      "fallible split-owner word Vec",
+      "packed byte builder",
+      "fixed-capacity typed word arena",
+      "owner+revision handles",
+      "checked local arithmetic",
+      "native property/negative/scale tests"
+    ],
+    "not_implemented": [
+      "final compiler/core migration",
+      "nested OwnedBuf aggregate ownership",
+      "string interner",
+      "maps/sets",
+      "worklists/bitsets",
+      "wide arithmetic",
+      "all-target/all-tier certification"
+    ]
+  },
+  "ownership_model": "OwnedBuf remains a separate linear value; caller-owned eight-word metadata and copyable owner+revision handles avoid nested linear aggregates, raw pointers, shared Box, and infallible alloc_buf fallback. This is required because Golda linear ownership rejects some resize/result forms when an OwnedBuf is nested in an aggregate.",
+  "growth_policy": "Checked minimum-eight/double growth, never below required length; Vec units are words and builder units are bytes rounded to whole words. This bounds reallocation policy and is not an allocation guarantee.",
+  "hash_scope": "SHA-256 covers every delivered source/test/partition input listed here. The receipt itself is excluded because it contains these hashes.",
+  "source_hashes": {
+    ".github/cargo-test-partition.json": "a1f00f97e89ef0f09eef605939fef4563e5c0a5beef5172f1a5c48d8cecb0e50",
+    "selfhost/core/arena.gld": "940c46e064e082d465cd450aeae15b767df24d8d05b4152a251867460118b26b",
+    "selfhost/core/byte_builder.gld": "00615d9f7e9f5e58927280bce6b2a1d38800e9afefc28b0ae6de608dae4b06b4",
+    "selfhost/core/native_tests.gld": "80f414a3ca1e9e08bd4a3dba20462771ab692bd21c19b5b9fe0c335bdb557423",
+    "selfhost/core/README.md": "961e133f78764799d3f6d20e821c4859d6920730a2401dc502fc636b2deac421",
+    "selfhost/core/storage.gld": "2ab29fd7e41b2a38dfd947b46e4bd439b073506139d3e9a13eaf71549f514ba3",
+    "selfhost/core/vector.gld": "b8619804bc65712a1fe19ce8f977fea5e981df47a0b5a6832e990ab8ea4faa6f",
+    "tests/r2_core_tests.rs": "b8126125fb53c20018e666915aa50c8a7e7b5bdaa8ee5ebee337f0cc0d797ff9"
+  },
+  "evidence": [
+    {
+      "command": "/tmp/golda-r2-target/debug/golda test -O0 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 0,
+      "tests_passed": 7,
+      "tests_failed": 0,
+      "test_names": [
+        "R2 checked arithmetic edges",
+        "R2 Vec growth invalidation reuse and negative handles",
+        "R2 packed byte builder growth invalidation and reuse",
+        "R2 typed arena alignment exhaustion and invalidation",
+        "R2 allocation failures are diagnosable",
+        "R2 deterministic random Vec and builder properties",
+        "R2 native buffers exceed 64 KiB"
+      ],
+      "summary": "test result: ok. 7 passed; 0 failed (6172 us)",
+      "output_log": "/tmp/delivery_worktree_native_O0.out"
+    },
+    {
+      "command": "/tmp/golda-r2-target/debug/golda test -O1 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 0,
+      "tests_passed": 7,
+      "tests_failed": 0,
+      "test_names": [
+        "R2 checked arithmetic edges",
+        "R2 Vec growth invalidation reuse and negative handles",
+        "R2 packed byte builder growth invalidation and reuse",
+        "R2 typed arena alignment exhaustion and invalidation",
+        "R2 allocation failures are diagnosable",
+        "R2 deterministic random Vec and builder properties",
+        "R2 native buffers exceed 64 KiB"
+      ],
+      "summary": "test result: ok. 7 passed; 0 failed (4567 us)",
+      "output_log": "/tmp/delivery_worktree_native_O1.out"
+    },
+    {
+      "command": "/tmp/golda-r2-target/debug/golda test -O2 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 0,
+      "tests_passed": 7,
+      "tests_failed": 0,
+      "test_names": [
+        "R2 checked arithmetic edges",
+        "R2 Vec growth invalidation reuse and negative handles",
+        "R2 packed byte builder growth invalidation and reuse",
+        "R2 typed arena alignment exhaustion and invalidation",
+        "R2 allocation failures are diagnosable",
+        "R2 deterministic random Vec and builder properties",
+        "R2 native buffers exceed 64 KiB"
+      ],
+      "summary": "test result: ok. 7 passed; 0 failed (4496 us)",
+      "output_log": "/tmp/delivery_worktree_native_O2.out"
+    },
+    {
+      "command": "/tmp/golda-r2-target/debug/golda test -O3 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 0,
+      "tests_passed": 7,
+      "tests_failed": 0,
+      "test_names": [
+        "R2 checked arithmetic edges",
+        "R2 Vec growth invalidation reuse and negative handles",
+        "R2 packed byte builder growth invalidation and reuse",
+        "R2 typed arena alignment exhaustion and invalidation",
+        "R2 allocation failures are diagnosable",
+        "R2 deterministic random Vec and builder properties",
+        "R2 native buffers exceed 64 KiB"
+      ],
+      "summary": "test result: ok. 7 passed; 0 failed (4560 us)",
+      "output_log": "/tmp/delivery_worktree_native_O3.out"
+    }
+  ],
+  "rust_harness": {
+    "command": "cargo test --offline --test r2_core_tests",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_code": 0,
+    "tests_passed": 2,
+    "tests_failed": 0,
+    "summary": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+    "output_log": "/tmp/delivery_worktree_r2_core_tests.out",
+    "covers": [
+      "compile_tests_file_to_path with real relative imports",
+      "compile_file_with_options entrypoint with real relative imports"
+    ],
+    "note": "Executed in the delivery worktree after the final source copy; both APIs execute the native suite.",
+    "tiers": [
+      "O0",
+      "O2"
+    ]
+  },
+  "partition_check": {
+    "command": "python3 tests/support/cargo_test_partition.py --check",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_code": 0,
+    "summary": "partition check OK: 161 direct tests, exactly one chunk each",
+    "registered_target": "r2_core_tests",
+    "chunk": "full-c2-rest-a"
+  },
+  "scale": {
+    "vec_words": 9000,
+    "vec_bytes_at_8_bytes_per_word": 72000,
+    "builder_bytes": 70000,
+    "threshold_bytes": 65536
+  },
+  "allocation_refusal": "The huge-allocation case requires a negative diagnosable status, an empty freeable owner, and successful cleanup; it does not assume a particular host errno.",
+  "direct_runs": {
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "commands": {
+      "O0": "/tmp/golda-r2-target/debug/golda run -O0 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "O1": "/tmp/golda-r2-target/debug/golda run -O1 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "O2": "/tmp/golda-r2-target/debug/golda run -O2 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "O3": "/tmp/golda-r2-target/debug/golda run -O3 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld"
+    },
+    "exit_codes": {
+      "O0": 0,
+      "O1": 0,
+      "O2": 0,
+      "O3": 0
+    },
+    "output_logs": {
+      "O0": "/tmp/delivery_worktree_run_O0.out",
+      "O1": "/tmp/delivery_worktree_run_O1.out",
+      "O2": "/tmp/delivery_worktree_run_O2.out",
+      "O3": "/tmp/delivery_worktree_run_O3.out"
+    },
+    "note": "The entry main runs arithmetic, Vec/builder/arena, negative/allocation, property, and >64 KiB cases; no output is expected."
+  },
+  "native_build_checks": {
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "O0": {
+      "build_command": "/tmp/golda-r2-target/debug/golda build -O0 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld -o /tmp/golda-r2-delivery_O0",
+      "build_exit_code": 0,
+      "execute_command": "/tmp/golda-r2-delivery_O0",
+      "execute_exit_code": 0,
+      "build_log": "/tmp/delivery_worktree_build_O0.out",
+      "execute_log": "/tmp/delivery_worktree_emitted_O0.out"
+    },
+    "O2": {
+      "build_command": "/tmp/golda-r2-target/debug/golda build -O2 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld -o /tmp/golda-r2-delivery_O2",
+      "build_exit_code": 0,
+      "execute_command": "/tmp/golda-r2-delivery_O2",
+      "execute_exit_code": 0,
+      "build_log": "/tmp/delivery_worktree_build_O2.out",
+      "execute_log": "/tmp/delivery_worktree_emitted_O2.out"
+    },
+    "note": "Import-aware build/verification succeeded at O0/O2; each emitted Linux x86_64 binary was executed directly and ran the entry main, including readable Vec/builder/arena cases."
+  },
+  "check_limitations": [
+    {
+      "command": "/tmp/golda-r2-target/debug/golda check -O0 /tmp/golda-r2-a6-cfe3839c/selfhost/core/native_tests.gld",
+      "exit_code": 1,
+      "error": "E0016",
+      "note": "The CLI check path parses raw source instead of using the import-aware build/test path."
+    },
+    {
+      "command": "/tmp/golda-r2-target/debug/golda check -O0 selfhost/r0/fixtures/module_import.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 1,
+      "error": "E0016",
+      "note": "Pre-existing fixture reproduces the same raw-import failure."
+    },
+    {
+      "command": "/tmp/golda-r2-target/debug/golda check -O0 selfhost/r1/declarations/probe.gld",
+      "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+      "exit_code": 1,
+      "error": "E0016",
+      "note": "Second pre-existing fixture reproduces the same raw-import failure."
+    }
+  ],
+  "regression_checks": {
+    "command": "cargo test --offline --test recoverable_allocator_tests",
+    "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+    "exit_code": 101,
+    "tests_passed": 9,
+    "tests_failed": 1,
+    "failing_test": "native::every_partial_project_allocation_rolls_back_before_io_and_publication",
+    "error": "E0016",
+    "output_log": "/tmp/delivery_worktree_recoverable.out",
+    "note": "The failure is the pre-existing absolute-import/raw-check diagnostic in the generated wrapper, not a failed R2 core assertion."
+  },
+  "limitations": [
+    "Native evidence is Linux x86_64 O0–O3; the Rust harness explicitly runs O0/O2. No claim is made for other targets.",
+    "Caller must provide unique nonnegative owner ids and preserve owner/state pairing; handles are not capabilities and do not make forged metadata a proof.",
+    "Kernel OOM-kill is not recoverable; host allocation status is propagated, not converted into a proof of capacity.",
+    "The raw golda check local-import E0016 and the recoverable-allocator 9/10 result are retained as explicit known limitations.",
+    "This increment does not complete the broader R2 container/compiler migration listed in the rewrite plan."
+  ]
+}
