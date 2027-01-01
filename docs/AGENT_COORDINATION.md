@@ -4947,3 +4947,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (✅2: D5+X-3, ◐8). Checks на 8737fdd в
   момент сверки 18 pass / 2 pending -
   зелень подтвердить на сигнале мержа.
+- 2027-01-01: A3 hold по #284 подтверждён,
+  foundation A6 прочитан read-only (ref
+  9b03ecd; #286 core не трогал). Зафиксирован
+  дизайн-вопрос конвергенции maps: модель
+  OwnedBuf + caller metadata[8] foundation
+  против caller-owned slices у maps;
+  конвенции revision/error расходятся
+  (-61 stale foundation против -116 у maps,
+  -18 foreign). A3 готовит только таблицу
+  миграционных решений без кода; конвенции
+  фиксирует coordinator до среза. Очередь:
+  #285 флип уже в полёте (head 1d06914,
+  CI идёт), #288 checks ещё pending.
