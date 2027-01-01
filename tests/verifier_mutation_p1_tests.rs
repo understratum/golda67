@@ -34,6 +34,22 @@ fn expect_reject(p: &CompiledProgram, part: &str) {
     assert!(e.title.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.title);
 }
 
+/// Verifier count/depth/work caps hit by the input are the E0905 resource class;
+/// the structural E0901 invariant helpers above stay unchanged.
+fn expect_resource_limit(p: &CompiledProgram, part: &str) {
+    let e = verify_program(p).expect_err("over-depth program must be rejected");
+    assert_eq!(e.code, "E0905", "unexpected diagnostic for {part}: {}", e.title);
+    assert!(e.label.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.label);
+}
+
+/// Count/work/width caps hit by the input under explicit limits: the E0905
+/// resource class (structural E0901 helpers above are unchanged).
+fn expect_resource_limits(p: &CompiledProgram, limits: VerificationLimits, part: &str) {
+    let e = verify_program_with_limits(p, limits).expect_err("over-limit program must be rejected");
+    assert_eq!(e.code, "E0905", "unexpected diagnostic for {part}: {}", e.title);
+    assert!(e.label.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.label);
+}
+
 fn expect_reject_limits(p: &CompiledProgram, limits: VerificationLimits, part: &str) {
     let e = verify_program_with_limits(p, limits).expect_err("mutated program must be rejected");
     assert_eq!(e.code, "E0901", "unexpected diagnostic for {part}: {}", e.title);
@@ -61,7 +77,7 @@ fn p1_resource_function_count_preflight_rejects_many_functions() {
     }
     // 10 functions total; the function-count preflight (before any traversal)
     // must fire under an 8-node budget, not a later visit budget.
-    expect_reject_limits(&p, VerificationLimits { max_nodes: 8, max_depth: 256 }, "function-count");
+    expect_resource_limits(&p, VerificationLimits { max_nodes: 8, max_depth: 256 }, "function-count");
 }
 
 
@@ -93,7 +109,7 @@ fn p1_resource_branch_count_limit_rejects_wide_if_body() {
         },
         SirStmt::Return(Some(SirExpr::Var(0))),
     ];
-    expect_reject_limits(&p, VerificationLimits { max_nodes: 100, max_depth: 256 }, "branch-count");
+    expect_resource_limits(&p, VerificationLimits { max_nodes: 100, max_depth: 256 }, "branch-count");
 }
 
 // --- depth limits: statement nesting and Binary chains (not Unary, not metadata) ---
@@ -106,7 +122,7 @@ fn p1_depth_statement_nesting_rejects_deep_if_chain() {
         body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: vec![] }];
     }
     p.funcs[1].body = body;
-    expect_reject(&p, "depth");
+    expect_resource_limit(&p, "depth");
 }
 
 #[test]
@@ -123,7 +139,7 @@ fn p1_depth_binary_expression_nesting_rejects_deep_chain() {
         };
     }
     p.funcs[0].body = vec![SirStmt::Return(Some(e))];
-    expect_reject(&p, "depth");
+    expect_resource_limit(&p, "depth");
 }
 
 // --- CFG count/body-count resource limits ---
@@ -133,7 +149,7 @@ fn p1_cfg_block_count_limit_rejects_wide_graph() {
     let mut p = valid();
     let blocks = (0..50).map(|i| block(i, SirCfgTerm::ExitCfg)).collect();
     p.funcs[0].body = cfg_graph(blocks);
-    expect_reject_limits(&p, VerificationLimits { max_nodes: 10, max_depth: 256 }, "CFG-count");
+    expect_resource_limits(&p, VerificationLimits { max_nodes: 10, max_depth: 256 }, "CFG-count");
 }
 
 #[test]
@@ -142,7 +158,7 @@ fn p1_cfg_body_count_limit_rejects_fat_block() {
     let mut b = block(0, SirCfgTerm::ExitCfg);
     b.stmts = vec![SirStmt::Expr(SirExpr::Int(0)); 50];
     p.funcs[0].body = cfg_graph(vec![b]);
-    expect_reject_limits(&p, VerificationLimits { max_nodes: 10, max_depth: 256 }, "CFG body-count");
+    expect_resource_limits(&p, VerificationLimits { max_nodes: 10, max_depth: 256 }, "CFG body-count");
 }
 
 // --- CFG return ABI: the void side and the Str class (existing tests cover

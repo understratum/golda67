@@ -1003,8 +1003,11 @@ fn r1_host_primitives_and_limits() {
         for _ in 0..n { e = bin(BinOp::Add, e, int(1)); }
         expr_prog(e)
     };
-    // Reference ceiling 64 < others 256 (pinned actual).
-    check_row("r1_nest200_ref_ceiling", &nest(200), V(201), RL, V(201), V(201));
+    // D2 (Agent-4): was RL in reference (ceiling 64, pinned
+    // actual pre-D2); depth guards aligned to canon 256, so
+    // nesting-200 now computes in ALL engines. Flip enumerated
+    // in the D2 PR body.
+    check_row("r1_nest200_now_value", &nest(200), V(201), V(201), V(201), V(201));
     // Beyond every ceiling: explicit ResourceLimit everywhere
     // (was: trust/mem unbounded recursion -> SIGABRT at 100k).
     check_row("r1_nest600", &nest(600), RL, RL, RL, RL);
@@ -1054,4 +1057,162 @@ fn r1_alloc_prog(n1: i64, n2: Option<i64>, free_between: bool) -> CompiledProgra
         )],
         Vec::new(),
     )
+}
+
+/// Agent-4 (C5, spec #272): runtime MulHi64/UMulHi64 parity.
+/// Before (measured): reference_eval/oracle_vm/memory_oracle =
+/// Unsupported on every runtime shape (trust already spec-exact);
+/// now all four engines compute the spec value on the 121-pair
+/// edge table (same VALS as tests/r2_mulhi_endian_cpu_tests.rs,
+/// whose native O0-O3 == spec measurement is the native side of
+/// this parity). Arity/type edges pinned actual per engine
+/// convention: ref/vm strict (Arity/Type); memory prefix-reads
+/// args (extra ignored, missing = Invalid("intrinsic arity"),
+/// Bool is Word); trust lenient (missing arg reads 0).
+/// cpu_has with a runtime string lowers in the FRONTEND to
+/// Bool(false) in SIR (no cpu primitive reaches the evaluators);
+/// the raw lowering shape pins to 0 everywhere.
+#[test]
+fn r1_mulhi_runtime_parity() {
+    const VALS: [i64; 11] = [
+        0, 1, -1, i64::MAX, i64::MIN, 2, 1 << 32, -(1 << 32), 0x7FFF_FFFF, -(1 << 31), 3_037_000_499,
+    ];
+    fn spec_s(a: i64, b: i64) -> i64 { ((a as i128 * b as i128) >> 64) as i64 }
+    fn spec_u(a: i64, b: i64) -> i64 { (((a as u64 as u128) * (b as u64 as u128)) >> 64) as u64 as i64 }
+    fn rt_prog(f: StdFn, a: i64, b: i64) -> CompiledProgram {
+        prog(vec![func("main", vec![local_int("a"), local_int("b")], vec![
+            let_stmt(0, int(a)),
+            let_stmt(1, int(b)),
+            ret_stmt(SirExpr::StdCall { func: f, args: vec![var(0), var(1)] }),
+        ])], Vec::new())
+    }
+    for &a in &VALS {
+        for &b in &VALS {
+            let label_s = format!("r1_mulhi_rt_{a}_{b}");
+            check_row(&label_s, &rt_prog(StdFn::MulHi64, a, b), V(spec_s(a, b)), V(spec_s(a, b)), V(spec_s(a, b)), V(spec_s(a, b)));
+            let label_u = format!("r1_umulhi_rt_{a}_{b}");
+            check_row(&label_u, &rt_prog(StdFn::UMulHi64, a, b), V(spec_u(a, b)), V(spec_u(a, b)), V(spec_u(a, b)), V(spec_u(a, b)));
+        }
+    }
+    // Narrow-operand edge (#272): 255*255 high word is 0.
+    check_row("r1_mulhi_narrow255", &rt_prog(StdFn::MulHi64, 255, 255), V(0), V(0), V(0), V(0));
+    // Arity: strict ref/vm; memory prefix (missing = Invalid);
+    // trust missing reads 0 -> mulhi(5, 0) = 0.
+    let arity1 = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![int(5)] })])], Vec::new());
+    check_row("r1_mulhi_arity1", &arity1, V(0), E(EvalError::Arity), E(EvalError::Type), E(EvalError::Arity));
+    // Extra arg: ref/vm Arity; memory ignores extra (prefix),
+    // umulhi(5,6)=0; trust reads first two, 0.
+    let arity3 = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::UMulHi64, args: vec![int(5), int(6), int(7)] })])], Vec::new());
+    check_row("r1_umulhi_arity3", &arity3, V(0), E(EvalError::Arity), V(0), E(EvalError::Arity));
+    // Type: Bool arg is Type in ref/vm; Word-coerced in memory/trust.
+    let bool_arg = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![SirExpr::Bool(true), int(2)] })])], Vec::new());
+    check_row("r1_mulhi_bool_arg", &bool_arg, V(0), E(EvalError::Type), V(0), E(EvalError::Type));
+    // Trapping arg propagates in all engines (arg evaluation order).
+    let trap = prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::StdCall { func: StdFn::MulHi64, args: vec![bin(BinOp::Div, int(1), int(0)), int(2)] })])], Vec::new());
+    check_row("r1_mulhi_trap_arg", &trap, E(ZeroDivisor), E(ZeroDivisor), E(EvalError::Type), E(ZeroDivisor));
+    // cpu_has runtime-string lowering (frontend Bool(false)):
+    // no primitive reaches the evaluators; branch value is 0.
+    let cpu_rt = prog(vec![func("main", Vec::new(), vec![
+        SirStmt::If { cond: SirExpr::Bool(false), then_body: vec![ret_stmt(int(1))], else_body: Vec::new() },
+        ret_stmt(int(0)),
+    ])], Vec::new());
+    check_row("r1_cpu_has_runtime_lowering", &cpu_rt, V(0), V(0), V(0), V(0));
+}
+
+/// D2/D3 (Agent-4): construct-depth boundaries aligned to the
+/// verifier canon (#273 `sir` column). Measured before (raw SIR,
+/// max Ok): reference unary/add/if 62, calls 60 with a Fuel
+/// anomaly at exactly 62; oracle_vm 255 everywhere but frames
+/// default 64 for true call chains; memory/trust 255.
+/// After alignment (reference guards 258/256/259-RL, Call
+/// lineage depth-1; VM nesting 257 + stmt-site threshold,
+/// frames 256):
+/// - add: 256 Ok / 257 RL in reference+VM = verifier exact.
+/// - if: 255 Ok / 256 RL in reference+VM = verifier exact.
+/// - calls (id-nesting): 255 Ok / 256 RL in reference = verifier
+///   exact; VM accepts 256 (+1, uniform prepare counter --
+///   pinned actual). calls=62 is a value in every engine
+///   (D3 closed: the Fuel anomaly was the old call-depth>=64
+///   Fuel guard racing the expr guard).
+/// - unary: reference+VM accept 256 (verifier counts unary 2
+///   stricter via its leaf fast-path accounting; the oracle
+///   zone uses one uniform counter per engine -- pinned actual,
+///   permissive side only, unreachable from compiled programs).
+/// - memory/trust unchanged (255 everywhere; add rejects the
+///   verifier-valid 256 -- pinned actual, out of D2 scope).
+/// - true call chains (countdown): ceilings are resource
+///   guards, not verifier canon (verifier depth is per-function):
+///   reference/memory lineage +2/frame -> 126 Ok / 127 RL;
+///   VM frames=256 -> 254 Ok / 255 RL; trust CALL_DEPTH -> Fuel.
+#[test]
+fn r1_depth_boundaries_d2() {
+    fn unary_prog(n: usize) -> CompiledProgram {
+        let mut e = int(1);
+        for _ in 0..n { e = SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(e) }; }
+        expr_prog(e)
+    }
+    fn add_prog(n: usize) -> CompiledProgram {
+        let mut e = int(1);
+        for _ in 0..n { e = bin(BinOp::Add, e, int(1)); }
+        expr_prog(e)
+    }
+    fn if_prog(n: usize) -> CompiledProgram {
+        let mut body = vec![ret_stmt(int(42))];
+        for _ in 0..n {
+            body = vec![SirStmt::If { cond: SirExpr::Bool(true), then_body: body, else_body: Vec::new() }];
+        }
+        prog(vec![func("main", Vec::new(), body)], Vec::new())
+    }
+    fn calls_prog(n: usize) -> CompiledProgram {
+        let id = SirFunc {
+            name: "id".into(),
+            params: vec![("x".to_string(), Type::int(), 0)],
+            ret_ty: Type::int(), is_pure: true, is_async: false,
+            locals: vec![local_int("x")],
+            body: vec![ret_stmt(var(0))],
+            span: Span::default(),
+        };
+        let mut e = int(7);
+        for _ in 0..n {
+            e = SirExpr::Call { func_name: "id".into(), args: vec![e] };
+        }
+        prog(vec![func("main", Vec::new(), vec![ret_stmt(e)]), id], Vec::new())
+    }
+    fn countdown_prog(n: i64) -> CompiledProgram {
+        let f = SirFunc {
+            name: "f".into(),
+            params: vec![("x".to_string(), Type::int(), 0)],
+            ret_ty: Type::int(), is_pure: false, is_async: false,
+            locals: vec![local_int("x")],
+            body: vec![SirStmt::If {
+                cond: bin(BinOp::Eq, var(0), int(0)),
+                then_body: vec![ret_stmt(int(0))],
+                else_body: vec![ret_stmt(SirExpr::Call { func_name: "f".into(), args: vec![bin(BinOp::Sub, var(0), int(1))] })],
+            }, ret_stmt(int(0))],
+            span: Span::default(),
+        };
+        prog(vec![func("main", Vec::new(), vec![ret_stmt(SirExpr::Call { func_name: "f".into(), args: vec![int(n)] })]), f], Vec::new())
+    }
+    // unary (verifier boundary 254; engines at 256 -- actuals)
+    check_row("d2_unary254", &unary_prog(254), V(1), V(1), V(1), V(1));
+    check_row("d2_unary255", &unary_prog(255), V(-1), V(-1), V(-1), V(-1));
+    check_row("d2_unary256", &unary_prog(256), RL, V(1), RL, V(1));
+    check_row("d2_unary257", &unary_prog(257), RL, RL, RL, RL);
+    // add (verifier 256 exact in ref/vm; mem/trust reject 256 -- actual)
+    check_row("d2_add256", &add_prog(256), RL, V(257), RL, V(257));
+    check_row("d2_add257", &add_prog(257), RL, RL, RL, RL);
+    // if (verifier 255 exact in ref/vm/mem/trust)
+    check_row("d2_if255", &if_prog(255), V(42), V(42), V(42), V(42));
+    check_row("d2_if256", &if_prog(256), RL, RL, RL, RL);
+    check_row("d2_if257", &if_prog(257), RL, RL, RL, RL);
+    // calls id-nesting (verifier 255; vm +1 actual); 62 = D3 value
+    check_row("d2_calls62_value", &calls_prog(62), V(7), V(7), V(7), V(7));
+    check_row("d2_calls255", &calls_prog(255), V(7), V(7), V(7), V(7));
+    check_row("d2_calls256", &calls_prog(256), RL, RL, RL, V(7));
+    check_row("d2_calls257", &calls_prog(257), RL, RL, RL, RL);
+    // true call chains (countdown): resource-guard ceilings
+    check_row("d2_count126", &countdown_prog(126), E(EvalError::Fuel), V(0), V(0), V(0));
+    check_row("d2_count127", &countdown_prog(127), E(EvalError::Fuel), RL, RL, V(0));
+    check_row("d2_count254", &countdown_prog(254), E(EvalError::Fuel), RL, RL, V(0));
+    check_row("d2_count255", &countdown_prog(255), E(EvalError::Fuel), RL, RL, RL);
 }

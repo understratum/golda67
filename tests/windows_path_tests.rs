@@ -29,7 +29,11 @@ assert(host_rename_new("source",bytes_as_str(&bad))==-84)
 assert(host_remove("x\0y",0)==-22)
 assert(host_mkdir("x\0y",0)==-22)
 assert(host_mkdir("x",4294967296)==-22)
-assert(host_mkdir("x",448)==-95)
+assert(host_mkdir("x",448)==0)
+assert(host_mkdir("x",448)==-17)
+assert(host_remove("x",1)==0)
+assert(host_mkdir("x",511)==0)
+assert(host_remove("x",1)==0)
 assert(host_remove("x",4294967296)==-22)
 for i in 0..74 {assert(data[i]==71)}"#),true,0),
    ("identity",format!("{lib}\n{}",source(&format!(r#"let a=windows_path_metadata("same.bin").unwrap_or({fallback})
@@ -75,6 +79,8 @@ assert(a.reparse_tag==u32(0x80000099))"#))),false,0),
    ("path_too_long","host_rename_new(\"source\",\"dest\")",-36,0),
    ("rename_denied","host_rename_new(\"source\",\"dest\")",-13,0),
    ("rename_conflict","host_rename_new(\"source\",\"dest\")",-17,0),
+   ("self_rename","host_rename_new(\"source\",\"source\")",-17,0),
+   ("case_self_rename","host_rename_new(\"source\",\"SOURCE\")",-17,0),
    ("cross_device","host_rename_new(\"source\",\"dest\")",-18,0),
    ("rename_unknown","host_rename_new(\"source\",\"dest\")",-5,0),
    ("mkdir_denied","host_mkdir(\"new\",0)",-13,0),
@@ -103,7 +109,7 @@ assert(a.reparse_tag==u32(0x80000099))"#))),false,0),
 #[test]
 fn windows_path_pe_imports_and_manifest(){
  for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);for name in ["CreateDirectoryW","DeleteFileW","RemoveDirectoryW","MoveFileExW","GetFileInformationByHandleEx"]{assert!(names.iter().any(|(n,_)|n==name));}}
- assert_eq!(images().len(),208);assert_eq!(images().iter().filter(|i|i.native).count(),48);
+ assert_eq!(images().len(),224);assert_eq!(images().iter().filter(|i|i.native).count(),48);
 }
 #[test]
 fn windows_path_preserves_output_and_target_seals(){

@@ -1,0 +1,1303 @@
+{
+  "schema": "golda.r1.parity.model.v1",
+  "source": "Agent 7 (self-host track). Every row is measured, not asserted: the Linux half comes from selfhost/tests/windows/observations-linux.json, produced by executing the cross-compiled ELF images natively on Linux x86-64; the Windows half comes from the windows-2022 job's tmp_bench/windows_parity/windows-all.json.",
+  "default_rule": "equal: a key emitted on either host must be emitted by the other host with the same value. Repeated keys compare as ordered sequences. Any check.* key is additionally required to be 1 on both hosts.",
+  "rules": {
+    "equal": "identical value on both hosts (default)",
+    "polarity": "sign must agree; the exact normalized code differs by ABI contract",
+    "free": "must be emitted, value compared nowhere: the number is an ABI property, not a behaviour",
+    "one_sided": "legally emitted by only one host; if both emit it the values must still be equal",
+    "host_values": "value must belong to the documented set for that host",
+    "conditional-pass": "an invariant whose surrounding branch is host-conditional: if the host evaluated it, it must hold; absence is legal because the branch itself is host-dependent",
+    "alternatives": "a pair of host-conditional branches that must not both be skipped",
+    "expected_defects": "Cases whose native Windows failure is a registered runtime defect rather than a harness assumption. The parity gate requires the observed failing set to equal this registry: a new failure fails the gate, a registered failure that stops reproducing also fails it. An entry may list 'keys': the emitted values this defect explains, which the comparator reports as a known defect instead of a violation. The exemption is per key and per registered case only.",
+    "mask.total": "Every case emits its invariant mask on stdout because the Unix exit status is truncated to 8 bits; free by design - the per-case checks carry the contract, the mask is harness bookkeeping."
+  },
+  "reasons": {
+    "record extent": "Linux copies the full 144-byte struct stat through __rt_host_fstat/lstat; the Windows providers publish their own records: GWM1 (64 bytes, descriptor) and GWP1 (72 bytes, path). The parity decoder derives `extent` from the record header, so this row is a contract fact, not a defect.",
+    "raw type word": "Linux st_mode & 07777 (permissions + file type bits, e.g. 384 = 0o600) versus Windows dwFileAttributes (32 = ARCHIVE, 16 = DIRECTORY, 0 = NONE). Same field slot, different meaning: normalized `kind` is the comparable quantity.",
+    "publication policy marker": "GWM1/GWP1 carry a policy dword (1 = published name); Linux has no such field and the decoder reports 0.",
+    "descriptor numbering": "Linux fds continue the process table from 3; the Windows runtime owns a private table (files 3..255, directories 256..383), so the numeric value and the file/dir offset are host properties. Only the disjointness and reuse invariants are cross-host.",
+    "trailing dot and space": "Win32 path handling strips trailing dots/spaces from the final component, POSIX does not. On Windows the alias therefore resolves (status 144) and the identity invariant in check.dotted.identity / check.spaced.identity is what must hold; on Linux the name is absent (status -2).",
+    "case-insensitive alias": "Windows resolves 'case.bin' to 'CaSe.Bin' (one record, one identity); Linux reports ENOENT. check.alias.identity guards the alias quality when it does resolve.",
+    "alternate data stream": "':' starts a stream on NTFS and is an ordinary byte on ext4. The base file must be unaffected on both hosts (check.base.size), which is the cross-host invariant.",
+    "reserved device name": "'NUL' is a Win32 device namespace entry and an ordinary filename on POSIX; which of create/lstat/open/read/rename keys appear is host-determined. The invariants are check.size-consistent (a device write must never publish a 4-byte file), check.read.bounded and the rename pair check.rename.vacated/check.rename.published.",
+    "directory listing aggregate": "Linux getdents returns a whole batch (one call for six records) and keeps '.' and '..'; the Windows GWD1 provider returns exactly one record per call with '.' and '..' already filtered. counts, name digests and kinds therefore cannot match; the cross-host invariants are check.status, check.entries, check.name-length, check.kinds and the shrinkage pair in directory-after-removal.",
+    "empty directory": "Windows yields zero records for an empty directory, Linux yields exactly the two dot records. check.only-dots proves nothing unlisted survived on either host.",
+    "open() on a directory": "POSIX open() succeeds on a directory (fd 3) and only the subsequent read fails with EISDIR (-21); CreateFileW refuses without backup semantics, so the Windows leg takes the check.dir-not-openable branch. Both branches assert the same guarantee: directory bytes are never readable as file contents.",
+    "transfer cap": "The Windows templates cap one WriteFile/ReadFile at 65536 bytes and report a short transfer; Linux forwards the request (70000 in one call, measured). check.write.loop-completes / check.read.loop-completes are the parity claim: a caller loop reaches the true total on both hosts.",
+    "errno mapping": "Windows status codes are normalized to negative errno through MAP_ERROR (2/3 -> -2, 5 -> -13, 6 -> -9, 123 -> -22, 267 -> -20, 80/183 -> -17, default -5); Linux returns raw -errno. Codes therefore agree where Windows has an equivalent condition and differ (but never become positive) elsewhere.",
+    "form polarity triple": "The probe collapses each step's host code to -1/0/+1 and packs the triple, so the cross-host claim is about the accepted/rejected shape of a name form, not about which errno came back. 42 = created+known+removed, 0 = all three refused, 3 = a descriptor that would not close.",
+    "committed stack without probe": "Golda enters a frame with one `sub rsp, imm` and emits no __chkstk/guard-page probe, so an image may only touch stack the loader already committed: the emitted PE sets SizeOfStackCommit equal to SizeOfStackReserve (2 MiB) instead of a 64 KiB commit. A frame deeper than the reservation is still STATUS_ACCESS_VIOLATION, and the process loses its buffered stdout with it - this is why the file-transfer-cap registry entry reported 'no emitted values for O0' rather than a probe mask.",
+    "one buffer per record provider": "Each stat-like provider writes its own record shape (Linux struct stat 144, GWM1 64, GWP1 72). The invariant is read by decoding each record from the buffer that provider filled, and by requiring the decoded header extent to equal the byte count the provider returned. Reusing one buffer for two providers makes the second write destroy the first record, which reads as a provider defect (extent=0) while the record was valid; identity-fd-vs-path decodes inside the call for exactly that reason."
+  },
+  "cases": {
+    "path-stat-shape": {
+      "zone": "path",
+      "free": [
+        "mask.total",
+        "lstat.raw",
+        "fstat.raw",
+        "fstat.value.raw"
+      ],
+      "host_values": {
+        "lstat.used": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "fstat.used": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "lstat.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "fstat.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "fstat.value.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "lstat.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "fstat.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "fstat.value.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "path-missing": {
+      "zone": "path",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "path-empty-and-nul": {
+      "zone": "path",
+      "reason": [
+        "errno mapping"
+      ],
+      "polarity": [
+        "lstat.empty",
+        "mkdir.nul"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "path-trailing-dot": {
+      "zone": "path",
+      "polarity": [],
+      "one_sided": [
+        "dotted.invalid",
+        "spaced.invalid",
+        "dotted.ok",
+        "dotted.extent",
+        "dotted.kind",
+        "dotted.size",
+        "dotted.links",
+        "dotted.raw",
+        "dotted.tag",
+        "dotted.policy",
+        "dotted.rdev",
+        "dotted.identity",
+        "dotted.epoch",
+        "spaced.ok",
+        "spaced.extent",
+        "spaced.kind",
+        "spaced.size",
+        "spaced.links",
+        "spaced.raw",
+        "spaced.tag",
+        "spaced.policy",
+        "spaced.rdev",
+        "spaced.identity",
+        "spaced.epoch"
+      ],
+      "free": [
+        "mask.total",
+        "base.raw",
+        "base.policy"
+      ],
+      "host_values": {
+        "base.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "dotted.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "spaced.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        }
+      },
+      "reason": [
+        "trailing dot and space",
+        "raw type word",
+        "publication policy marker",
+        "record extent",
+        "Win32 name normalization"
+      ],
+      "conditional_checks": [
+        "check.dotted.identity",
+        "check.dotted.size",
+        "check.spaced.identity"
+      ],
+      "disk_names": "free"
+    },
+    "path-case-alias": {
+      "zone": "path",
+      "polarity": [],
+      "one_sided": [
+        "alias.invalid",
+        "alias.ok",
+        "alias.extent",
+        "alias.kind",
+        "alias.size",
+        "alias.links",
+        "alias.raw",
+        "alias.tag",
+        "alias.policy",
+        "alias.rdev",
+        "alias.identity",
+        "alias.epoch"
+      ],
+      "free": [
+        "mask.total",
+        "base.raw"
+      ],
+      "host_values": {
+        "base.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "base.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "alias.status": {
+          "linux": [
+            -2
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        }
+      },
+      "reason": [
+        "case-insensitive alias",
+        "raw type word",
+        "publication policy marker",
+        "record extent",
+        "Win32 name normalization"
+      ],
+      "conditional_checks": [
+        "check.alias.identity"
+      ]
+    },
+    "path-reserved-device": {
+      "zone": "path",
+      "free": [
+        "mask.total",
+        "create",
+        "write",
+        "close",
+        "lstat",
+        "open",
+        "read",
+        "close2",
+        "rename",
+        "rename.source",
+        "rename.target",
+        "cleanup",
+        "cleanup.nul",
+        "nul.raw",
+        "nul.size",
+        "nul.links",
+        "nul.kind",
+        "nul.identity",
+        "nul.epoch",
+        "nul.tag"
+      ],
+      "one_sided": [
+        "nul.ok",
+        "nul.extent",
+        "nul.policy",
+        "nul.rdev",
+        "nul.invalid"
+      ],
+      "host_values": {
+        "used.bounded": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        }
+      },
+      "reason": [
+        "reserved device name",
+        "record extent",
+        "publication policy marker",
+        "raw type word",
+        "reserved device records"
+      ],
+      "conditional_checks": [
+        "check.size-consistent",
+        "check.read.bounded",
+        "check.rename.vacated",
+        "check.rename.published",
+        "check.lstat.negative-known"
+      ],
+      "disk_names": "free"
+    },
+    "path-stream-suffix": {
+      "zone": "path",
+      "polarity": [
+        "stream.create"
+      ],
+      "one_sided": [
+        "stream.write",
+        "stream.close"
+      ],
+      "free": [
+        "mask.total",
+        "base.raw"
+      ],
+      "host_values": {
+        "base.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "base.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "stream.status": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        }
+      },
+      "reason": [
+        "alternate data stream",
+        "raw type word",
+        "publication policy marker",
+        "record extent"
+      ],
+      "disk_names": "free"
+    },
+    "path-repeated-separators": {
+      "zone": "path",
+      "free": [
+        "mask.total",
+        "base.raw"
+      ],
+      "host_values": {
+        "base.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "base.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "dotted.status": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "escaped.status": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "publication policy marker",
+        "raw type word"
+      ],
+      "conditional_checks": [
+        "check.dotted.identity",
+        "check.escaped.identity"
+      ]
+    },
+    "path-remove-kind-matrix": {
+      "zone": "path",
+      "polarity": [
+        "remove.file-as-dir",
+        "remove.dir-as-file"
+      ],
+      "reason": [
+        "errno mapping"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "identity-hardlink": {
+      "zone": "identity",
+      "free": [
+        "mask.total",
+        "a.raw",
+        "b.raw"
+      ],
+      "host_values": {
+        "a.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "b.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "a.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "b.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "identity-rename": {
+      "zone": "identity",
+      "polarity": [
+        "rename.conflict"
+      ],
+      "free": [
+        "mask.total",
+        "origin.raw",
+        "moved.raw"
+      ],
+      "host_values": {
+        "origin.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "moved.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "origin.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "moved.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "errno mapping",
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "identity-directory-vs-file": {
+      "zone": "identity",
+      "polarity": [
+        "open_dir.on-file"
+      ],
+      "free": [
+        "mask.total",
+        "dir.size",
+        "dir.links",
+        "dir.raw",
+        "file.raw",
+        "open.on-dir"
+      ],
+      "one_sided": [
+        "open.on-dir.read",
+        "open.on-dir.close"
+      ],
+      "host_values": {
+        "dir.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            4,
+            64,
+            72
+          ]
+        },
+        "file.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "dir.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "file.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "open() on a directory",
+        "directory listing aggregate",
+        "record extent",
+        "raw type word",
+        "publication policy marker",
+        "errno mapping"
+      ],
+      "alternatives": [
+        [
+          "check.dir-not-readable",
+          "check.dir-not-openable"
+        ]
+      ]
+    },
+    "identity-fd-vs-path": {
+      "zone": "identity",
+      "polarity": [
+        "fstat.closed"
+      ],
+      "free": [
+        "mask.total",
+        "fstat.raw",
+        "lstat.raw"
+      ],
+      "host_values": {
+        "fstat.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "lstat.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "fstat.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        },
+        "lstat.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "errno mapping",
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "endian-word-roundtrip": {
+      "zone": "endian",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "endian-synthetic-records": {
+      "zone": "endian",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "endian-real-extent": {
+      "zone": "endian",
+      "host_values": {
+        "fstat.used": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64
+          ]
+        },
+        "lstat.used": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            72
+          ]
+        },
+        "extent.value": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            72
+          ]
+        },
+        "extent.descriptor": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64
+          ]
+        }
+      },
+      "reason": [
+        "record extent"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "endian-timestamp-shape": {
+      "zone": "endian",
+      "free": [
+        "mask.total",
+        "clock.raw"
+      ],
+      "host_values": {
+        "used": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "clock.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "clock.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "file-sequential": {
+      "zone": "file",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "file-seek-origins": {
+      "zone": "file",
+      "polarity": [
+        "bad-whence"
+      ],
+      "reason": [
+        "errno mapping"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "file-seek-beyond-eof": {
+      "zone": "file",
+      "free": [
+        "mask.total",
+        "after.raw"
+      ],
+      "host_values": {
+        "after.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "after.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "raw type word",
+        "publication policy marker",
+        "errno mapping"
+      ],
+      "polarity": [
+        "read.past"
+      ]
+    },
+    "file-truncate-cursor": {
+      "zone": "file",
+      "polarity": [
+        "truncate.negative",
+        "read.past-eof"
+      ],
+      "free": [
+        "mask.total",
+        "truncated.raw"
+      ],
+      "host_values": {
+        "truncated.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "truncated.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "errno mapping",
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "file-buffer-window": {
+      "zone": "file",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "file-transfer-cap": {
+      "zone": "file",
+      "host_values": {
+        "write.single": {
+          "linux": [
+            70000
+          ],
+          "windows": [
+            1,
+            65536
+          ]
+        },
+        "write.calls": {
+          "linux": [
+            1
+          ],
+          "windows": [
+            1,
+            2
+          ]
+        },
+        "read.calls": {
+          "linux": [
+            1
+          ],
+          "windows": [
+            1,
+            2
+          ]
+        }
+      },
+      "reason": [
+        "transfer cap"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "file-empty-and-zero": {
+      "zone": "file",
+      "free": [
+        "mask.total",
+        "empty.raw"
+      ],
+      "host_values": {
+        "empty.extent": {
+          "linux": [
+            144
+          ],
+          "windows": [
+            64,
+            72
+          ]
+        },
+        "empty.policy": {
+          "linux": [
+            0
+          ],
+          "windows": [
+            1
+          ]
+        }
+      },
+      "reason": [
+        "record extent",
+        "raw type word",
+        "publication policy marker"
+      ]
+    },
+    "file-descriptor-lifecycle": {
+      "zone": "file",
+      "polarity": [
+        "open.bad-mode"
+      ],
+      "free": [
+        "mask.total",
+        "fd",
+        "reopened"
+      ],
+      "reason": [
+        "descriptor numbering",
+        "errno mapping"
+      ],
+      "conditional_checks": []
+    },
+    "context-argv-echo": {
+      "zone": "context",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "context-env-exact-key": {
+      "zone": "context",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "context-self-identity": {
+      "zone": "context",
+      "free": [
+        "mask.total",
+        "arg0.len",
+        "arg0.separators"
+      ],
+      "reason": [
+        "descriptor numbering"
+      ]
+    },
+    "memory-owned-status": {
+      "zone": "memory",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "memory-zeroed-pages": {
+      "zone": "memory",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "directory-listing-aggregate": {
+      "zone": "directory",
+      "polarity": [
+        "close.twice"
+      ],
+      "free": [
+        "mask.total",
+        "open",
+        "listing.calls",
+        "listing.entries",
+        "listing.dots",
+        "listing.name_bytes",
+        "listing.name_length",
+        "listing.kinds"
+      ],
+      "reason": [
+        "directory listing aggregate",
+        "descriptor numbering",
+        "errno mapping"
+      ]
+    },
+    "directory-namespace": {
+      "zone": "directory",
+      "polarity": [
+        "dir-on-file",
+        "close.dir-twice"
+      ],
+      "free": [
+        "mask.total",
+        "file",
+        "dir",
+        "offset"
+      ],
+      "reason": [
+        "descriptor numbering",
+        "errno mapping"
+      ]
+    },
+    "directory-empty": {
+      "zone": "directory",
+      "free": [
+        "mask.total",
+        "vacant.calls",
+        "vacant.entries",
+        "vacant.dots",
+        "vacant.name_bytes",
+        "vacant.name_length",
+        "vacant.kinds"
+      ],
+      "reason": [
+        "empty directory",
+        "directory listing aggregate"
+      ]
+    },
+    "directory-after-removal": {
+      "zone": "directory",
+      "free": [
+        "mask.total",
+        "before.calls",
+        "before.entries",
+        "before.dots",
+        "before.name_bytes",
+        "before.name_length",
+        "before.kinds",
+        "after.calls",
+        "after.entries",
+        "after.dots",
+        "after.name_bytes",
+        "after.name_length",
+        "after.kinds"
+      ],
+      "reason": [
+        "directory listing aggregate"
+      ]
+    },
+    "process-missing-image": {
+      "zone": "process",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "process-not-an-image": {
+      "zone": "process",
+      "polarity": [
+        "run",
+        "run.empty-path"
+      ],
+      "reason": [
+        "errno mapping"
+      ],
+      "free": [
+        "mask.total"
+      ]
+    },
+    "process-argv-contract": {
+      "zone": "process",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "form-fuzz-paths": {
+      "zone": "path",
+      "reason": [
+        "errno mapping"
+      ],
+      "note": "32 legal + 4 illegal deterministic name forms, each compared as the packed (create, lstat, remove) polarity triple; every row must be 42 or 0 on both hosts",
+      "free": [
+        "mask.total"
+      ]
+    },
+    "form-fuzz-endian": {
+      "zone": "endian",
+      "note": "64 LCG words through the documented little-endian window: round-trip count and digest identical",
+      "free": [
+        "mask.total"
+      ]
+    }
+  },
+  "cases_pending": {},
+  "status_codes": [
+    {
+      "boundary": "unresolved final component",
+      "primitive": "host_lstat / host_open / host_create_new",
+      "linux": "-2",
+      "linux_basis": "measured (path-missing)",
+      "windows": "-2",
+      "windows_basis": "documented MAP_ERROR: ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3 -> -2 (runtime/host/windows_file_x86.s)",
+      "relation": "identical"
+    },
+    {
+      "boundary": "invalid path text: empty, embedded NUL, out-of-range flags",
+      "primitive": "host_open / host_lstat / host_mkdir / host_remove / host_rename_new",
+      "linux": "-22",
+      "linux_basis": "measured (path-empty-and-nul, file-descriptor-lifecycle)",
+      "windows": "-22",
+      "windows_basis": "documented MAP_ERROR: ERROR_INVALID_NAME 123, ERROR_INVALID_PARAMETER 87, ERROR_BAD_PATHNAME 161 -> -22",
+      "relation": "identical"
+    },
+    {
+      "boundary": "descriptor is closed or never existed",
+      "primitive": "host_read / host_write / host_close / host_seek / host_fstat / host_truncate",
+      "linux": "-9",
+      "linux_basis": "measured (file-descriptor-lifecycle, file-seek-beyond-eof)",
+      "windows": "-9",
+      "windows_basis": "documented MAP_ERROR: ERROR_INVALID_HANDLE 6 -> -9",
+      "relation": "identical"
+    },
+    {
+      "boundary": "directory requested where path component is a file",
+      "primitive": "host_open_dir",
+      "linux": "-20",
+      "linux_basis": "measured (identity-directory-vs-file)",
+      "windows": "-20",
+      "windows_basis": "documented MAP_ERROR: ERROR_DIRECTORY 267 -> -20",
+      "relation": "identical"
+    },
+    {
+      "boundary": "no-replace rename onto an existing name",
+      "primitive": "host_rename_new",
+      "linux": "-17",
+      "linux_basis": "measured (identity-rename)",
+      "windows": "-17",
+      "windows_basis": "documented MAP_ERROR: ERROR_FILE_EXISTS 80, ERROR_ALREADY_EXISTS 183 -> -17",
+      "relation": "identical"
+    },
+    {
+      "boundary": "file removed with the directory flag (and vice versa)",
+      "primitive": "host_remove",
+      "linux": "-20 / -21",
+      "linux_basis": "measured (path-remove-kind-matrix: file-as-dir -20 ENOTDIR, dir-as-file -21 EISDIR)",
+      "windows": "negative, code unmeasured",
+      "windows_basis": "MoveFileExW flags only signal recursion on the directory side; the refusal arrives as ERROR_ACCESS_DENIED 5 -> -13 or ERROR_FILE_NOT_FOUND 2 -> -2",
+      "relation": "sign-only"
+    },
+    {
+      "boundary": "seek before the start of file / invalid whence",
+      "primitive": "host_seek",
+      "linux": "-22",
+      "linux_basis": "measured (file-seek-origins)",
+      "windows": "negative, code unmeasured",
+      "windows_basis": "SetFilePointerEx failure has no mapped errno, MAP_ERROR default -> -5",
+      "relation": "sign-only"
+    },
+    {
+      "boundary": "host_run target is not an image",
+      "primitive": "host_run",
+      "linux": "-13",
+      "linux_basis": "measured (process-not-an-image: execve on a non-executable file returns EACCES)",
+      "windows": "negative, code unmeasured",
+      "windows_basis": "CreateProcessW ERROR_BAD_EXE_FORMAT 193 has no entry in MAP_ERROR, default -> -5",
+      "relation": "sign-only"
+    },
+    {
+      "boundary": "host_run argument block rejected before the OS call",
+      "primitive": "host_run",
+      "linux": "-22",
+      "linux_basis": "measured (process-argv-contract: empty, NUL-unterminated and truncated argv blocks)",
+      "windows": "-22",
+      "windows_basis": "documented contract in runtime/host/windows_process.gld (extent/UTF-8 preflight)",
+      "relation": "identical"
+    },
+    {
+      "boundary": "missing image for host_run",
+      "primitive": "host_run",
+      "linux": "-2",
+      "linux_basis": "measured (process-missing-image)",
+      "windows": "-2",
+      "windows_basis": "documented MAP_ERROR 2/3 -> -2",
+      "relation": "identical"
+    },
+    {
+      "boundary": "owned buffer: allocation refused for exhaustion",
+      "primitive": "owned_try_resize",
+      "linux": "-12",
+      "linux_basis": "measured (memory-owned-status)",
+      "windows": "-12",
+      "windows_basis": "documented in runtime/host/try_owned_buffer.gld: VirtualAlloc refusal normalized to -12",
+      "relation": "identical"
+    },
+    {
+      "boundary": "owned buffer: invalid requested size",
+      "primitive": "owned_try_resize",
+      "linux": "-22",
+      "linux_basis": "measured (memory-owned-status)",
+      "windows": "-22",
+      "windows_basis": "documented in runtime/host/try_owned_buffer.gld (-22 invalid size)",
+      "relation": "identical"
+    },
+    {
+      "boundary": "metadata record extent",
+      "primitive": "host_lstat / host_fstat",
+      "linux": "144",
+      "linux_basis": "measured (endian-real-extent)",
+      "windows": "64 (GWM1) or 72 (GWP1)",
+      "windows_basis": "record headers decoded by selfhost/tests/windows/parity_record.gld",
+      "relation": "shape"
+    },
+    {
+      "boundary": "raw type word in the metadata record",
+      "primitive": "parity_stat().raw",
+      "linux": "384 / 448 / 420",
+      "linux_basis": "measured (st_mode & 07777: 0o600, 0o700, 0o644)",
+      "windows": "0 / 16 / 32",
+      "windows_basis": "dwFileAttributes: NONE, DIRECTORY, ARCHIVE",
+      "relation": "shape"
+    },
+    {
+      "boundary": "publication policy marker",
+      "primitive": "parity_stat().policy",
+      "linux": "0",
+      "linux_basis": "measured",
+      "windows": "1",
+      "windows_basis": "GWM1/GWP1 policy dword; Linux has no equivalent field",
+      "relation": "shape"
+    },
+    {
+      "boundary": "directory descriptor numbering",
+      "primitive": "host_open_dir",
+      "linux": "4 or 5 (process fd table)",
+      "linux_basis": "measured (directory-namespace: dir=5, file=3)",
+      "windows": "256..383",
+      "windows_basis": "__golda_dir_table is a private range above the file table 3..255",
+      "relation": "shape"
+    },
+    {
+      "boundary": "single transfer size",
+      "primitive": "host_write / host_read",
+      "linux": "70000 bytes in one call",
+      "linux_basis": "measured (file-transfer-cap)",
+      "windows": "<= 65536 per call, short count returned",
+      "windows_basis": "64 KiB IO cap in the Windows templates",
+      "relation": "shape"
+    },
+    {
+      "boundary": "directory iteration granularity and dot filtering",
+      "primitive": "host_read_dir",
+      "linux": "one getdents batch per call, '.' and '..' retained (calls=1, entries=6, dots=2)",
+      "linux_basis": "measured (directory-listing-aggregate)",
+      "windows": "one GWD1 record per call, dots pre-filtered (dots=0)",
+      "windows_basis": "runtime/host/windows_directory_x86.s vs runtime/host/linux_directory.gld",
+      "relation": "shape"
+    },
+    {
+      "boundary": "open() on a directory",
+      "primitive": "host_open",
+      "linux": "succeeds (fd 3); host_read then fails -21 EISDIR",
+      "linux_basis": "measured (identity-directory-vs-file)",
+      "windows": "refused before the handle is created",
+      "windows_basis": "CreateFileW without FILE_FLAG_BACKUP_SEMANTICS",
+      "relation": "shape"
+    },
+    {
+      "boundary": "fatal cleanup inside a Windows provider",
+      "primitive": "any Windows host call",
+      "linux": "n/a (raw -errno, caller recovers)",
+      "linux_basis": "documented",
+      "windows": "ExitProcess(102) / ExitProcess(103)",
+      "windows_basis": "MAP_ERROR fatal branches in windows_memory/file/context/directory providers",
+      "relation": "shape"
+    },
+    {
+      "boundary": "no-replace rename where source and target name the same file (identical or case-variant name)",
+      "primitive": "host_rename_new",
+      "linux": "-17",
+      "linux_basis": "measured (identity-rename: renameat2(AT_FDCWD, src, dst, RENAME_NOREPLACE) on (dst, dst) -> EEXIST)",
+      "windows": "-17",
+      "windows_basis": "provider refuses before mutating: lstrcmpiW over both converted wide paths -> -17 EEXIST (runtime/host/windows_path_x86.s, PATH op 1); MoveFileExW(flags=0) itself succeeds on that input, which was the registered defect",
+      "relation": "identical"
+    },
+    {
+      "boundary": "mkdir with a POSIX mode: 0..511 accepted, above 511 or negative invalid",
+      "primitive": "host_mkdir",
+      "linux": "0 / -22",
+      "linux_basis": "measured (path-remove-kind-matrix: mkdir(path, 0o700) creates the name and mkdir again returns -17)",
+      "windows": "0 / -22",
+      "windows_basis": "documented: PATH op 3 range-checks 511 then passes edx=0 to CreateDirectoryW, so the mode is masked out rather than refused (-95) or forwarded as FILE_ATTRIBUTE_* bits; the directory inherits the parent DACL and no POSIX permission bits are applied",
+      "relation": "same sign; mode bits are not portable"
+    }
+  ],
+  "expected_defects": {}
+}

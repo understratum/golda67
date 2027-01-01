@@ -4,6 +4,10 @@ use golda::{ast::{OptTier,TargetOs},cpu::CpuFeatures};
 use std::{fs,path::{Path,PathBuf},sync::OnceLock};
 #[path="support/windows_pe.rs"] mod windows_pe;
 #[path="support/spawn.rs"] mod spawn;
+// Agent 7 R1 cross-host parity corpus: same Golda sources compiled for
+// linux-x86_64 and windows-x86-64, executed natively on whichever host runs
+// this binary. Gated by selfhost/tools/r1_compare_windows_linux.py.
+#[path="support/windows_parity.rs"] mod windows_parity;
 use windows_pe::*;
 const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 #[derive(Debug)]
@@ -218,4 +222,14 @@ fn native_windows_executes_process_images_and_compares_exit_codes(){
   assert!(result.stderr.is_empty(),"{}",image.name);
   println!("WINDOWS_PROCESS_NATIVE_PASS {}",image.name);
  }
+}
+
+#[test]
+fn r1_parity_windows_linux_corpus() {
+    // One entry point for the whole corpus; run_suite compiles every case for
+    // both x86-64 targets (so a codegen-only Windows regression still fails on
+    // Linux) and executes this host's images. Summary::expect_green fails
+    // closed when the host is unsupported, a case did not run, or any child
+    // returned a non-zero invariant mask.
+    windows_parity::run_suite("all").expect_green();
 }
