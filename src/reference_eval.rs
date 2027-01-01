@@ -440,6 +440,18 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     if b==0||(a==i64::MIN&&b==-1){ expression(&args[2],env,p,fuel,depth,obs,heap)? }
                     else { Value::Int(if matches!(func,DivOr) { a.wrapping_div(b) } else { a.wrapping_rem(b) }) }
                 },
+                // Agent-4/R1-C5 (spec #272): runtime multiply-high.
+                // Was: fell to the default Unsupported arm at
+                // runtime (const-fold at compile time already
+                // worked) -- now spec-exact: signed high word of
+                // the i128 product; unsigned high word of the
+                // u128 product of the 64-bit patterns, as i64 bits.
+                MulHi64|UMulHi64=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    let a=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
+                    let b=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    Value::Int(if matches!(func,MulHi64){((a as i128*b as i128)>>64) as i64}else{(((a as u64 as u128)*(b as u64 as u128))>>64) as u64 as i64})
+                },
                 _=>{
                     let arity=match func{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,crate::stdlib::StdFn::Fma=>3,_=>return Err(EvalError::Unsupported)};
                     if args.len()!=arity{return Err(EvalError::Arity);}
