@@ -1,0 +1,93 @@
+{
+  "schema": "golda.r2.scale-ladder.v1",
+  "ladder": [
+    {
+      "rung": 127,
+      "shape": "dense",
+      "source": "selfhost/r2/scale/dense_127.gld",
+      "committed": true,
+      "objects": 127,
+      "functions": 2,
+      "lines": 262,
+      "bytes": 12127,
+      "sha256": "95685978e17bf6f14d0aaa3b2e4dcd3ad86bfa65a8afd792ca71054ffb70cd13"
+    },
+    {
+      "rung": 127,
+      "shape": "spread",
+      "source": "selfhost/r2/scale/spread_127.gld",
+      "committed": true,
+      "objects": 127,
+      "functions": 4,
+      "lines": 268,
+      "bytes": 12256,
+      "sha256": "76f835332ba4b52c36881045e09b0e1080a197066610cdc4e5da368d0602dddc"
+    },
+    {
+      "rung": 1000,
+      "shape": "dense",
+      "source": "selfhost/r2/scale/dense_1000.gld",
+      "committed": false,
+      "objects": 1000,
+      "functions": 2,
+      "lines": 2008,
+      "bytes": 93680,
+      "sha256": "3dca8b0f640cbeaedf4a51ab934a6e7299c5deca6de9343036e033a28e1fb179"
+    },
+    {
+      "rung": 1000,
+      "shape": "spread",
+      "source": "selfhost/r2/scale/spread_1000.gld",
+      "committed": false,
+      "objects": 1000,
+      "functions": 21,
+      "lines": 2065,
+      "bytes": 94778,
+      "sha256": "18f4d5b7676d6c08896ba72692cae75fb0de8627815322ef762466d65e588b9a"
+    },
+    {
+      "rung": 16000,
+      "shape": "dense",
+      "source": "selfhost/r2/scale/dense_16000.gld",
+      "committed": false,
+      "objects": 16000,
+      "functions": 2,
+      "lines": 32008,
+      "bytes": 1499746,
+      "sha256": "084281d3b37542232b7c96a3f99a1d821537d471accfd70766d5675e30a672bc"
+    },
+    {
+      "rung": 16000,
+      "shape": "spread",
+      "source": "selfhost/r2/scale/spread_16000.gld",
+      "committed": false,
+      "objects": 16000,
+      "functions": 321,
+      "lines": 32965,
+      "bytes": 1517944,
+      "sha256": "4e559921daf316cfd76fcc082d10444a94d48433d9eb230d50e8a27e17fb3dca"
+    },
+    {
+      "rung": 64000,
+      "shape": "dense",
+      "source": "selfhost/r2/scale/dense_64000.gld",
+      "committed": false,
+      "objects": 64000,
+      "functions": 2,
+      "lines": 128008,
+      "bytes": 5998246,
+      "sha256": "bc92237655430ec0635cd557b429e8f23df440c365befba68720061f4239c4f0"
+    },
+    {
+      "rung": 64000,
+      "shape": "spread",
+      "source": "selfhost/r2/scale/spread_64000.gld",
+      "committed": false,
+      "objects": 64000,
+      "functions": 1281,
+      "lines": 131845,
+      "bytes": 6071164,
+      "sha256": "ab140b822bf82651ea918ff42914fda6ce46dbaee3d588f93dbb61a801b499c8"
+    }
+  ]
+}

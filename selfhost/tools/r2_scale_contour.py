@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""R2 slice 1 (A7): the scale-measurement contour of the B0 core.
+
+What it measures, and how a number here can be read
+---------------------------------------------------
+For every rung of the object ladder (127 -> 1k -> 16k -> 64k, emitted by
+selfhost/tools/r2_scale_gen.py) and for every shape (dense = all objects in one function,
+spread = objects distributed over reachable functions), this harness runs the real compiler
+and records:
+
+  outcome       "0" / a non-zero exit code / "timeout" / "signal-N"
+  wall_ms       monotonic wall time of the compiler invocation
+  cpu_ms        ru_utime + ru_stime of the compiler process (os.wait4 rusage, not sampling)
+  peak_kib      ru_maxrss of the compiler process - exact peak resident set, kernel accounting
+  codes         every E-coded diagnostic the compiler printed
+  objects       declarations in the generated source, with the source sha256 as identity
+
+Methodology, stated with the digits because numbers without methodology are not published:
+  * one compiler process per cell, so rusage cannot be contaminated by an earlier cell; the
+    measurement is taken by a thin wrapper that reaps that process with `os.wait4` and writes
+    its rusage to a side file - no /proc polling, no runner-total memory;
+  * a cell that exceeds `--budget` is killed as a process group and recorded as `timeout`,
+    which is a legitimate B0 outcome and is never averaged into a pass;
+  * `build -O2` (release pipeline) and `check` (front end only) are both recorded because they
+    trip different budgets; `-O0` is available for a debug-profile control run;
+  * every cell is measured `--repeats` times: the median is reported and a cell whose *outcome*
+    differs across repeats is labelled FLAKY instead of averaged;
+  * nothing here chooses sparse vs dense. It only produces the memory / access / growth columns
+    that decision needs (docs/GOLDA_FULL_REWRITE_PLAN.md, section R2).
+
+Fail-closed gates (any violation exits non-zero):
+  G1 silent wrap: a dense rung with more objects than the recorded mask domain (from
+     selfhost/r2/limits-inventory.json) must be *diagnosed*. Accepting it with no E-code means
+     the place mask aliased object 0 instead of refusing - the failure the R2 gates exist to catch.
+  G2 unexplained failure: a non-zero exit with no E-coded diagnostic and no panic text is not a
+     measurement; it fails closed.
+  G3 diagnosed exhaustion only: a panic, an abort signal, or exit 101 fails closed - resource
+     exhaustion must be a diagnosed error, never a proof (owner decision,
+     docs/AGENT_COORDINATION.md journal entry 90878ef).
+  G4 broken probe: a cell that reports zero objects, or whose generated source does not match
+     the committed ladder ledger sha256, fails closed.
+
+Usage (CI):
+  python3 selfhost/tools/r2_scale_contour.py --no-build --rungs 127,1000,16000,64000 \
+      --shapes dense,spread --verbs build,check --profiles release --repeats 3 --annotate
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+try:
+    import resource  # noqa: F401  POSIX accounting; kept for the fallback below
+except ImportError:  # pragma: no cover
+    resource = None
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import r2_scale_gen as gen  # noqa: E402  same-repository generator, deterministic by contract
+import r2_wrap_gates as wrap  # noqa: E402
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+PCODE = re.compile(r"\bE\d{4}\b")
+PANIC = re.compile(r"panicked at|stack overflow|attempt to (add|subtract|multiply|shift|negate) with overflow"
+                   r"|index out of bounds|capacity overflow")
+LADDER_LEDGER = ROOT / "selfhost" / "r2" / "scale" / "ladder.json"
+INVENTORY = ROOT / "selfhost" / "r2" / "limits-inventory.json"
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+# ------------------------------------------------------------------ child (rusage) mode
+def child_main(argv: list[str]) -> int:
+    """Run one command, reap it with os.wait4, write its rusage to --meta.
+
+    stdout/stderr are inherited so the parent captures the compiler output through the same
+    pipes, while the exit status and resource usage come from the kernel.
+    """
+    meta = Path(argv[argv.index("--meta") + 1])
+    budget = float(argv[argv.index("--budget") + 1]) if "--budget" in argv else 240.0
+    cmd = argv[argv.index("--") + 1:]
+    started = time.monotonic_ns()
+    p = subprocess.Popen(cmd, start_new_session=True)
+    deadline = time.monotonic() + budget
+    timed_out = False
+    status, ru = 0, None
+    while True:
+        try:
+            pid, status, kid = os.wait4(p.pid, os.WNOHANG)
+        except ChildProcessError:
+            pid, status, kid = p.pid, status, None
+            break
+        if pid:
+            ru = kid
+            break
+        if time.monotonic() > deadline:
+            timed_out = True
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except OSError:
+                p.kill()
+            try:
+                _, status, kid = os.wait4(p.pid, 0)
+                ru = ru or kid
+            except ChildProcessError:
+                pass
+            break
+        time.sleep(0.01)
+    p.returncode = os.waitstatus_to_exitcode(status) if not timed_out else -9
+    if ru is None:
+        ru = type("R", (), dict(ru_utime=0.0, ru_stime=0.0, ru_maxrss=0))()
+    exit_code = None if timed_out else os.waitstatus_to_exitcode(status)
+    meta.write_text(json.dumps(dict(
+        exit=("timeout" if timed_out else exit_code),
+        cpu_ms=round((ru.ru_utime + ru.ru_stime) * 1000, 1),
+        peak_kib=int(ru.ru_maxrss), wall_ms=round((time.monotonic_ns() - started) / 1e6, 1),
+    )))
+    return 0
+
+
+# ------------------------------------------------------------------ one cell
+def command(exe: Path, cell: dict, src: Path, out: Path) -> list[str]:
+    if cell["verb"] == "build":
+        return [str(exe), "build", {"debug": "-O0", "release": "-O2"}[cell["profile"]], str(src),
+                "-o", str(out / "out")]
+    return [str(exe), cell["verb"], str(src)]
+
+
+def measure(exe: Path, cell: dict, source: str, budget: float, env: dict) -> dict:
+    with tempfile.TemporaryDirectory(prefix="golda-r2-cell-") as d:
+        tmp = Path(d)
+        src = tmp / f"{cell['shape']}_{cell['rung']}.gld"
+        src.write_text(source)
+        meta = tmp / "meta.json"
+        argv = [sys.executable, str(Path(__file__).resolve()), "--child", "--meta", str(meta),
+                "--budget", str(budget), "--", *map(str, command(exe, cell, src, tmp))]
+        started = time.monotonic_ns()
+        try:
+            p = subprocess.run(argv, cwd=tmp, env=env, capture_output=True, text=True,
+                               errors="replace", timeout=budget + 60)
+            stdout, stderr = p.stdout, p.stderr
+            outer_rc = p.returncode
+        except subprocess.TimeoutExpired as e:
+            stdout, stderr, outer_rc = str(e.stdout or ""), str(e.stderr or ""), "wrapper-timeout"
+        try:
+            record = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            record = dict(exit="unrecorded", cpu_ms=None, peak_kib=None, wall_ms=None)
+    text = ANSI.sub("", stdout + stderr)
+    first = next((re.sub(r"\s+", " ", l).strip()[:150] for l in text.splitlines() if PCODE.search(l)), "")
+    row = dict(cell)
+    row.update(outcome=str(record["exit"]), codes=sorted(set(PCODE.findall(text))),
+               panic=bool(PANIC.search(text)), message=first,
+               cpu_ms=record["cpu_ms"], peak_kib=record["peak_kib"],
+               wall_ms=record["wall_ms"] or round((time.monotonic_ns() - started) / 1e6, 1),
+               objects=source.count("black_box("), source_sha256=digest(source),
+               source_bytes=len(source.encode()), outer_rc=outer_rc)
+    return row
+
+
+def locate(exe: Path, verb: str, profile: str, budget: float, env: dict, domain: int,
+           lo: int, hi: int, probes: int, results: list[dict]) -> dict:
+    """Bisect the largest dense rung the compiler completes, so the wall is a number and not a guess.
+
+    `lo` starts accepted and `hi` rejected, which is the invariant the loop maintains; every probe
+    is appended to `results` as an ordinary dense cell, so the same G1/G2/G3 gates judge it.
+    """
+    used, row = 0, None
+    while hi - lo > 1 and used < probes:
+        mid = (lo + hi) // 2
+        source = gen.emit(mid, "dense")
+        row = measure(exe, dict(rung=mid, shape="dense", verb=verb, profile=profile), source, budget, env)
+        row["probe"] = True
+        results.append(row)
+        used += 1
+        print(f"R2_SCALE_PROBE verb={verb} profile={profile} probe={used} objects={mid} rc={row['outcome']} "
+              f"codes={','.join(row['codes']) or '-'} wall_ms={row['wall_ms']} cpu_ms={row['cpu_ms']} "
+              f"peak_kib={row['peak_kib']}", flush=True)
+        if row["outcome"] == "0":
+            lo = mid
+        else:
+            hi = mid
+    return dict(verb=verb, profile=profile, accepted_objects=lo, rejected_objects=hi,
+                probes=used, domain=domain,
+                last_message=row["message"] if row else "",
+                silent=lo > domain)
+
+
+# ------------------------------------------------------------------ aggregation
+def summarize(table: list[dict], domains: list[int]) -> dict:
+    domain = max(domains) if domains else 0
+    by: dict[tuple, list[dict]] = {}
+    for row in table:
+        by.setdefault((row["rung"], row["shape"], row["verb"], row["profile"]), []).append(row)
+
+    def med(rows, key):
+        values = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
+        return statistics.median(values) if values else 0
+
+    ladder, flaky = [], []
+    for (rung, shape, verb, profile), rows in sorted(by.items()):
+        outcomes = {r["outcome"] for r in rows}
+        entry = dict(rung=rung, shape=shape, verb=verb, profile=profile, objects=rows[0]["objects"],
+                     outcome="/".join(sorted(outcomes)),
+                     codes=sorted({c for r in rows for c in r["codes"]}),
+                     wall_ms=round(med(rows, "wall_ms"), 1), cpu_ms=round(med(rows, "cpu_ms"), 1),
+                     peak_kib=round(med(rows, "peak_kib")), panic=any(r["panic"] for r in rows),
+                     messages=[r["message"] for r in rows if r["message"]][:1],
+                     source_bytes=rows[0].get("source_bytes", 0),
+                     probe=any(r.get("probe") for r in rows))
+        ladder.append(entry)
+        if len(outcomes) > 1:
+            flaky.append(f"{shape}/{rung}/{verb}/{profile}: {entry['outcome']}")
+
+    def rungs(shape, verb, profile, test):
+        return [e["rung"] for e in ladder if e["shape"] == shape and e["verb"] == verb
+                and e["profile"] == profile and test(e["outcome"])]
+
+    per_object, diagnosed = {}, []
+    for shape in ("dense", "spread"):
+        for verb in ("build", "check"):
+            for profile in ("debug", "release"):
+                # Growth is measured over rungs the compiler *completed*: a rejected cell has
+                # paid only for diagnosis, and mixing the two would report a slope the model
+                # never actually exhibited.
+                rows = [e for e in ladder if e["shape"] == shape and e["verb"] == verb
+                        and e["profile"] == profile and e["objects"] and e["outcome"] == "0"
+                        and not e.get("probe")]
+                for e in ladder:
+                    if e["shape"] == shape and e["verb"] == verb and e["profile"] == profile \
+                            and e["outcome"] != "0" and not e.get("probe"):
+                        diagnosed.append(dict(rung=e["rung"], shape=shape, verb=verb, profile=profile,
+                                              objects=e["objects"], outcome=e["outcome"],
+                                              codes=e["codes"], wall_ms=e["wall_ms"],
+                                              cpu_ms=e["cpu_ms"], peak_kib=e["peak_kib"]))
+                if len(rows) < 2:
+                    continue
+                small, big = rows[0], rows[-1]
+                d_obj = max(1, big["objects"] - small["objects"])
+                per_object[f"{shape}-{verb}-{profile}"] = dict(
+                    from_rung=small["rung"], to_rung=big["rung"],
+                    from_objects=small["objects"], to_objects=big["objects"],
+                    ms_per_1k_objects=round((big["wall_ms"] - small["wall_ms"]) * 1000 / d_obj, 1),
+                    kib_per_object=round((big["peak_kib"] - small["peak_kib"]) / d_obj, 3),
+                    wall_ratio=round(big["wall_ms"] / small["wall_ms"], 2) if small["wall_ms"] else None,
+                    rss_ratio=round(big["peak_kib"] / small["peak_kib"], 2) if small["peak_kib"] else None)
+    return dict(mask_domain=domain, mask_domains=domains, ladder=[e for e in ladder if not e.get("probe")],
+                flaky=flaky, diagnosed=diagnosed,
+                dense_accepted=rungs("dense", "build", "release", lambda o: o == "0"),
+                dense_diagnosed=rungs("dense", "build", "release", lambda o: o != "0"),
+                spread_accepted=rungs("spread", "build", "release", lambda o: o == "0"),
+                spread_diagnosed=rungs("spread", "build", "release", lambda o: o != "0"),
+                per_object=per_object)
+
+
+def gate(table: list[dict], summary: dict) -> list[str]:
+    failures = []
+    domain = summary["mask_domain"]
+    for row in table:
+        tag = f"{row['shape']}/{row['rung']}/{row['verb']}/{row['profile']}/r{row.get('repeat', 0)}"
+        if row["objects"] <= 0:
+            failures.append(f"G4 broken probe: {tag} produced 0 objects")
+        if row["shape"] == "dense" and row["outcome"] == "0" and row["objects"] > domain and not row["codes"]:
+            failures.append(f"G1 silent wrap: {tag} accepted {row['objects']} objects with no diagnostic, "
+                            f"but the fixed place-mask domain is {domain}")
+        if row["outcome"] not in ("0", "timeout", "unrecorded") and not row["codes"] and not row["panic"]:
+            failures.append(f"G2 unexplained failure: {tag} exit {row['outcome']} without an E-coded diagnostic")
+        if row["panic"] or row["outcome"] == "101" or row["outcome"].startswith("signal"):
+            failures.append(f"G3 undiagnosed exhaustion: {tag} panicked/aborted (outcome {row['outcome']})")
+        if row["outcome"] == "unrecorded":
+            failures.append(f"G4 broken probe: {tag} wrote no rusage record (wrapper rc {row['outer_rc']})")
+    for wall in summary.get("walls", []):
+        if wall["silent"]:
+            failures.append(f"G1 silent wrap: the {wall['verb']}/{wall['profile']} dense ladder completes at "
+                            f"{wall['accepted_objects']} objects, above the fixed place-mask domain "
+                            f"{wall['domain']}, and the first refusal is only at {wall['rejected_objects']}")
+    for row in summary["flaky"]:
+        print(f"NOTE flaky cell, outcome differs across repeats: {row}")
+    return failures
+
+
+def markdown(summary: dict, table: list[dict], head: str, budget: float, repeats: int,
+             inventory: dict, failures: list[str]) -> str:
+    lines = [f"**R2 scale contour** - head `{head[:7]}`, median of {repeats} repeats, wall budget "
+             f"{budget:.0f}s per cell. `cpu_ms`/`peak_kib` are `os.wait4` rusage of the compiler "
+             f"process itself; `objects` are `black_box` declarations in the generated source; "
+             f"each cell ran in its own process, so nothing is contaminated by an earlier rung.", ""]
+    for profile in sorted({e["profile"] for e in summary["ladder"]}):
+        rows = [e for e in summary["ladder"] if e["profile"] == profile]
+        if not rows:
+            continue
+        lines += [f"Profile `{profile}`:", "",
+                  "| objects | shape | verb | outcome | E-codes | wall_ms | cpu_ms | peak_kib | source bytes |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for e in rows:
+            lines.append(f"| {e['objects']} | {e['shape']} | {e['verb']} | `{e['outcome']}` | "
+                         f"{', '.join(e['codes']) or '-'} | {e['wall_ms']} | {e['cpu_ms']} | {e['peak_kib']} | "
+                         f"{e.get('source_bytes', 0)} |")
+        lines.append("")
+    def fmt(name):
+        return ", ".join(str(v) for v in summary[name]) if summary[name] else "none"
+    lines += [f"- dense rungs accepted: **{fmt('dense_accepted')}**; dense rungs diagnosed: "
+              f"**{fmt('dense_diagnosed')}**",
+              f"- spread rungs accepted: **{fmt('spread_accepted')}**; spread rungs diagnosed: "
+              f"**{fmt('spread_diagnosed')}**",
+              f"- fixed place-mask domain from the limits inventory: **{summary['mask_domain']}** "
+              f"(all widths: {summary['mask_domains']}; inventory fingerprint "
+              f"`{inventory.get('fingerprint', 'absent')}`, counts {inventory.get('counts')})", ""]
+    if summary.get("walls"):
+        lines += ["Located walls (bisection over the dense ladder, so the number is the boundary and "
+                  "not the closest rung we happened to try):", ""]
+        for w in summary["walls"]:
+            flag = " - SILENT past the mask domain" if w["silent"] else ""
+            lines.append(f"- `{w['verb']}` / `{w['profile']}`: completes at **{w['accepted_objects']}** "
+                         f"objects in one function, first refusal at **{w['rejected_objects']}**, "
+                         f"{w['probes']} probes{flag}")
+            if w["last_message"]:
+                lines.append(f"  - first refusal said: `{w['last_message'][:120]}`")
+        lines.append("")
+    if summary["flaky"]:
+        lines += ["Flaky cells, outcome differs across repeats and therefore not averaged: "
+                  + "; ".join(summary["flaky"]), ""]
+    lines += ["Growth per object, measured over rungs the compiler completed (a rejected cell paid "
+              "only for diagnosis, so it is listed separately below):", ""]
+    for key, v in sorted(summary["per_object"].items()):
+        lines.append(f"- `{key}`: {v['ms_per_1k_objects']} ms/1k objects, {v['kib_per_object']} KiB/object, "
+                     f"wall x{v['wall_ratio']}, rss x{v['rss_ratio']} "
+                     f"({v['from_objects']} -> {v['to_objects']} objects)")
+    if not summary["per_object"]:
+        lines.append("- no shape/verb pair has two completed rungs, so no slope can be published yet")
+    if summary["diagnosed"]:
+        lines += ["", "Diagnosed (rejected) cells, with what the refusal cost:", "",
+                  "| objects | shape | verb | outcome | E-codes | wall_ms | cpu_ms | peak_kib |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for e in summary["diagnosed"]:
+            lines.append(f"| {e['objects']} | {e['shape']} | {e['verb']} | `{e['outcome']}` | "
+                         f"{', '.join(e['codes']) or '-'} | {e['wall_ms']} | {e['cpu_ms']} | {e['peak_kib']} |")
+    lines += ["", "### Method", "",
+              "One compiler process per cell, reaped with `os.wait4`, so `cpu_ms` is ru_utime+ru_stime "
+              "and `peak_kib` is ru_maxrss of that process only. Wall time is monotonic around the "
+              "wrapper. A cell over the wall budget is killed as a process group and recorded as "
+              "`timeout` - never averaged into a pass, never reported as a failure of the model. "
+              "The median of `--repeats` repeats is reported per cell; the identity of the input is the "
+              "sha256 of the generated source, recorded in `contour.json` row by row.", "",
+              "Gates: G1 a dense rung above the recorded mask domain must be diagnosed (a silent accept "
+              "means the place mask aliased object 0); G2 a non-zero exit without an E-coded diagnostic is "
+              "not a measurement; G3 a panic, abort signal, or exit 101 fails closed because resource "
+              "exhaustion must be a diagnosed error and not a proof; G4 zero objects or an unrecorded "
+              "rusage means the probe is broken.", "", "```",
+              "R2_SCALE_VERDICT " + json.dumps(dict(
+                  dense_accepted=summary["dense_accepted"], dense_diagnosed=summary["dense_diagnosed"],
+                  spread_accepted=summary["spread_accepted"], spread_diagnosed=summary["spread_diagnosed"],
+                  mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
+                  gate_failures=len(failures)), sort_keys=True),
+              "R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True)]
+    for f in failures:
+        lines.append("R2_SCALE_GATE_FAIL " + f)
+    lines.append("R2_SCALE_CONTOUR " + ("FAIL" if failures else "PASS"))
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------------ gate self-test
+FAKE = """#!/bin/sh
+# Fake compiler with a known behaviour; used only to prove the contour gates fire.
+src=""
+for a in "$@"; do case "$a" in *.gld) src="$a";; esac; done
+objects=$(grep -c "black_box(" "$src" 2>/dev/null || echo 0)
+{BEHAVIOUR}
+"""
+
+MODELS = {
+    # diagnoses above the mask domain: exactly what R2 requires of the real compiler
+    "good": """if [ "$objects" -gt 128 ]; then
+  echo "error[E0901]: byte initialization in ladder: memory-place budget exceeded" >&2
+  exit 1
+fi
+exit 0""",
+    # silently accepts an oversize place mask: the failure G1 exists to catch
+    "silent": "exit 0",
+    # aborts instead of diagnosing resource exhaustion: the failure G3 exists to catch
+    "panic": """if [ "$objects" -gt 128 ]; then
+  echo "thread 'main' panicked at src/sir_lifetime.rs:368: index out of bounds" >&2
+  exit 101
+fi
+exit 0""",
+    # fails without ever naming a diagnostic: the failure G2 exists to catch
+    "mystery": """if [ "$objects" -gt 128 ]; then exit 1; fi
+exit 0""",
+    # exceeds the wall budget: recorded as timeout, never averaged into a pass
+    "slow": """if [ "$objects" -gt 128 ]; then sleep 30; fi
+exit 0""",
+}
+
+# Which gate families each fake behaviour must trigger, and only those. Counts are not pinned:
+# a violating rung produces one finding per repeat, which is the point of repeating cells.
+EXPECT = {"good": set(), "silent": {"G1 silent wrap"}, "panic": {"G3 undiagnosed exhaustion"},
+          "mystery": {"G2 unexplained failure"}, "slow": set()}
+
+
+def selftest() -> int:
+    """Exercise the contour gates against fake compilers with known behaviour.
+
+    A measurement harness whose failure detection has never been exercised is not a gate:
+    this proves G1 (silent wrap), G2 (unexplained failure) and G3 (undiagnosed exhaustion)
+    fire, and that a compliant compiler produces no findings at all.
+    """
+    domains = json.loads(INVENTORY.read_text())["mask_domains"] if INVENTORY.exists() else [128]
+    domain = max(domains) if domains else 128
+    with tempfile.TemporaryDirectory(prefix="golda-r2-selftest-") as d:
+        tmp = Path(d)
+        bad = 0
+        for name, body in MODELS.items():
+            exe = tmp / f"golda-{name}"
+            exe.write_text(FAKE.replace("{BEHAVIOUR}", body))
+            exe.chmod(0o755)
+            budget = 3.0 if name == "slow" else 30.0
+            table = []
+            for rung in (127, domain + 72):
+                source = gen.emit(rung, "dense")
+                for repeat in range(2):
+                    row = measure(exe, dict(rung=rung, shape="dense", verb="build", profile="release"),
+                                  source, budget, dict(os.environ))
+                    row["repeat"] = repeat
+                    table.append(row)
+            summary = summarize(table, domains)
+            failures = gate(table, summary)
+            kinds = {f.split(":")[0] for f in failures}
+            want = EXPECT[name]
+            ok = kinds == want
+            print(f"R2_SCALE_SELFTEST model={name} rows={len(table)} "
+                  f"outcomes={sorted({r['outcome'] for r in table})} "
+                  f"gates={','.join(sorted(kinds)) or '-'} expected={','.join(sorted(want)) or '-'} "
+                  + ("OK" if ok else "MISMATCH"), flush=True)
+            if failures:
+                print("  sample: " + failures[0][:180])
+            bad += 0 if ok else 1
+        print(f"R2_SCALE_SELFTEST mismatches={bad}")
+        return 1 if bad else 0
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--child":
+        return child_main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
+        return selftest()
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--output", default="tmp_bench/r2")
+    ap.add_argument("--cargo", default=os.environ.get("CARGO", "cargo"))
+    ap.add_argument("--rungs", default="127,1000,16000,64000")
+    ap.add_argument("--sub-rungs", default="8,16,24,32,40,48,56,64,72,88,100,112,127",
+                    help="dense control rungs below the recorded wall; without them the accepted-region "
+                         "slope cannot be measured, because every ladder rung above the wall is rejected")
+    ap.add_argument("--shapes", default="dense,spread")
+    ap.add_argument("--verbs", default="build,check")
+    ap.add_argument("--profiles", default="release")
+    ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--budget", type=float, default=240.0, help="wall seconds per cell before kill")
+    ap.add_argument("--annotate", action="store_true", help="emit ::notice:: CI markup")
+    ap.add_argument("--no-build", action="store_true", help="require prebuilt target/<profile>/golda")
+    ap.add_argument("--probes", type=int, default=14, help="bisection probes per verb/profile to locate the wall")
+    ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
+    ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
+    ap.add_argument("--head", default=os.environ.get("GIT_HEAD", ""))
+    args = ap.parse_args()
+
+    out = Path(args.output).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.setdefault("RUSTFLAGS", "-C linker=cc -C linker-features=-lld")
+    env.setdefault("RUST_MIN_STACK", "16777216")
+
+    rungs = [int(x) for x in args.rungs.split(",") if x.strip()]
+    sub_rungs = [int(x) for x in args.sub_rungs.split(",") if x.strip()]
+    shapes = args.shapes.split(",")
+    verbs = args.verbs.split(",")
+    profiles = args.profiles.split(",")
+    head = args.head or subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                       capture_output=True, text=True).stdout.strip()
+
+    ladder = json.loads(LADDER_LEDGER.read_text())["ladder"] if LADDER_LEDGER.exists() else []
+    known = {(r["rung"], r["shape"]): r for r in ladder}
+    inventory = json.loads(INVENTORY.read_text()) if INVENTORY.exists() else {"mask_domains": [],
+                                                                             "fingerprint": "absent"}
+
+    exes = {}
+    for profile in profiles:
+        exe = ROOT / "target" / profile / "golda"
+        if not exe.exists():
+            if args.no_build:
+                print(f"MISSING_BINARY {exe}", file=sys.stderr)
+                return 2
+            print(f"building {profile} compiler ...", flush=True)
+            flags = ["--release"] if profile == "release" else []
+            if subprocess.run([args.cargo, "build", *flags, "--bin", "golda"], cwd=ROOT, env=env).returncode:
+                return 1
+        exes[profile] = exe
+
+    table, started = [], time.monotonic_ns()
+    plan = [dict(rung=r, shape=s, verb=v, profile=p) for r in rungs for s in shapes
+            for v in verbs for p in profiles]
+    plan += [dict(rung=r, shape="dense", verb=v, profile=p) for r in sub_rungs
+             for v in verbs for p in profiles]
+    for cell in plan:
+        cell["rung"] = int(cell["rung"])
+        source = gen.emit(cell["rung"], cell["shape"])
+        pinned = known.get((cell["rung"], cell["shape"]))
+        if pinned and pinned.get("objects") == cell["rung"] and pinned["sha256"] != digest(source):
+            print(f"R2_SCALE_GATE_FAIL G4 generator drift: {cell} sha {digest(source)[:12]} != "
+                  f"ledger {pinned['sha256'][:12]}", file=sys.stderr)
+            return 1
+        for repeat in range(max(1, args.repeats)):
+            row = measure(exes[cell["profile"]], cell, source, args.budget, env)
+            row["repeat"] = repeat
+            table.append(row)
+            print(f"R2_SCALE_CELL rung={row['rung']} shape={row['shape']} verb={row['verb']} "
+                  f"profile={row['profile']} repeat={repeat} objects={row['objects']} rc={row['outcome']} "
+                  f"codes={','.join(row['codes']) or '-'} wall_ms={row['wall_ms']} cpu_ms={row['cpu_ms']} "
+                  f"peak_kib={row['peak_kib']} bytes={row['source_bytes']} sha={row['source_sha256'][:12]} "
+                  f"msg=\"{row['message'][:90]}\"", flush=True)
+            (out / "contour.json").write_text(json.dumps(dict(
+                schema="golda.r2.scale-contour.v1", head=head, budget_seconds=args.budget,
+                repeats=args.repeats, elapsed_s=round((time.monotonic_ns() - started) / 1e9, 1),
+                inventory_fingerprint=inventory["fingerprint"],
+                inventory_counts=inventory.get("counts"), rows=table), indent=2) + "\n")
+
+    walls = []
+    if not args.no_bisect:
+        domain = max(inventory["mask_domains"]) if inventory["mask_domains"] else 128
+        for verb in verbs:
+            for profile in profiles:
+                walls.append(locate(exes[profile], verb, profile, args.budget, env, domain,
+                                    1, args.bisect_hi, args.probes, table))
+    summary = summarize(table, inventory["mask_domains"])
+    summary["walls"] = walls
+    failures = gate(table, summary)
+    receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head,
+                   method=("one compiler process per cell; wall time monotonic; cpu and peak RSS from "
+                           "os.wait4 rusage of that process; objects counted from black_box declarations "
+                           "in the generated source (sha256 recorded per cell); median of repeats; a cell "
+                           "over the wall budget is recorded as timeout and never averaged into a pass"),
+                   budget_seconds=args.budget, repeats=args.repeats,
+                   inventory_fingerprint=inventory["fingerprint"],
+                   wrap_gate_totals=wrap.load().get("totals", {}), **summary)
+    (out / "contour-summary.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("R2_SCALE_VERDICT " + json.dumps(dict(
+        dense_accepted=summary["dense_accepted"], dense_diagnosed=summary["dense_diagnosed"],
+        spread_accepted=summary["spread_accepted"], spread_diagnosed=summary["spread_diagnosed"],
+        mask_domain=summary["mask_domain"], flaky=len(summary["flaky"]),
+        walls=[{k: w[k] for k in ("verb", "profile", "accepted_objects", "rejected_objects", "silent")}
+                for w in summary.get("walls", [])],
+        gate_failures=len(failures)), sort_keys=True))
+    print("R2_SCALE_WALLS " + json.dumps(summary.get("walls", []), sort_keys=True))
+    print("R2_SCALE_SPARSE_DENSE_INPUTS " + json.dumps(summary["per_object"], sort_keys=True))
+    print(f"R2_SCALE_RECEIPTS {out / 'contour.json'} rows={len(table)}")
+
+    body = markdown(summary, table, head, args.budget, args.repeats, inventory, failures)
+    (out / "contour.md").write_text(body)
+    if args.annotate:
+        notice = ("dense accepted %s, dense diagnosed %s, spread accepted %s, mask domain %s, "
+                  "gate failures %s" % (summary["dense_accepted"], summary["dense_diagnosed"],
+                                        summary["spread_accepted"], summary["mask_domain"], len(failures)))
+        print("::notice::R2 scale contour (table in the job summary): " + " ".join(notice.split()))
+    for f in failures:
+        print("R2_SCALE_GATE_FAIL " + f, file=sys.stderr)
+    (out / "contour-verdict.txt").write_text("\n".join("R2_SCALE_GATE_FAIL " + f for f in failures) + "\n")
+    print("R2_SCALE_CONTOUR " + ("FAIL" if failures else "PASS"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
