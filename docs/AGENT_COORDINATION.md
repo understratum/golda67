@@ -4555,3 +4555,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   coordinator: только там, не гейтит).
   Пакет A7 завершён. Осталось: #263 A1
   финальным обновлением последним.
+- 2027-01-01: A1 ledger СМЕРЖЕН #263
+  `c2e4627` (head 4ffd960, docs-only
+  3 файла +113/-0; coordinator diff
+  прочитан полностью, 21/21 exact head
+  лично). Финальный ledger
+  docs/GOLDA_R1_ACCEPTANCE.md по
+  состоянию main 1ee46a4: 28 строк -
+  9 ✅, 17 ◐, 1 ❌ (E-7 большие inputs),
+  1 ⊘ (P-13 вне R1 exit); C1-C5 все ◐.
+  Решения учтены: E-3 = run-ready
+  готового executable (✅ только Linux),
+  P-13 не требуется. Ограничения
+  evidence записаны честно: Windows
+  native workflows только pull_request
+  (зелёные на PR-head'ах, на main не
+  запускались), receipts - исторические
+  снимки, stale images:208 не гейтит.
+  R1 НЕ объявлен done (PLAN+SAFETY
+  приведены к IN_PROGRESS). Волна
+  #265-#276 + #263 закрыта целиком,
+  открытых PR нет. До R1 done
+  (ledger §6): Windows driver+binding,
+  stack probe >2MiB и приёмка больших
+  inputs, Windows chmod/clock/capture,
+  child env/pipe streaming, bit_reverse
+  runtime. Дальше: решение владельца
+  по R2 и восьмому агенту (зона
+  arithmetic foundation предложена
+  coordinator).
