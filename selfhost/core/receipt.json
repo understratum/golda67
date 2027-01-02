@@ -10,14 +10,24 @@
     "hyphenated_import_paths": "bd8fd1c0d9bc4243aa024986d09d761240f83b43"
   },
   "implementation": "selfhost/core/interner.gld",
-  "storage": "one packed R2 byte_builder owner; eight-byte little-endian length plus payload records; caller-owned 16-word metadata; no caller-owned byte slice",
+  "storage": "one packed R2 byte_builder owner; eight-byte little-endian length plus payload records; caller-owned 17-word metadata (eight interner words, eight builder words in [8,16), and lifetime epoch in word 16); no caller-owned byte slice",
   "api_review": {
-    "id_handle_intern_resolve": "Nominal IDs, owner/revision handles, deduplication, stable indices, and fail-closed error meanings are retained; owner/result representations use linear OwnedBuf result structs.",
+    "id_handle_intern_resolve": "Nominal Id {owner_id, epoch, index}; owner/revision handles, deduplication, stable indices within a lifetime, and fail-closed errors are retained. handle_for_id checks owner then bounds then epoch; id_eq includes epoch. Owner/result representations use linear OwnedBuf result structs.",
     "string_view": "StringView is a copyable owner/revision/index/offset/length descriptor. The former raw data slice is intentionally not exposed; view_byte revalidates the current handle and complete record table before each read."
   },
+  "lifetime_epoch": {
+    "metadata_word": 16,
+    "builder_slice": "[8,16), exactly eight words; word 16 is excluded",
+    "initial_value": 1,
+    "transition": "The free/reinitialization transition advances the persistent epoch once; state[1] remains the insertion/handle revision and is unchanged by growth.",
+    "error_order": "owner (-18), bounds (-22), epoch (-116)",
+    "overflow": "checked increment returns -75 before metadata writes; existing LIVE metadata and its owner remain intact",
+    "native_epoch_overflow_pin": "established by interner_main_epoch_overflow in the Rust-driven native driver suite at O0-O3; trace 0, 0, -75, 1, 1, 9223372036854775807, 9223372036854775807, 9, 1, 0",
+    "forgeability": "Public Id fields remain forgeable with the current owner/epoch/index; epoch is not an unforgeable capability (C5 remains)."
+  },
   "golda_suite": {
-    "tests": 10,
-    "result": "10 passed; 0 failed at O0, O1, O2, and O3",
+    "tests": 11,
+    "result": "11 passed; 0 failed at O0, O1, O2, and O3",
     "tiers_checked": [
       "O0",
       "O1",
@@ -26,38 +36,140 @@
     ],
     "evidence": [
       {
-        "command": "/tmp/golda-r2-target/debug/golda test -O0 selfhost/core/interner.gld",
-        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "command": "/tmp/golda-r2-slice6-target/debug/golda test -O0 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
         "exit_code": 0,
-        "tests_passed": 10,
+        "tests_passed": 11,
         "tests_failed": 0,
-        "output_log": "/tmp/delivery-final2-interner-O0.out"
+        "output_log": "/tmp/golda-slice6-verify/test-O0.log"
       },
       {
-        "command": "/tmp/golda-r2-target/debug/golda test -O1 selfhost/core/interner.gld",
-        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "command": "/tmp/golda-r2-slice6-target/debug/golda test -O1 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
         "exit_code": 0,
-        "tests_passed": 10,
+        "tests_passed": 11,
         "tests_failed": 0,
-        "output_log": "/tmp/delivery-final2-interner-O1.out"
+        "output_log": "/tmp/golda-slice6-verify/test-O1.log"
       },
       {
-        "command": "/tmp/golda-r2-target/debug/golda test -O2 selfhost/core/interner.gld",
-        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "command": "/tmp/golda-r2-slice6-target/debug/golda test -O2 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
         "exit_code": 0,
-        "tests_passed": 10,
+        "tests_passed": 11,
         "tests_failed": 0,
-        "output_log": "/tmp/delivery-final2-interner-O2.out"
+        "output_log": "/tmp/golda-slice6-verify/test-O2.log"
       },
       {
-        "command": "/tmp/golda-r2-target/debug/golda test -O3 selfhost/core/interner.gld",
-        "working_directory": "/tmp/golda-r2-a6-cfe3839c",
+        "command": "/tmp/golda-r2-slice6-target/debug/golda test -O3 --no-color selfhost/core/interner.gld",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
         "exit_code": 0,
-        "tests_passed": 10,
+        "tests_passed": 11,
         "tests_failed": 0,
-        "output_log": "/tmp/delivery-final2-interner-O3.out"
+        "output_log": "/tmp/golda-slice6-verify/test-O3.log"
       }
     ]
+  },
+  "slice_6_verification": {
+    "rust_tests": [
+      {
+        "command": "cargo test --offline --test interner_core_tests",
+        "tests_passed": 3,
+        "tests_failed": 0,
+        "output_log": "/tmp/golda-slice6-verify/cargo-interner.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
+        "exit_code": 0
+      },
+      {
+        "command": "cargo test --offline --test r2_p8_real_driver_tests",
+        "tests_passed": 5,
+        "tests_failed": 0,
+        "output_log": "/tmp/golda-slice6-verify/cargo-r2-p8.log",
+        "native_tiers": [
+          "O0",
+          "O1",
+          "O2",
+          "O3"
+        ],
+        "working_directory": "/tmp/golda-r2-a6-slice6",
+        "exit_code": 0
+      },
+      {
+        "command": "cargo test --offline --test input_budget_tests",
+        "tests_passed": 7,
+        "tests_failed": 0,
+        "output_log": "/tmp/golda-slice6-verify/cargo-input-budget.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6",
+        "exit_code": 0
+      }
+    ],
+    "build": {
+      "command": "cargo build --offline --bin golda",
+      "exit_code": 0,
+      "output_log": "/tmp/golda-slice6-verify/cargo-build.log"
+    },
+    "checks": [
+      {
+        "command": "/tmp/golda-r2-slice6-target/debug/golda check -O0 --no-color selfhost/core/interner.gld",
+        "exit_code": 0,
+        "output_log": "/tmp/golda-slice6-verify/check-O0.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6"
+      },
+      {
+        "command": "/tmp/golda-r2-slice6-target/debug/golda check -O1 --no-color selfhost/core/interner.gld",
+        "exit_code": 0,
+        "output_log": "/tmp/golda-slice6-verify/check-O1.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6"
+      },
+      {
+        "command": "/tmp/golda-r2-slice6-target/debug/golda check -O2 --no-color selfhost/core/interner.gld",
+        "exit_code": 0,
+        "output_log": "/tmp/golda-slice6-verify/check-O2.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6"
+      },
+      {
+        "command": "/tmp/golda-r2-slice6-target/debug/golda check -O3 --no-color selfhost/core/interner.gld",
+        "exit_code": 0,
+        "output_log": "/tmp/golda-slice6-verify/check-O3.log",
+        "working_directory": "/tmp/golda-r2-a6-slice6"
+      }
+    ],
+    "main_sync": {
+      "origin_main": "988c69b711f1db2748adaa2aae7f8813f25ebbfb",
+      "local_merge": "21c898b3c30355aa5ff85b567ad07736d21a914e",
+      "merge_only": true,
+      "limits_inventory_changed_by_slice_6": false,
+      "self_merge_of_pr_295": false
+    },
+    "native_epoch_overflow": {
+      "rust_test": "native_traces_match_measured_core",
+      "driver": "interner_main_epoch_overflow",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "trace": [
+        "0",
+        "0",
+        "-75",
+        "1",
+        "1",
+        "9223372036854775807",
+        "9223372036854775807",
+        "9",
+        "1",
+        "0"
+      ],
+      "rust_test_output_log": "/tmp/golda-slice6-verify/cargo-r2-p8.log",
+      "direct_run_logs": {
+        "O0": "/tmp/golda-slice6-verify/native-epoch-overflow-O0.log",
+        "O1": "/tmp/golda-slice6-verify/native-epoch-overflow-O1.log",
+        "O2": "/tmp/golda-slice6-verify/native-epoch-overflow-O2.log",
+        "O3": "/tmp/golda-slice6-verify/native-epoch-overflow-O3.log"
+      },
+      "direct_run_command": "golda run -{tier} --no-color /tmp/golda-epoch-overflow-native/driver.gld"
+    }
   },
   "native_suite": {
     "tests": 8,
@@ -113,14 +225,15 @@
     "coverage": "no-op reserve, successful growth invalidation, failed reserve ownership/content preservation, and checked byte/word overflow",
     "result": "included in the native 8/8 all-tier evidence above"
   },
-  "nominal_id_compile_fail": "E0100 (OtherId is not accepted as Id), checked at every tier",
+  "nominal_id_compile_fail": "E0100 (three-field OtherId is not accepted as Id), checked at every tier",
   "required_cases": [
     "identical-string and binary deduplication",
     "empty strings",
     "foundation growth with stable IDs and stale handles",
     "stale and foreign writes and malformed metadata rejection",
     "binary view reads and multi-byte record lengths/packed boundaries",
-    "checked revision and reserve overflow",
+    "stale-epoch rejection and epoch-aware Id equality",
+    "checked revision, epoch, and reserve overflow",
     "allocation refusal with a freeable returned owner"
   ],
   "import_aware_check": {
@@ -288,23 +401,25 @@
     "Kernel OOM-kill remains outside recoverable allocation; host allocation statuses are propagated.",
     "The CLI and library translation checks are bounded scalar main-case checks, not exhaustive equivalence proofs."
   ],
-  "hash_scope": "SHA-256 covers the delivered source/test/partition inputs listed here. receipt.json itself is excluded because it contains these hashes.",
+  "hash_scope": "SHA-256 covers the current delivered source/test/report inputs listed here; receipt.json itself is excluded because it contains these hashes. Historical evidence sections are identified by evidence_scope.",
   "source_hashes": {
-    ".github/cargo-test-partition.json": "1aa6fdb88caaaa8fdded23f28f325eb3de7bf65ede2a3227e507976a6993d9d3",
+    ".github/cargo-test-partition.json": "193ed5c12dadae86556a95c5326bdf405eb786980bdfdb2d03dcbc9af3a3d088",
     "selfhost/core/byte_builder.gld": "4e6206320e6c7d8dbf13569b3b31cdd34181f6cad32555ebbdef76966a7b8ee1",
-    "selfhost/core/interner.gld": "d6489b2bf0e8e5eec50ad78db86816b4386248a485c485c2e061a75ee3469b5d",
-    "selfhost/core/native_tests.gld": "2bd83df1654b144bae49f2b14f05ae8f9d44082841fe6b16333a8b69f5d020d1",
-    "selfhost/core/README.md": "1dca5774ab523d00d132b3d6f6e24575ac920a522708a6610c3f131fcff7ed9b",
+    "selfhost/core/interner.gld": "d35a03cbf93e712ea1eec86b48d887be9c1dc05e34101bacc2b2ddc79d80fa24",
+    "selfhost/core/native_tests.gld": "12f0247b4bf7cd2d1df35ef7251aa4c131a8e8b17b9875a8b4782b6de6870167",
+    "selfhost/core/README.md": "1e402535d233389480cd9e7f7f47f27ca46f3978073865a46f9c821077e9b72c",
     "src/lib.rs": "86e41b9327b7e16007d304beac0b8b7ab9f4a79a4dc9eab2270da51d04dd98e3",
     "src/main.rs": "4e11911498e2bc835b7f6db5ba63347302d390c23f98818007ce2636cbe1da59",
     "tests/input_budget_tests.rs": "3c63b533937cb265ca7afdafd1383056087b487adf485c9a67678ca19a96a8ee",
-    "tests/interner_core_tests.rs": "2b56e83f4ff6f0955743f06f2b6e082b18c7c4fe7ecf0d456511931fb4066683",
+    "tests/interner_core_tests.rs": "c924d512d5bfb5c88bcc33952c404111dc8aa6892d46aa99be5c7cac93c30998",
     "tests/r2_core_tests.rs": "b8126125fb53c20018e666915aa50c8a7e7b5bdaa8ee5ebee337f0cc0d797ff9",
-    "tests/r2_arith_core_tests.rs": "12e61a7c7dbc3e714c23f3a769cea302651df7b6bc18762bdbc0c92ec80e1592",
-    "tests/project_driver_runtime_tests.rs": "10cb8be701b6634bcbd57db103ad6130c50c2732f26b91acc0dcefcb490fd60d"
+    "tests/r2_arith_core_tests.rs": "0db2a93e102337258c282c8b5cfd54ae1796f570c21dcf944ed78d5e4a7e5029",
+    "tests/project_driver_runtime_tests.rs": "e78a80cd0d49e298093e14063cdc70b562f0d9c5d20ad4cd7a224bda50b0e7c2",
+    "docs/GOLDA_R2_INTERNER_ID_ABA.md": "2293d2aac21bdccca336e69fe2e7433b04588e8bf0d3d6cbbc69a6a5f196d161",
+    "tests/r2_p8_real_driver_tests.rs": "bb21a1b6a6f8667804e7e64c43c20c2be0b4efe6d69711bc0e84939fbb3a8b6a"
   },
   "branch_base": "b9ded7371d59cc5377b379e54ff287142b5d2308",
-  "merged_origin_main": "f2548e6d05c04a6b44f003af6eb069c075eae349",
+  "merged_origin_main": "988c69b711f1db2748adaa2aae7f8813f25ebbfb",
   "previous_delivery_merge": "072565fb52e62056c5e9e1da632343eb7f90eeae",
   "import_unit_tests": {
     "command": "cargo test --offline --lib import_budget_tests",
@@ -313,5 +428,10 @@
     "tests_passed": 6,
     "tests_failed": 0,
     "output_log": "/tmp/delivery-final-merged-import-lib.out"
-  }
+  },
+  "evidence_scope": {
+    "current_slice_6": "The interner/API/lifetime fields, golda_suite, slice_6_verification, and source_hashes describe the current post-merge slice-6 tree.",
+    "historical_sections": "base, delivery_merge, native_suite, foundation_extension, import_aware_check, library_import_aware_validation, rust_harness, native_build_checks, direct_native_runs, partition_check, and import_unit_tests retain prior-delivery evidence; they are not new slice-6 runs."
+  },
+  "previous_merged_origin_main": "f2548e6d05c04a6b44f003af6eb069c075eae349"
 }

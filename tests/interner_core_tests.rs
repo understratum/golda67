@@ -11,11 +11,11 @@ const TIERS: [OptTier; 4] = [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3]
 #[test]
 fn nominal_id_is_not_interchangeable_with_another_struct() {
     let source = r#"
-struct Id { owner_id: int, index: int }
-struct OtherId { owner_id: int, index: int }
+struct Id { owner_id: int, epoch: int, index: int }
+struct OtherId { owner_id: int, epoch: int, index: int }
 fn take_id(id: Id) -> int { return id.index }
 fn main() -> int {
-    let other = OtherId::{owner_id: 1, index: 2}
+    let other = OtherId::{owner_id: 1, epoch: 1, index: 2}
     return take_id(other)
 }
 "#;
@@ -89,7 +89,7 @@ mod native {
                 "tier {tier:?}\nstdout={stdout}\nstderr={stderr}"
             );
             assert!(
-                stdout.contains("10 passed; 0 failed"),
+                stdout.contains("11 passed; 0 failed"),
                 "tier {tier:?}\nstdout={stdout}\nstderr={stderr}"
             );
         }

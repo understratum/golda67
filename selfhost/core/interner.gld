@@ -2,16 +2,20 @@ import "byte_builder.gld"
 
 // A3 string interner backed by one packed R2 byte builder. Each record is:
 //   eight little-endian length bytes, followed by exactly length payload bytes.
-// The builder owns all bytes; the caller owns only the 16-word metadata state.
+// The builder owns all bytes; the caller owns only the 17-word metadata state.
 // StringView is a copyable descriptor, never a borrowed slice. Read it with
 // view_byte, which revalidates the complete record table and current handle.
-const INTERN_STATE_WORDS: int = 16
+const INTERN_STATE_WORDS: int = 17
 const INTERN_BUILDER_STATE: int = 8
+// The builder slice is [8, 16), exactly eight words; word 16 is the epoch.
+const INTERN_BUILDER_END: int = 16
+const INTERN_EPOCH_WORD: int = 16
 const INTERN_HEADER_BYTES: int = 8
 const INTERN_MAX: int = 9223372036854775807
 
 struct Id {
     owner_id: int,
+    epoch: int,
     index: int,
 }
 
@@ -60,7 +64,7 @@ struct ByteResult {
     error: int,
 }
 
-fn fallback_id() -> Id { return Id::{owner_id: -1, index: -1} }
+fn fallback_id() -> Id { return Id::{owner_id: -1, epoch: -1, index: -1} }
 fn fallback_handle() -> StringHandle {
     return StringHandle::{owner_id: -1, revision: -1, index: -1}
 }
@@ -84,13 +88,14 @@ fn map_error(error: int) -> int {
 }
 
 // Metadata: [owner, revision, used_bytes, count, last_offset, last_length,
-// last_error, lifecycle]. The builder occupies the following eight words.
+// last_error, lifecycle]. The builder occupies words 8 through 15 (eight
+// words); word 16 is the persistent lifetime epoch, distinct from revision.
 fn valid_meta(state: &[int]) -> bool {
     if len(state) < INTERN_STATE_WORDS { return false }
-    if state[0] <= 0 or state[1] < 0 or state[2] < 0 or state[3] < 0 { return false }
+    if state[0] <= 0 or state[1] < 0 or state[2] < 0 or state[3] < 0 or state[16] < 0 { return false }
     if state[7] != R2_LIFE_LIVE { return false }
     if state[10] != state[0] or state[15] != 8 { return false }
-    if not r2_live(state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS)) { return false }
+    if not r2_live(state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END)) { return false }
     if state[8] != state[2] or state[2] > state[9] { return false }
     // Every record has an eight-byte header, so this also bounds scan work.
     if state[3] > state[2] / INTERN_HEADER_BYTES { return false }
@@ -99,7 +104,7 @@ fn valid_meta(state: &[int]) -> bool {
 
 fn valid_storage(storage_words: int, state: &[int]) -> bool {
     if len(state) < INTERN_STATE_WORDS or not valid_meta(state) { return false }
-    return r2_builder_storage_valid(storage_words, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+    return r2_builder_storage_valid(storage_words, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END))
 }
 
 fn check_handle(state: &[int], handle: StringHandle, root: bool) -> int {
@@ -120,6 +125,8 @@ fn handle_for_id(state: &[int], id: Id) -> Result[StringHandle, int] {
     if not valid_meta(state) { return Err(-22) }
     if id.owner_id != state[0] { return Err(-18) }
     if id.index < 0 or id.index >= state[3] { return Err(-22) }
+    // Error precedence is owner, then bounds, then lifetime epoch.
+    if id.epoch != state[16] { return Err(-116) }
     return Ok(StringHandle::{owner_id: id.owner_id, revision: state[1], index: id.index})
 }
 
@@ -129,6 +136,14 @@ fn init_with_capacity(state: &mut [int], owner: int, byte_capacity: int) -> Init
     if len(state) < INTERN_STATE_WORDS or owner <= 0 or byte_capacity < 0 {
         return InitResult::{storage: empty_buf(), error: -22}
     }
+    // A fresh lifetime starts at epoch one.  Reinitialization advances the
+    // persistent epoch; free retires the old lifecycle and leaves this word
+    // untouched until the next initialization.  Check epoch overflow before
+    // the LIVE refusal so an overflowing reinit cannot damage live metadata.
+    let next_epoch = if state[7] == R2_LIFE_EMPTY { 1 } else { r2_checked_add(state[16], 1) }
+    if next_epoch < 0 {
+        return InitResult::{storage: empty_buf(), error: -75}
+    }
     if state[7] == R2_LIFE_LIVE or state[14] == R2_LIFE_LIVE {
         return InitResult::{storage: empty_buf(), error: -22}
     }
@@ -136,10 +151,11 @@ fn init_with_capacity(state: &mut [int], owner: int, byte_capacity: int) -> Init
     if next_revision < 0 {
         return InitResult::{storage: empty_buf(), error: -75}
     }
-    let storage = r2_builder_init(owner, byte_capacity, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+    let storage = r2_builder_init(owner, byte_capacity, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END))
     let error = map_error(state[13])
     state[0] = if error == 0 { owner } else { -1 }
     state[1] = next_revision
+    state[16] = next_epoch
     state[2] = 0
     state[3] = 0
     state[4] = -1
@@ -158,7 +174,7 @@ fn free_interner(storage: OwnedBuf, state: &mut [int]) -> int {
         free_buf(storage)
         return -22
     }
-    let status = r2_builder_free(storage, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+    let status = r2_builder_free(storage, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END))
     state[0] = -1
     state[2] = 0
     state[3] = 0
@@ -180,8 +196,8 @@ fn read_byte(storage: OwnedBuf, state: &mut [int], at: int, scratch: &mut [int])
         return storage
     }
     let mut owner = storage
-    let handle = r2_builder_handle(state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), at)
-    owner = r2_builder_unpack(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), handle)
+    let handle = r2_builder_handle(state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END), at)
+    owner = r2_builder_unpack(owner, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END), handle)
     if state[13] != 0 {
         scratch[1] = map_error(state[13])
     } else {
@@ -410,7 +426,7 @@ fn intern(
         state[6] = 0
         return InternResult::{
             storage: scanned.storage,
-            id: Id::{owner_id: state[0], index: scanned.value},
+            id: Id::{owner_id: state[0], epoch: state[16], index: scanned.value},
             error: 0,
         }
     }
@@ -426,7 +442,7 @@ fn intern(
         return InternResult::{storage: scanned.storage, id: fallback_id(), error: -75}
     }
     let mut owner = scanned.storage
-    owner = r2_builder_reserve(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), needed)
+    owner = r2_builder_reserve(owner, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END), needed)
     if state[13] != 0 {
         let error = map_error(state[13])
         set_error(state, error)
@@ -438,13 +454,13 @@ fn intern(
     let mut i = 0
     while i < INTERN_HEADER_BYTES and error == 0 {
         let part = (len(input) >> (i * 8)) & 255
-        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), part)
+        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END), part)
         if state[13] != 0 { error = map_error(state[13]) }
         i = i + 1
     }
     i = 0
     while i < len(input) and error == 0 {
-        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), input[i])
+        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_BUILDER_END), input[i])
         if state[13] != 0 { error = map_error(state[13]) }
         i = i + 1
     }
@@ -464,13 +480,40 @@ fn intern(
     state[7] = R2_LIFE_LIVE
     return InternResult::{
         storage: owner,
-        id: Id::{owner_id: state[0], index: old_count},
+        id: Id::{owner_id: state[0], epoch: state[16], index: old_count},
         error: 0,
     }
 }
 
 fn id_eq(a: Id, b: Id) -> bool {
-    return a.owner_id == b.owner_id and a.index == b.index
+    return a.owner_id == b.owner_id and a.epoch == b.epoch and a.index == b.index
+}
+
+// Test helper: keep resolve plus view_byte in a separate native function.
+// This divides the per-function program units for the O2/O3 memory-place
+// budget; no test or assertion is removed or weakened.
+fn read_middle_checked(
+    storage: OwnedBuf,
+    state: &mut [int],
+    id: Id,
+    at: int,
+    expected_length: int,
+) -> ByteResult {
+    let resolved = resolve_id(storage, state, id)
+    if resolved.error != 0 {
+        return ByteResult::{storage: resolved.storage, value: -1, error: resolved.error}
+    }
+    assert(resolved.view.length == expected_length)
+    return view_byte(resolved.storage, state, resolved.view, at)
+}
+
+// Consume the empty owner returned by a refused reinitialization while
+// leaving the caller's live owner and metadata untouched.
+fn epoch_overflow_init(state: &mut [int]) -> int {
+    let result = init_with_capacity(state, 7, 16)
+    let error = result.error
+    free_buf(result.storage)
+    return error
 }
 
 test "multi-byte lengths and packed boundaries" {
@@ -488,9 +531,7 @@ test "multi-byte lengths and packed boundaries" {
     let root = root_handle(&state)
     let inserted = intern(initialized.storage, &mut state, &input, root.unwrap_or(fallback_handle()))
     assert(inserted.error == 0 and state[2] == 308 and state[3] == 1)
-    let resolved = resolve_id(inserted.storage, &mut state, inserted.id)
-    assert(resolved.error == 0 and resolved.view.length == 300)
-    let middle = view_byte(resolved.storage, &mut state, resolved.view, 257)
+    let middle = read_middle_checked(inserted.storage, &mut state, inserted.id, 257, 300)
     assert(middle.error == 0 and middle.value == 1)
     assert(free_interner(middle.storage, &mut state) == 0)
 }
@@ -602,11 +643,24 @@ test "resolved views read binary bytes" {
     let root = root_handle(&state)
     let inserted = intern(initialized.storage, &mut state, &binary, root.unwrap_or(fallback_handle()))
     assert(inserted.error == 0)
-    let resolved = resolve_id(inserted.storage, &mut state, inserted.id)
-    assert(resolved.error == 0 and resolved.view.length == 3)
-    let middle = view_byte(resolved.storage, &mut state, resolved.view, 1)
+    let middle = read_middle_checked(inserted.storage, &mut state, inserted.id, 1, 3)
     assert(middle.error == 0 and middle.value == 255)
     assert(free_interner(middle.storage, &mut state) == 0)
+}
+
+test "stale epoch is rejected and is not equal to the current Id" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    assert(initialized.error == 0)
+    let input: [u8; 1] = [u8(65)]
+    let root = root_handle(&state)
+    let inserted = intern(initialized.storage, &mut state, &input, root.unwrap_or(fallback_handle()))
+    assert(inserted.error == 0)
+    let stale = Id::{owner_id: 7, epoch: state[16] - 1, index: 0}
+    assert(!id_eq(stale, inserted.id))
+    let resolved = resolve_id(inserted.storage, &mut state, stale)
+    assert(resolved.error == -116 and resolved.view.length == -1)
+    assert(free_interner(resolved.storage, &mut state) == 0)
 }
 
 test "malformed metadata is rejected without out of bounds access" {
@@ -628,7 +682,7 @@ test "malformed metadata is rejected without out of bounds access" {
     assert(free_interner(resolved.storage, &mut state) == 0)
 }
 
-test "revision overflow is explicit and transactional" {
+test "revision and epoch overflow are explicit and transactional" {
     let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
     let initialized = init_with_capacity(&mut state, 7, 16)
     assert(initialized.error == 0)
@@ -641,6 +695,13 @@ test "revision overflow is explicit and transactional" {
     let root = root_handle(&state)
     let failed = intern(inserted.storage, &mut state, &two, root.unwrap_or(fallback_handle()))
     assert(failed.error == -75 and state[1] == INTERN_MAX and state[2] == 9 and state[3] == 1)
+    // Epoch overflow is checked before the LIVE refusal and before any
+    // metadata write. The original owner remains live and freeable.
+    state[16] = INTERN_MAX
+    assert(epoch_overflow_init(&mut state) == -75)
+    assert(state[7] == R2_LIFE_LIVE and state[14] == R2_LIFE_LIVE)
+    assert(state[16] == INTERN_MAX and state[1] == INTERN_MAX)
+    assert(state[2] == 9 and state[3] == 1)
     assert(free_interner(failed.storage, &mut state) == 0)
 }
 
