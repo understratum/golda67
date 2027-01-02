@@ -3,29 +3,29 @@
     "budget": 89,
     "mask": 63,
     "mask_unbounded": 38,
-    "table": 347
+    "table": 357
   },
-  "fingerprint": "4ce3bb8df231fd2f",
+  "fingerprint": "cffe5fc01ab2d0df",
   "headline": {
     "budget_by_zone": {
       "b0": 85,
       "tests": 4
     },
     "capacity16_by_zone": {
-      "b0": 32,
+      "b0": 35,
       "tests": 31
     },
     "capacity_hist": {
-      "16": 63,
-      "32": 23,
-      "64": 28,
+      "16": 66,
+      "32": 24,
+      "64": 29,
       "128": 10,
       "144": 32,
       "256": 15,
       "512": 16,
       "4096": 30
     },
-    "fixed_collections_at_16": 63,
+    "fixed_collections_at_16": 66,
     "mask_by_zone": {
       "b0": 59,
       "tests": 4
@@ -65,7 +65,7 @@
       "parameter-contract work budget exceeded"
     ],
     "table_by_zone": {
-      "b0": 141,
+      "b0": 151,
       "tests": 206
     },
     "widest_object_domain": 128,
@@ -1082,6 +1082,105 @@
       "name": "input"
     },
     {
+      "capacity": 17,
+      "code": "let mut state: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1101,
+      "name": "state"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut storage: [u8; 32] = [u8(0); 32]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1144,
+      "name": "storage"
+    },
+    {
+      "capacity": 37,
+      "code": "let mut state: [int; 37] = [0; 37]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1145,
+      "name": "state"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1291,
+      "name": "storage"
+    },
+    {
+      "capacity": 27,
+      "code": "let mut state: [int; 27] = [0; 27]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1292,
+      "name": "state"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut storage: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1403,
+      "name": "storage"
+    },
+    {
+      "capacity": 52,
+      "code": "let mut state: [int; 52] = [0; 52]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1489,
+      "name": "state"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage_a: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1561,
+      "name": "storage_a"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage_b: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1562,
+      "name": "storage_b"
+    },
+    {
+      "capacity": 17,
+      "code": "let mut state_a: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1563,
+      "name": "state_a"
+    },
+    {
+      "capacity": 17,
+      "code": "let mut state_b: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1564,
+      "name": "state_b"
+    },
+    {
       "capacity": 257,
       "code": "let mut expected: [int; 257] = [0; 257]",
       "family": "table",
@@ -1103,27 +1202,27 @@
       "capacity": 512,
       "code": "let mut colour: [int; 512] = [0; 512]",
       "family": "table",
-      "file": "selfhost/core/project_bits_tests.gld",
+      "file": "selfhost/core/project_bits.gld",
       "group": "gld",
-      "line": 259,
+      "line": 720,
       "name": "colour"
     },
     {
       "capacity": 200,
       "code": "let mut flags: [int; 200] = [0; 200]",
       "family": "table",
-      "file": "selfhost/core/project_bits_tests.gld",
+      "file": "selfhost/core/project_bits.gld",
       "group": "gld",
-      "line": 339,
+      "line": 800,
       "name": "flags"
     },
     {
       "capacity": 64,
       "code": "let mut model: [int; 64] = [0; 64]",
       "family": "table",
-      "file": "selfhost/core/project_bits_tests.gld",
+      "file": "selfhost/core/project_bits.gld",
       "group": "gld",
-      "line": 418,
+      "line": 879,
       "name": "model"
     },
     {
@@ -1231,7 +1330,7 @@
       "family": "table",
       "file": "selfhost/driver/project_bundle.gld",
       "group": "gld",
-      "line": 15,
+      "line": 13,
       "name": "scratch"
     },
     {
@@ -1285,7 +1384,7 @@
       "family": "table",
       "file": "selfhost/driver/project_bundle_diagnostic.gld",
       "group": "gld",
-      "line": 32,
+      "line": 30,
       "name": "scratch"
     },
     {
@@ -1321,17 +1420,8 @@
       "family": "table",
       "file": "selfhost/driver/project_loader.gld",
       "group": "gld",
-      "line": 17,
+      "line": 16,
       "name": "metadata"
-    },
-    {
-      "capacity": 80,
-      "code": "let mut nodes: [int; 80] = [0; 80]",
-      "family": "table",
-      "file": "selfhost/driver/project_loader.gld",
-      "group": "gld",
-      "line": 295,
-      "name": "nodes"
     },
     {
       "capacity": 24,
@@ -3310,7 +3400,7 @@
       "family": "table",
       "file": "tests/project_diagnostic_runtime_tests.rs",
       "group": "rust",
-      "line": 52,
+      "line": 50,
       "name": "scratch"
     },
     {
@@ -3409,7 +3499,7 @@
       "family": "table",
       "file": "tests/project_loader_runtime_tests.rs",
       "group": "rust",
-      "line": 118,
+      "line": 116,
       "name": "scratch"
     },
     {
@@ -3463,7 +3553,7 @@
       "family": "table",
       "file": "tests/project_source_map_tests.rs",
       "group": "rust",
-      "line": 32,
+      "line": 30,
       "name": "scratch"
     },
     {
@@ -3472,7 +3562,7 @@
       "family": "table",
       "file": "tests/project_source_map_tests.rs",
       "group": "rust",
-      "line": 84,
+      "line": 82,
       "name": "nodes"
     },
     {
@@ -4641,9 +4731,9 @@
     22,
     24,
     26,
+    27,
     28,
     29,
-    30,
-    31
+    30
   ]
 }

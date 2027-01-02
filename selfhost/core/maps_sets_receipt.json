@@ -1,0 +1,137 @@
+{
+  "zone": "A1d/A2",
+  "base": "aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac",
+  "main_base": "8e55268862f20a7cbe525a067dd48c1ab5510ef4",
+  "verified_tree": "aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac",
+  "implementation": "selfhost/core/maps_sets.gld",
+  "storage": "caller-owned byte slice for keys and caller-owned int slice for metadata and word values; no Vec",
+  "complexity": {
+    "ordinary_operations": "constant-time header and slot-zero anchor checks plus linear probing over the declared record capacity; worst-case O(capacity), with no whole-table pairwise scan",
+    "explicit_validation_and_growth": "whole-container shape, hash, range, and duplicate checks; pairwise overlap/duplicate checks can be O(capacity^2 * key_length)",
+    "high_water": "state[4] is one past the highest nonzero-status record; declared capacity is (state_cap - 7) / 5"
+  },
+  "golda_suite": {
+    "command": "target/debug/golda test -O0 selfhost/core/maps_sets.gld",
+    "tests": 32,
+    "result": "32 passed; 0 failed at O0, O1, O2, and O3",
+    "tiers_checked": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "stress": "deterministic map growth/tombstone/reinsert/self-check harness passed at O0, O1, O2, and O3 on verified tree aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac"
+  },
+  "rust_suite": {
+    "command": "cargo test --test maps_sets_core_tests",
+    "result": "2 passed; 0 failed on verified tree aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac",
+    "includes": "nominal-handle E0100 and the native Golda suite at every optimization tier"
+  },
+  "interner_suite": {
+    "command": "cargo test --test interner_core_tests",
+    "result": "3 passed; 0 failed on verified tree aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac"
+  },
+  "partition_check": "170 direct tests, exactly one chunk each on verified tree aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac",
+  "differential_benchmark": {
+    "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-resync-main922-bench1.json",
+    "measurement_tree": "be98faaf3572b781eafba7ec044aec3bdad3a472",
+    "measurement_label": "be98faaf",
+    "lookups_per_mode": 4000,
+    "sizes": [
+      250,
+      500,
+      1000,
+      2000,
+      4000
+    ],
+    "insert_total_ms": [
+      0.258118,
+      0.604889,
+      1.346631,
+      2.852243,
+      5.367018
+    ],
+    "insert_us_per_op": [
+      1.032472,
+      1.209778,
+      1.346631,
+      1.426122,
+      1.341755
+    ],
+    "present_us_per_op": [
+      0.930355,
+      0.90938,
+      1.285416,
+      1.236568,
+      1.525714
+    ],
+    "absent_us_per_op": [
+      13.857707,
+      27.464595,
+      46.04087,
+      85.845052,
+      225.3749
+    ],
+    "insert_total_doubling_ratios": [
+      2.343459,
+      2.226245,
+      2.118058,
+      1.881683
+    ],
+    "insert_per_op_doubling_ratios": [
+      1.17173,
+      1.113122,
+      1.059029,
+      0.940842
+    ],
+    "present_doubling_ratios": [
+      0.977454,
+      1.413508,
+      0.961999,
+      1.233829
+    ],
+    "absent_doubling_ratios": [
+      1.9819,
+      1.676372,
+      1.86454,
+      2.625369
+    ],
+    "result": "three sequential uncontended runs on measurement tree be98faaf3572b781eafba7ec044aec3bdad3a472; primary run shown; one insert_total_ms doubling ratio (4.077692x, run 3 at n=2000) exceeded 4x, all other observed doubling ratios were below 4x; timings differ from ba84363 and show run-to-run variance; retained for verified tree aba68e79c96c6cb5c23bba7c2df577fe6fb3a2ac because the implementation, Rust test, and benchmark files have an empty diff against ba84363",
+    "run_count": 3,
+    "run_artifacts": [
+      "/tmp/maps-resync-main922-bench1.json",
+      "/tmp/maps-resync-main922-bench2.json",
+      "/tmp/maps-resync-main922-bench3.json"
+    ],
+    "observed_max_doubling_ratios": {
+      "insert_total_ms": 4.077692,
+      "insert_us_per_op": 2.038846,
+      "present_us_per_op": 1.419151,
+      "absent_us_per_op": 2.625369
+    },
+    "primary_run": 1,
+    "primary_run_selection": "first of three sequential uncontended runs; not selected for the best timings",
+    "observed_over_4x": [
+      {
+        "run": 3,
+        "n": 2000,
+        "metric": "insert_total_ms",
+        "ratio": 4.077692
+      }
+    ]
+  },
+  "nominal_handle_compile_fail": "E0100 (a SetHandle parameter rejects a MapHandle)",
+  "required_cases": [
+    "map overwrite, get, contains, remove, and absent remove",
+    "set empty and binary keys, idempotent duplicates, get, contains, and remove",
+    "stale entry and root handles after overwrite, remove, and explicit growth",
+    "foreign owner and malformed state fail closed without mutation",
+    "transactional byte-storage and metadata exhaustion",
+    "deterministic hash collisions with full-key comparison and independent remove/reinsert",
+    "sparse high-water records, tombstone-versus-empty probe ordering, and capacity-changing in-place rehash",
+    "explicit map and set growth over larger caller-owned slices",
+    "metadata reinitialization, stale-root invalidation, zero-capacity empty keys, and checked revision overflow"
+  ],
+  "todo_merge": "Convergence with Agent 6 Vec/builder/arenas storage foundation is a separate slice after #284; no convergence is included in this resync.",
+  "known_limitation": "No borrowed views are exposed: set_get returns a revisioned SetHandle. Ordinary handle-mediated accesses validate owner, revision, header, slot-zero anchor, and touched records; container_self_check provides explicit whole-container validation. The caller must supply larger slices over the same backing arrays for explicit growth; slice capacity checks do not prove pointer identity."
+}
