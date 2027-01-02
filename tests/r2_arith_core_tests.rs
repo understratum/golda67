@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! R2 / A2 pins for selfhost/core/arith.gld (checked i64 receipts).
 //! Native O0/O2 must match the pinned table for every receipt.
-//! reference_eval and oracle_vm return Unsupported for struct-returning
-//! receipts (measured; re-measured after A4 #285: still Unsupported --
-//! the struct-return gap, independent of the intrinsics); the raw int
+//! reference_eval and oracle_vm evaluate struct-returning receipts
+//! exactly since the struct-return slice (SRET backing materialization);
+//! the raw int
 //! kernels raw_k must match the receipt value: bare `/`/`%` for div/mod
 //! ok cases with divisor not 0 or -1, and @wrap_add/@wrap_sub/@wrap_mul
 //! (black-box operands, so the engines evaluate the runtime StdCall
@@ -14,7 +14,7 @@
 use golda::ast::{OptTier, TargetOs};
 use golda::cpu::CpuFeatures;
 use golda::oracle_vm::{PreparedProgram, Scratch};
-use golda::reference_eval::{evaluate, EvalError, Value};
+use golda::reference_eval::{evaluate, Value};
 
 const CORE: &str = include_str!("../selfhost/core/arith.gld");
 const MIN: &str = "-9223372036854775807 - 1";
@@ -48,6 +48,10 @@ const CASES: &[(&str, &str, &str, bool, i64)] = &[
     ("mul", "-3", "4", true, -12),
     ("mul", "4294967296", "4294967296", false, 0),
 ];
+
+fn lit_val(s: &str) -> i64 {
+    if s == MIN { i64::MIN } else { s.parse().expect("case literal") }
+}
 
 // Indices of cases that also get a raw int kernel (div/mod ok with divisor
 // not 0 or -1; add/sub/mul ok, where the raw intrinsic equals the receipt).
@@ -169,18 +173,25 @@ fn run_engines() {
     let raw = raw_cases();
     for (k, (op, a, b, ok, value)) in CASES.iter().enumerate() {
         let label = format!("{op}({a}, {b})");
-        // Receipts return a struct; reference_eval and oracle_vm do not support
-        // struct-returning functions (measured on adaf75f, even without @black_box;
-        // re-measured after A4 #285: still Unsupported in both engines for every
-        // op -- struct-return, not the intrinsics, whose engine support landed
-        // in #285 and is pinned via the raw kernels below).
-        // Pinned as Unsupported; the gap is tracked in docs/GOLDA_R2_ARITHMETIC.md.
-        for name in [format!("ok_{k}"), format!("val_{k}")] {
+        // Struct-return slice: receipt entries are exact on
+        // reference_eval / oracle_vm (SRET field materialization).
+        // ok_k reads the ok field; val_k reads the value field, whose
+        // arith.gld contract is the @wrap_* result for add/sub/mul
+        // (also on overflow) and 0 on div/mod failure. Expectations are
+        // the CASES table plus that wrapping semantics.
+        let want_ok = Value::Bool(*ok);
+        let want_val = Value::Int(match *op {
+            "add" => lit_val(a).wrapping_add(lit_val(b)),
+            "sub" => lit_val(a).wrapping_sub(lit_val(b)),
+            "mul" => lit_val(a).wrapping_mul(lit_val(b)),
+            _ => if *ok { *value } else { 0 },
+        });
+        for (name, want) in [(format!("ok_{k}"), want_ok), (format!("val_{k}"), want_val)] {
             let mut fuel = 2_000_000usize;
-            assert_eq!(evaluate(&compiled, &name, &[], &mut fuel), Err(EvalError::Unsupported), "reference_eval {name} {label}");
+            assert_eq!(evaluate(&compiled, &name, &[], &mut fuel), Ok(want.clone()), "reference_eval {name} {label}");
             let mut fuel2 = 2_000_000usize;
             let mut scratch = Scratch::default();
-            assert_eq!(vm.execute(&name, &[], &mut fuel2, &mut scratch), Err(EvalError::Unsupported), "oracle_vm {name} {label}");
+            assert_eq!(vm.execute(&name, &[], &mut fuel2, &mut scratch), Ok(want), "oracle_vm {name} {label}");
         }
         // Raw int kernels must match the receipt value (spec pins).
         if raw.contains(&k) {

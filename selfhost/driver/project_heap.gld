@@ -66,15 +66,53 @@ fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: 
         free_buf(paths_owner)
         return allocation_status[0]
     }
+    // Colour is one bit per node in two dense bitmaps (§4.2 note 2): these two lanes together
+    // cost ceil(node_capacity / 64) words against the node_capacity words the record field costs
+    // today. They are the last owners allocated, so every earlier rollback path stays as it was.
+    let colour_words = project_bits_words_for(node_capacity)
+    if colour_words <= 0 {
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let grey_owner = owned_try_alloc(colour_words, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(grey_owner)
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let black_owner = owned_try_alloc(colour_words, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(black_owner)
+        free_buf(grey_owner)
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
     let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
     let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
     let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
     let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
     let order: &mut [int] = buf_slice(order_owner, node_capacity)
     let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
+    let grey: &mut [int] = buf_slice(grey_owner, colour_words)
+    let black: &mut [int] = buf_slice(black_owner, colour_words)
     let mut state: [int; 4] = [0; 4]
     let mut code = 0
-    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, scratch) {
+    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, grey, black, scratch) {
         Err(error) => { code = error },
         Ok(loaded) => {
             code = project_heap_emit(fd, paths, sources, nodes, order.slice(0, loaded))
@@ -84,6 +122,8 @@ fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: 
     // Reify the finite Linux errno domain as fresh integer constants before
     // retiring owners. Never return or retain the borrowed payload itself.
     let status = project_budget_status(code)
+    free_buf(black_owner)
+    free_buf(grey_owner)
     free_buf(scratch_owner)
     free_buf(order_owner)
     free_buf(stack_owner)

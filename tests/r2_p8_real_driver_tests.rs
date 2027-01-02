@@ -14,12 +14,17 @@
 //! - reference_eval / oracle_vm / vm-replay: NOT runnable for the
 //!   storage/interner containers -- measured Err(Unsupported) at
 //!   the first core forms (OwnedBuf lifecycle StdCalls, &mut-slice
-//!   parameters, struct values). Pinned as factual Unsupported;
-//!   the bisect drivers name the first unsupported forms.
-//! - arith receipts return structs: direct engine entry is
-//!   Unsupported (struct-return gap, measured in Phase A); the
-//!   scalar @wrap_* kernels are spec in both engines (Phase A /
-//!   A2 flipped pins) and re-anchored here once.
+//!   parameters). Pinned as factual Unsupported; the bisect
+//!   drivers name the first unsupported forms. Struct VALUES
+//!   themselves are supported since the struct-return slice
+//!   (literal+field and arith receipts exact below; the containers
+//!   still block earlier, at the OwnedBuf lifecycle forms).
+//! - arith receipts return structs: direct engine entry is exact
+//!   since the struct-return slice (SRET materialization; full
+//!   grid pins in tests/r2_arith_u64_tests.rs
+//!   engine_receipt_pins); the scalar @wrap_* kernels are spec in
+//!   both engines (Phase A / A2 flipped pins) and re-anchored here
+//!   once.
 
 #[path = "support/r2_p8_model.rs"]
 mod model;
@@ -1096,7 +1101,7 @@ fn model_crosscheck_vector_rows() {
 /// checked/wrapping expectations (model verdict classes for
 /// add/sub/mul/div/mod overflow: ok=false exactly on checked_*
 /// failure -- C8/C10 agree). Engine legs for receipts are pinned
-/// in engine_legs_not_runnable_struct_return below.
+/// in engine_legs_not_runnable_measured below.
 #[test]
 fn arith_receipts_native_trace() {
     const MINV: i64 = i64::MIN;
@@ -1312,10 +1317,6 @@ fn main() -> int {
             "&mut slice param",
             "fn bump(s: &mut [int]) -> int {\n    s[0] = s[0] + 1\n    return s[0]\n}\nfn main() -> int {\n    let mut state: [int; 8] = [0; 8]\n    return bump(&mut state)\n}\n",
         ),
-        (
-            "struct literal+field",
-            "struct H { owner: int, revision: int, index: int }\nfn main() -> int {\n    let h = H::{ owner: 5, revision: 6, index: 7 }\n    return h.owner * 100 + h.revision * 10 + h.index\n}\n",
-        ),
     ];
     for (label, src) in forms {
         let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("form compile");
@@ -1332,9 +1333,25 @@ fn main() -> int {
         assert_eq!(vv, Err(EvalError::Unsupported), "vm form {label}");
     }
 
-    // Arith: direct struct-receipt entry is Unsupported in both
-    // engines (struct-return gap, Phase A measurement); the scalar
-    // @wrap kernel is spec in both (anchor re-pin).
+    // Struct literal+field: exact since the struct-return slice
+    // (SretBorrow/SretStore/StructLit/FieldLoad support in both engines;
+    // replay covered by the same ops + Ty::Struct/Sret tags).
+    {
+        let src = "struct H { owner: int, revision: int, index: int }\nfn main() -> int {\n    let h = H::{ owner: 5, revision: 6, index: 7 }\n    return h.owner * 100 + h.revision * 10 + h.index\n}\n";
+        let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("form compile");
+        let mut fuel = 4_000_000usize;
+        assert_eq!(evaluate(&p, "main", &[], &mut fuel), Ok(Value::Int(567)), "reference form struct literal+field");
+        let vm = PreparedProgram::new(&p).expect("prepare form");
+        let mut f2 = 4_000_000usize;
+        assert_eq!(vm.execute("main", &[], &mut f2, &mut Scratch::default()), Ok(Value::Int(567)), "vm form struct literal+field");
+        let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay form");
+        let mut f3 = 4_000_000usize;
+        assert_eq!(replay_vm.execute("main", &[], &mut f3, &mut Scratch::default()), Ok(Value::Int(567)), "replay form struct literal+field");
+    }
+
+    // Arith: direct struct-receipt entry is exact in both engines since
+    // the struct-return slice (chk_add(2, 3) -> ok=true, value=5); the
+    // scalar @wrap kernel remains spec in both (anchor re-pin).
     let arith = flat_src(
         r#"
 fn main() -> int {
@@ -1346,8 +1363,8 @@ fn main() -> int {
         &["arith.gld"],
     );
     let (r, v, _) = engine_main_outcomes(&arith);
-    assert_eq!(r, "Err(Unsupported)", "reference chk_add struct receipt");
-    assert_eq!(v, "Err(Unsupported)", "vm chk_add struct receipt");
+    assert_eq!(r, "Ok(Int(5))", "reference chk_add struct receipt");
+    assert_eq!(v, "Ok(Int(5))", "vm chk_add struct receipt");
 
     let kernel_src = "fn f() -> int {\n    let a: int = @black_box(9223372036854775807)\n    let b: int = @black_box(1)\n    return @wrap_add(a, b)\n}\nfn main() -> int { return f() }\n";
     let p = golda::compile_to_sir_with_tier(kernel_src, OptTier::O0).expect("kernel compile");
