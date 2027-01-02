@@ -5926,3 +5926,35 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пины с причинами, без фабрикации
   семантики. Контейнерные ноги после
   этого перемерить по факту.
+- 2027-01-02: #307 (A7 этап 4) проверен
+  coordinator: head 83c50fb, API checks
+  23/23; дифф vs merge-base fbe4531 -
+  ровно 4 файла (workflow контура,
+  бейзлайн, r2_scale_gen/contour), src/
+  не тронут; фикс 83c50fb - чистый вынос
+  selfcheck_fan из main() (эмиссия не
+  тронута, числа M1/M2/M3 стоят).
+  Merge-tree vs актуальный main 95a7aa5
+  ЧИСТ; на merged tree inventory current
+  (510: mask 63/table 358/budget 89,
+  fp b5a9112775ef7662), partition 170,
+  gen --check/--selfcheck зелёны -
+  лично. НО §2 бейзлайна описывает
+  дерево fbe4531 (509, fp cffe5fc0):
+  main ушёл (#304/#297/#306, нетто +1
+  table). A7 выдан resync: merge-only
+  95a7aa5 + §2 на merged дереве (новая
+  строка истории по row-diff генератора:
+  нетто-строка nodes [int;80] в
+  project_loader.gld #297, остальное -
+  сдвиги/перенос project_bits->tests;
+  §2.1 счёт сдвигов и списки merge'ей;
+  сноска про fp на «текущем head»),
+  §4.7 не трогать. После resync -
+  мерж coordinator, затем этап 5.
+  M3 A7 НЕ противоречит кейсу A3:
+  минимальная owner-проба бьётся о
+  memory-place (127) раньше owner-fact
+  (128); у A3 полный цикл бьётся именно
+  о owner-fact - формы разные, обе
+  зарегистрированы.
