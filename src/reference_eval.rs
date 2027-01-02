@@ -75,9 +75,9 @@ pub struct HeapState { entries:Vec<HeapEntry>, total_words:usize }
 pub enum HeapKind { Reserved, Buffer, Dma }
 
 #[derive(Debug,Clone,PartialEq,Eq)]
-struct HeapEntry { words:Vec<Value>, kind:HeapKind, live:bool }
+struct HeapEntry { words:Vec<Value>, kind:HeapKind, live:bool, sret:Option<String> }
 
-const fn reserved_entry() -> HeapEntry { HeapEntry { words:Vec::new(), kind:HeapKind::Reserved, live:true } }
+const fn reserved_entry() -> HeapEntry { HeapEntry { words:Vec::new(), kind:HeapKind::Reserved, live:true, sret:None } }
 
 impl Default for HeapState {
     fn default() -> Self { Self { entries:Vec::new(), total_words:0 } }
@@ -101,7 +101,7 @@ impl HeapState {
         // explicit ResourceLimit).
         self.total_words=self.total_words.checked_add(words).filter(|&t|t<=1_048_576).ok_or(EvalError::ResourceLimit)?;
         let ordinal = self.entries.len() as u64;
-        self.entries.push(HeapEntry { words:vec![Value::Int(0); words], kind, live:true });
+        self.entries.push(HeapEntry { words:vec![Value::Int(0); words], kind, live:true, sret:None });
         Ok(ordinal)
     }
     fn entry(&self, buffer:u64) -> Result<&HeapEntry,EvalError> {
@@ -115,6 +115,39 @@ impl HeapState {
         if e.kind != kind { return Err(EvalError::Type); }
         e.live = false;
         Ok(())
+    }
+    /// SRET backing allocation (struct-return ABI): a zero-word buffer
+    /// marked as an unbound sret entry (sentinel name ""). The callee
+    /// entry binding (evaluate_at_depth) binds the nominal struct name;
+    /// SretStore writes fields; the caller Call arm takes the words out
+    /// (sret_take) and materializes them into the backing slot as an
+    /// Array. Ordinal parity with oracle_vm is preserved: allocation
+    /// happens at the same execution point in both engines.
+    pub fn sret_alloc(&mut self) -> Result<u64,EvalError> {
+        let id=self.alloc(0,HeapKind::Buffer)?;
+        if let Some(e)=self.entries.get_mut(id as usize) { e.sret=Some(String::new()); }
+        Ok(id)
+    }
+    pub fn sret_bind(&mut self, id:u64, name:&str) -> Result<(),EvalError> {
+        let e=self.entry_mut(id)?;
+        match &e.sret { Some(n) if n.is_empty()=>{ e.sret=Some(name.to_string()); Ok(()) }, _=>Err(EvalError::Type) }
+    }
+    pub fn sret_name(&self, id:u64) -> Result<String,EvalError> {
+        let e=self.entry(id)?;
+        match &e.sret { Some(n) if !n.is_empty()=>Ok(n.clone()), _=>Err(EvalError::Type) }
+    }
+    pub fn sret_store(&mut self, id:u64, field:usize, value:Value) -> Result<(),EvalError> {
+        let e=self.entry_mut(id)?;
+        if !matches!(&e.sret, Some(n) if !n.is_empty()) { return Err(EvalError::Type); }
+        if field>=e.words.len() { e.words.resize(field+1,Value::Void); }
+        e.words[field]=value;
+        Ok(())
+    }
+    pub fn sret_take(&mut self, id:u64) -> Result<Vec<Value>,EvalError> {
+        let e=self.entry_mut(id)?;
+        if e.sret.is_none() { return Err(EvalError::Type); }
+        e.live=false;
+        Ok(std::mem::take(&mut e.words))
     }
     pub fn word_len(&self, buffer:u64) -> Result<usize,EvalError> { Ok(self.entry(buffer)?.words.len()) }
     pub fn write_word(&mut self, buffer:u64, index:i64, word:i64) -> Result<Option<Value>,EvalError> {
@@ -255,22 +288,34 @@ fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,
     heap.reserve(f.locals.len());
     let mut env=vec![None;f.locals.len()];
     for ((_,ty,s),v) in f.params.iter().zip(args) {
-        value_type(v,ty)?;
+        value_type(v,ty,p)?;
+        if let Type::Sret(name)=ty {
+            let Value::Heap(id)=v else { return Err(EvalError::Type) };
+            heap.sret_bind(*id,name)?;
+        }
         write(&mut env,*s,v.clone())?;
     }
     match statements(&f.body,&mut env,p,fuel,depth,obs,heap)? {
-        Flow::Return(v)=> { value_type(&v,&f.ret_ty)?; Ok(v) },
+        Flow::Return(v)=> { value_type(&v,&f.ret_ty,p)?; Ok(v) },
         _=>Err(EvalError::Unsupported)
     }
 }
-fn value_type(v:&Value,t:&Type)->Result<(),EvalError> {
+fn value_type(v:&Value,t:&Type,p:&CompiledProgram)->Result<(),EvalError> {
     match (v,t) {
         (Value::Int(_),Type::Int(_))|(Value::Int(_),Type::BitInt{bits:1..=64,..})|(Value::Bool(_),Type::Bool)|(Value::FloatBits(_),Type::Float(_))|(Value::Void,Type::Void)=>Ok(()),
         (Value::Array(elems),Type::Array(elem,len))=>{
             if elems.len()!=*len { return Err(EvalError::Type); }
-            for el in elems { value_type(el,elem)?; }
+            for el in elems { value_type(el,elem,p)?; }
             Ok(())
         },
+        (Value::Array(elems),Type::Struct(name))=>{
+            let def=p.structs.iter().find(|d|&d.name==name).ok_or(EvalError::Unsupported)?;
+            if elems.len()!=def.fields.len() { return Err(EvalError::Type); }
+            for (el,(_,fty)) in elems.iter().zip(def.fields.iter()) { value_type(el,fty,p)?; }
+            Ok(())
+        },
+        (Value::Heap(_),Type::Sret(_))=>Ok(()),
+        (_,Type::Struct(_)|Type::Sret(_))=>Err(EvalError::Type),
         (Value::Heap(_),Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight)|(Value::Slice{..},Type::Slice{..})=>Ok(()),
         (_,Type::Int(_)|Type::BitInt{bits:1..=64,..}|Type::Bool|Type::Float(_)|Type::Void|Type::Array(..))=>Err(EvalError::Type),
         _=>Err(EvalError::Unsupported),
@@ -333,6 +378,25 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
             // indices are silent no-ops; BufRead yields its fallback,
             // evaluated lazily only when out of range.
             match func {
+                SretBorrow=>{
+                    if args.len()!=1{return Err(EvalError::Arity);}
+                    // The backing slot may be uninitialized; allocate only.
+                    // The caller Call arm materializes the written fields
+                    // into the backing slot after the callee returns.
+                    Value::Heap(heap.sret_alloc()?)
+                },
+                SretStore{field}=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    let handle=expression(&args[0],env,p,fuel,depth,obs,heap)?;
+                    let value=expression(&args[1],env,p,fuel,depth,obs,heap)?;
+                    let Value::Heap(id)=handle else { return Err(EvalError::Type) };
+                    let name=heap.sret_name(id)?;
+                    let def=p.structs.iter().find(|d|d.name==name).ok_or(EvalError::Unsupported)?;
+                    let fty=&def.fields.get(*field).ok_or(EvalError::Bounds)?.1;
+                    value_type(&value,fty,p)?;
+                    heap.sret_store(id,*field,value)?;
+                    Value::Void
+                },
                 AllocBuf|DmaAlloc=>{
                     if args.len()!=1{return Err(EvalError::Arity);}
                     let n=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
@@ -491,6 +555,14 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
         },
         Select { cond,then_val,else_val }=>if boolean(expression(cond,env,p,fuel,depth,obs,heap)?)? { expression(then_val,env,p,fuel,depth,obs,heap)? } else { expression(else_val,env,p,fuel,depth,obs,heap)? },
         Call { func_name,args }=> {
+            // SRET: direct SretBorrow(Var(slot)) args denote caller
+            // backing slots; after a successful return, materialize the
+            // callee-written fields into those slots as Arrays (the
+            // StructLit/FieldLoad copy pattern reads them from there).
+            let sret_slots: Vec<Option<usize>> = args.iter().map(|a| match a {
+                SirExpr::StdCall{func,args} if matches!(func,crate::stdlib::StdFn::SretBorrow) && args.len()==1 => match &args[0] { SirExpr::Var(slot)=>Some(*slot), _=>None },
+                _=>None,
+            }).collect();
             let av=args.iter().map(|a| expression(a,env,p,fuel,depth,obs,heap)).collect::<Result<Vec<_>,_>>()?;
             // D2 (Agent-4): callee body base = Call node depth-1
             // (was +1, then +0): a call level must count exactly
@@ -499,8 +571,21 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
             // land on the verifier numbers (255 ok / 256 RL)
             // while true call chains still accumulate +1/level
             // (statements() owns the +1 per frame).
-            evaluate_at_depth(p,func_name,&av,fuel,depth-1,obs,heap)?
+            let ret=evaluate_at_depth(p,func_name,&av,fuel,depth-1,obs,heap)?;
+            for (slot_opt,arg_val) in sret_slots.iter().zip(av.iter()) {
+                if let Some(slot)=slot_opt {
+                    let Value::Heap(id)=arg_val else { return Err(EvalError::Type) };
+                    let words=heap.sret_take(*id)?;
+                    write(env,*slot,Value::Array(words))?;
+                }
+            }
+            ret
         }
+        StructLit { fields,.. }=>{
+            let mut out=Vec::with_capacity(fields.len());
+            for f in fields { out.push(expression(f,env,p,fuel,depth,obs,heap)?); }
+            Value::Array(out)
+        },
         ArrayLit { elems,.. }=>{
             let mut out=Vec::with_capacity(elems.len());
             for el in elems { out.push(expression(el,env,p,fuel,depth,obs,heap)?); }
