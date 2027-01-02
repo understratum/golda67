@@ -1,6 +1,6 @@
 # R2 limits inventory (B0 core, generated)
 
-schema: `golda.r2.limits-inventory.v1`  fingerprint: `acbf1e01137d79e0`  rows: mask 63 / table 342 / budget 89
+schema: `golda.r2.limits-inventory.v1`  fingerprint: `3767f7b01fadeb05`  rows: mask 63 / table 346 / budget 89
 
 
 Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are fixed-width word sites (`1u128 << i`, `u64::MAX << i`, index shifts) recorded with the word width = the object domain and whether a bound was found within 3 lines; table rows are fixed-size arrays and usize consts = object capacity; budget rows are diagnostics whose text contains budget/limit + exceeded, recorded with every numeric guard on the site or the line above. Numbers are capacities and widths, not measurements of runtime cost. The runtime side is the contour harness selfhost/tools/r2_scale_contour.py (CI job r2-scale-contour), which turns these capacities into observed outcomes on the 127/1k/16k/64k ladder from selfhost/tools/r2_scale_gen.py; the gate of record for unproven fixed-width indices is selfhost/tools/r2_wrap_gates.py with selfhost/r2/wrap-gates.json.
@@ -9,10 +9,10 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 ## Headline
 
 - fixed mask word domains: **8, 32, 64, 128** (objects/bytes addressable per word); widest object domain **128**
-- by tree zone (`b0` = src/ + runtime/ + selfhost/, `tests` = tests/ fixtures): mask 59 b0 + 4 tests; table 137 b0 + 205 tests; budget 85 b0 + 4 tests
+- by tree zone (`b0` = src/ + runtime/ + selfhost/, `tests` = tests/ fixtures): mask 59 b0 + 4 tests; table 140 b0 + 206 tests; budget 85 b0 + 4 tests
 - mask sites 63, of which **38** have no bound within 3 lines (the ±6-line window used by `r2_wrap_gates.py` is the gate of record)
-- fixed capacity histogram (capacity: sites): 16: 63, 144: 32, 4096: 30, 64: 27, 32: 23, 512: 15, 256: 15, 128: 10
-- **63** fixed-size collections of 16 elements = 32 in b0 sources + 31 in tests/ fixtures (the R1-GROW row: `ArrayList.items: [int; 16]` and friends; only the b0 half is a claim about shipped limits)
+- fixed capacity histogram (capacity: sites): 16: 64, 144: 32, 4096: 30, 64: 28, 32: 23, 512: 16, 256: 15, 128: 10
+- **64** fixed-size collections of 16 elements = 32 in b0 sources + 32 in tests/ fixtures (the R1-GROW row: `ArrayList.items: [int; 16]` and friends; only the b0 half is a claim about shipped limits)
 - named budget diagnostics (24 shown of 89): SIMD origin-transfer budget exceeded; aggregate field fact budget exceeded; aggregate field snapshot budget exceeded; aggregate snapshot memory budget exceeded; allocation payload-state budget exceeded; borrow-state memory budget exceeded; combined borrow/byte-state memory budget exceeded; compile-time resource budget exceeded; dynamic interprocedural heap-state budget exceeded; effect summary work limit exceeded; fresh allocation object budget exceeded; graph construction budget exceeded
 
 
@@ -113,6 +113,9 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `selfhost/core/interner.gld` | 480 | `input` | 300 |
 | `selfhost/core/native_tests.gld` | 214 | `expected` | 257 |
 | `selfhost/core/native_tests.gld` | 243 | `expected` | 65 |
+| `selfhost/core/project_bits.gld` | 720 | `colour` | 512 |
+| `selfhost/core/project_bits.gld` | 800 | `flags` | 200 |
+| `selfhost/core/project_bits.gld` | 879 | `model` | 64 |
 | `selfhost/driver/artifact_copy.gld` | 10 | `storage` | 8192 |
 | `selfhost/driver/project_binding.gld` | 137 | `record` | 144 |
 | `selfhost/driver/project_binding.gld` | 201 | `raw` | 96 |
@@ -374,6 +377,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `tests/project_source_map_tests.rs` | 30 | `scratch` | 4096 |
 | `tests/project_source_map_tests.rs` | 82 | `nodes` | 16 |
 | `tests/r2_arith_u64_tests.rs` | 15 | `GRID` | 16 |
+| `tests/r2_p8_real_driver_tests.rs` | 347 | `state` | 16 |
 | `tests/random_io_runtime_tests.rs` | 13 | `bytes` | 144 |
 | `tests/random_io_runtime_tests.rs` | 161 | `bytes` | 160 |
 | `tests/random_io_runtime_tests.rs` | 174 | `other` | 144 |
