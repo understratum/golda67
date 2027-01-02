@@ -5375,3 +5375,18 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   A2 выдан resync на 988c69b + undraft;
   мерж после зелёного CI (порядок с #295 -
   любой, второй resync'ится).
+- 2027-01-02: #295 (A6 slice 5+6) СМЕРЖЕН
+  coordinator: merge e8f45ba, head
+  83fc3b1 CI 23/23, merge-tree чист,
+  инвентарь --check на merged tree
+  current (fp d4c61c501cc5839a; regen
+  выполнен A6 отдельным коммитом).
+  Interner Id-ABA ЗАКРЫТ реализацией:
+  lifetime-epoch в Id + metadata 17 слов;
+  B2A -116 на всех тирах; остаток C5
+  (forgeability публичных полей) -
+  отдельный класс, не ABA. Follow-up:
+  A4 флипает C1 в P8-контуре после своего
+  движкового среза. A6 выдан срез 7:
+  seeded random differential для
+  интернера (нога X-1 на реальном core).
