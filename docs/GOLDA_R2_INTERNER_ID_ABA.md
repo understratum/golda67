@@ -111,6 +111,11 @@ not yet inserted an entry. The latter order was also probed: B1 retains
 `-22`, while B2A after a fresh index-0 entry returns `-116` and view length
 `-1`. The coordinator should choose and pin this error-precedence rule.
 
+The epoch probe addresses stale IDs minted by the API; it does not make public
+struct fields unforgeable. A caller can forge an Id with the current owner,
+epoch, and index, just as #290 pins forged correct-revision `StringHandle`
+acceptance. No adversarial capability or formal-proof claim is made.
+
 ### Migration cost if implemented later
 
 - `selfhost/core/interner.gld`: public `Id`, fallback and two Id construction
