@@ -234,7 +234,11 @@
     "binary view reads and multi-byte record lengths/packed boundaries",
     "stale-epoch rejection and epoch-aware Id equality",
     "checked revision, epoch, and reserve overflow",
-    "allocation refusal with a freeable returned owner"
+    "allocation refusal with a freeable returned owner",
+    "fixed-seed Rust differential for duplicate/new/binary/empty interning",
+    "fresh and stale ID/handle resolution across mutation and same-owner free/reinit",
+    "LIVE reinit refusal and forged current/foreign owner/epoch IDs",
+    "O0-O3 native comparison of error codes, lengths, and view_byte bytes"
   ],
   "import_aware_check": {
     "commands": [
@@ -411,12 +415,13 @@
     "src/lib.rs": "86e41b9327b7e16007d304beac0b8b7ab9f4a79a4dc9eab2270da51d04dd98e3",
     "src/main.rs": "4e11911498e2bc835b7f6db5ba63347302d390c23f98818007ce2636cbe1da59",
     "tests/input_budget_tests.rs": "3c63b533937cb265ca7afdafd1383056087b487adf485c9a67678ca19a96a8ee",
-    "tests/interner_core_tests.rs": "c924d512d5bfb5c88bcc33952c404111dc8aa6892d46aa99be5c7cac93c30998",
+    "tests/interner_core_tests.rs": "a7873eb04f647a87df24a413216e4373baa6ecec416d57a076aa49e38e300a7d",
     "tests/r2_core_tests.rs": "b8126125fb53c20018e666915aa50c8a7e7b5bdaa8ee5ebee337f0cc0d797ff9",
     "tests/r2_arith_core_tests.rs": "0db2a93e102337258c282c8b5cfd54ae1796f570c21dcf944ed78d5e4a7e5029",
     "tests/project_driver_runtime_tests.rs": "e78a80cd0d49e298093e14063cdc70b562f0d9c5d20ad4cd7a224bda50b0e7c2",
     "docs/GOLDA_R2_INTERNER_ID_ABA.md": "2293d2aac21bdccca336e69fe2e7433b04588e8bf0d3d6cbbc69a6a5f196d161",
-    "tests/r2_p8_real_driver_tests.rs": "bb21a1b6a6f8667804e7e64c43c20c2be0b4efe6d69711bc0e84939fbb3a8b6a"
+    "tests/r2_p8_real_driver_tests.rs": "bb21a1b6a6f8667804e7e64c43c20c2be0b4efe6d69711bc0e84939fbb3a8b6a",
+    "tests/support/interner_seeded.rs": "98b07ffe38b7d5efe9e449e485c7a221850347761b22d1a0c1f9abe3bf48b509"
   },
   "branch_base": "b9ded7371d59cc5377b379e54ff287142b5d2308",
   "merged_origin_main": "988c69b711f1db2748adaa2aae7f8813f25ebbfb",
@@ -431,7 +436,99 @@
   },
   "evidence_scope": {
     "current_slice_6": "The interner/API/lifetime fields, golda_suite, slice_6_verification, and source_hashes describe the current post-merge slice-6 tree.",
-    "historical_sections": "base, delivery_merge, native_suite, foundation_extension, import_aware_check, library_import_aware_validation, rust_harness, native_build_checks, direct_native_runs, partition_check, and import_unit_tests retain prior-delivery evidence; they are not new slice-6 runs."
+    "historical_sections": "base, delivery_merge, native_suite, foundation_extension, import_aware_check, library_import_aware_validation, rust_harness, native_build_checks, direct_native_runs, partition_check, and import_unit_tests retain prior-delivery evidence; they are not new slice-6 runs.",
+    "current_slice_7": "slice_7_verification and the differential source hashes describe the current seeded Rust/native differential; older evidence sections remain historical."
   },
-  "previous_merged_origin_main": "f2548e6d05c04a6b44f003af6eb069c075eae349"
+  "previous_merged_origin_main": "f2548e6d05c04a6b44f003af6eb069c075eae349",
+  "slice_7_verification": {
+    "implementation": [
+      "tests/interner_core_tests.rs",
+      "tests/support/interner_seeded.rs"
+    ],
+    "model": "Rust append-only length-prefixed record model with byte deduplication and slice-6 owner, revision, lifetime-epoch, and lifecycle semantics",
+    "seed": "0x6a09e667f3bcc909",
+    "scenarios": 7,
+    "commands": [
+      "cargo test --offline --test interner_core_tests seeded_rust_model_matches_native_interner_at_every_tier -- --nocapture",
+      "python3 selfhost/tools/r2_limits_inventory.py --check",
+      "python3 tests/support/cargo_test_partition.py --check"
+    ],
+    "native_tiers": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "result": "7 directed/fixed-seed scenarios matched at every tier; 28 native traces passed; no model/core discrepancies",
+    "coverage": [
+      "duplicate, new, binary, and empty interning",
+      "fresh and stale resolve_id before and after same-owner free/reinit",
+      "StringHandle and StringView resolution before and after mutation",
+      "free/reinit, init on LIVE, and forged IDs with current/foreign owners and epochs",
+      "error codes, fallback/view lengths, and view_byte bytes at every step"
+    ],
+    "program_division": "Each generated operation is a separate Golda function; main threads one OwnedBuf and a scalar auxiliary array, avoiding E0901 without removing operations or changing expectations.",
+    "discrepancies": [],
+    "minimal_reproducers": [],
+    "inventory_changed": false,
+    "output_log": "/tmp/golda-slice7-verify/seeded-test.log",
+    "trace_report": "/tmp/golda-slice7-verify/seeded-report.txt",
+    "main_sync": {
+      "origin_main": "8e55268862f20a7cbe525a067dd48c1ab5510ef4",
+      "local_merge": "f7fff0163b0ed62fbb505d0612b6cc303870318a",
+      "merge_only": true
+    },
+    "checks": [
+      {
+        "name": "cargo test --offline --test interner_core_tests",
+        "result": "4 passed; 0 failed (includes the seeded O0-O3 differential)",
+        "output_log": "/tmp/golda-slice7-verify/cargo-interner.log"
+      },
+      {
+        "name": "cargo test --offline --test r2_p8_real_driver_tests",
+        "result": "5 passed; 0 failed",
+        "output_log": "/tmp/golda-slice7-verify/cargo-r2-p8.log"
+      },
+      {
+        "name": "cargo test --offline --test input_budget_tests",
+        "result": "7 passed; 0 failed",
+        "output_log": "/tmp/golda-slice7-verify/cargo-input-budget.log"
+      },
+      {
+        "name": "cargo build --offline --bin golda",
+        "result": "passed",
+        "output_log": "/tmp/golda-slice7-verify/cargo-build.log"
+      },
+      {
+        "name": "golda test -O0/-O1/-O2/-O3 --no-color selfhost/core/interner.gld",
+        "result": "11 passed; 0 failed at every tier",
+        "output_logs": [
+          "/tmp/golda-slice7-verify/test-O0.log",
+          "/tmp/golda-slice7-verify/test-O1.log",
+          "/tmp/golda-slice7-verify/test-O2.log",
+          "/tmp/golda-slice7-verify/test-O3.log"
+        ]
+      },
+      {
+        "name": "golda check -O0/-O1/-O2/-O3 --no-color selfhost/core/interner.gld",
+        "result": "OK at every tier",
+        "output_logs": [
+          "/tmp/golda-slice7-verify/check-O0.log",
+          "/tmp/golda-slice7-verify/check-O1.log",
+          "/tmp/golda-slice7-verify/check-O2.log",
+          "/tmp/golda-slice7-verify/check-O3.log"
+        ]
+      },
+      {
+        "name": "r2-scale-static-gates local generator/wrap/contour checks",
+        "result": "passed; limits inventory current",
+        "output_logs": [
+          "/tmp/golda-slice7-verify/scale-selfcheck.log",
+          "/tmp/golda-slice7-verify/wrap-selftest.log",
+          "/tmp/golda-slice7-verify/wrap-gate.log",
+          "/tmp/golda-slice7-verify/contour-selftest.log"
+        ]
+      }
+    ]
+  }
 }
