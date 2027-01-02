@@ -1,0 +1,40 @@
+name: r2-slice6-diag-temp
+
+# TEMPORARY diagnostic for PR #305 (not for merge). Removed by cleanup commit.
+on:
+  push:
+    branches:
+      - arena/6e94078a-golda67
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  diag:
+    name: diag-c2-rest-a
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run shard without fail-fast and summarize
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args="$(python3 tests/support/cargo_test_partition.py --args full-c2-rest-a)"
+          rc=0
+          cargo test --no-fail-fast $args > diag.txt 2>&1 || rc=$?
+          {
+            echo "sha=${GITHUB_SHA} rc=${rc}"
+            echo '```'
+            grep -E "^test .* FAILED$|Running tests/|test result: FAILED|error\[|^error" diag.txt | head -60
+            echo '```'
+            echo '```'
+            grep -A12 "^---- " diag.txt | head -c 9000
+            echo '```'
+          } > comment.md
+          gh pr comment 305 --body-file comment.md || true
+          exit 0
