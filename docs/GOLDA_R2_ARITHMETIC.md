@@ -98,9 +98,57 @@ Status: срез 1 (checked i64 div/mod + receipts). Остальное — см
 - Пины (`tests/r2_arith_u64_tests.rs`): native O0/O2 по сетке 16×16 (для `wide_add` —
   256 кортежей); reference_eval и oracle_vm — `Unsupported` с измеренной причиной.
 
+## Срез 3: деление u64 и signed wide-128 (PR #293)
+
+### Замер (probe, удалён cleanup-коммитом)
+Методика как в срезе 2: native O0/O2, reference_eval, oracle_vm, memory_oracle по сетке
+16×16 (делители включают 0, 1, 2^63, MAX). Эталон — Rust-спецификация.
+
+| форма | результат | класс |
+|---|---|---|
+| `u64` `a / b` (сырой) | E0101 «potential division by zero» (с guard `if b == 0` тоже) | отвергается фронтендом |
+| `u64` `a % b` (сырой) | E0101 «potential modulo by zero» (с guard тоже) | отвергается фронтендом |
+| `@div_trunc(a, b)` на u64 | native O0/O2: 169 exact, 87 расхождение (`(1, MAX)` → `MAX`, ожидалось `0`); memory_oracle то же; reference/oracle Unsupported | **расхождение: знаковое деление** |
+| `@int_cast(u64, @div_trunc(int a, int b))` | как выше: 169 exact, 87 расхождение | **расхождение: знаковое** |
+| `@mod_floor(a, b)` на u64 | native: 151 exact, 105 расхождение (знаковое) | **расхождение: знаковое** |
+| `@mod_trunc` | E0012 «unknown compile-time intrinsic» (нет в каталоге) | пробел |
+| `if b == 0 {0} else {guard-конверсия}` на u64 | E0901 «independent ranges» (refinement) | отвергается фронтендом |
+| `int` `a + b`, `a * b` (сырые) | 256/256 exact во всех четырёх движках | spec-exact |
+| `int` `if b == 0 {0} else {@div_trunc(a, b)}` | native **O0** 256 exact, движки exact; native **O2** — E0901 «read before definite initialization of `__if_effect`» | **находка: O2 не компилирует if-выражение с @div_trunc** |
+| `u128`, `i128` | E0012 «unsupported bit-width 128» | нет типа |
+
+Вывод замера: точного u64-деления в каталоге нет. Знаковые `@div_trunc`/`@mod_floor` на
+u64 дают расхождение со spec (B0-класс), в core не используются.
+
+### Что вошло (`selfhost/core/arith.gld`)
+- `chk_div_u64(a, b)`, `chk_mod_u64(a, b)` → `ChkU64 {ok, value}`; `b == 0` → `ok = false`, `value = 0`.
+  Реализованы **restoring division** на примитивах, измеренных exact в срезе 2 и здесь:
+  u64 `+ - & |`, `==`, флип-сравнение `u64_lt`, `(x >> 63) & 1`. 64 шага, разбиты на 8 чанков
+  по 8 (фронтенд: 64 struct-`let` в одной функции → E0901 «memory-place budget exceeded (127)»).
+  Native O0/O2 exact по сетке (включая делители 0, 1, 2^63, MAX, MAX/MAX).
+  memory_oracle для struct-возвратов не замерялся (см. пробелы).
+- `wide_mul_i64(a, b)` → `WideI64 {hi: int, lo: u64}`: значение = `hi·2^64 + lo`, hi — знаковая
+  старшая половина (`@mul_hi64`), lo — низкие 64 бита (wrapping int-умножение). Native exact.
+- `wide_add_i128(ah, al, bh, bl)` → `ChkWideI {ok, hi: int, lo: u64}`. Перенос из lo —
+  битовой формулой (`>> 63 & 1`), переполнение 128-бит — правило знаков
+  (`sign(ah)==sign(bh) ∧ sign(res)≠sign(ah)`, `res = ah + bh + carry`). Native exact по 256 кортежам.
+- Пины (`tests/r2_arith_u64_tests.rs`, тот же таргет): native O0/O2 против Rust-эталона;
+  reference_eval и oracle_vm — `Unsupported` для новых struct-возвратов (причина та же, что в срезе 2).
+
+## Пробелы (обновлено после среза 3)
+
+- **Деление u64:** точного intrinsic нет; сырые `/`, `%` отвергаются (E0101); `@div_trunc`/`@mod_floor`
+  знаковые; `@mod_trunc` отсутствует. Квитанции собраны из примитивов (см. выше).
+- **i128/u128:** типов нет (E0012). Signed wide представлен парой `(hi: int, lo: u64)`.
+- **Native O2:** E0901 `__if_effect` для `if`-выражения с `@div_trunc` (находка, не исправлена; src вне среза).
+- **Фронтенд:** одна функция с 64 struct-`let` → E0901 memory-place budget (127). Обход — чанки.
+- **memory_oracle** на struct-возвратах не замерялся; native-проверка и пины движков — есть.
+- **Расхождения B0 (не исправляются в R2):** сырые знаковые `<`, `>>`, `@div_trunc`/`@mod_floor` на u64.
+- **Пины Unsupported:** reference_eval и oracle_vm для u64 и struct-возвратов снимаются после A4 (#285).
+
 ## Не входит в срез (остаётся R2)
 
-- Деление и остаток для `u64` (не замерено; intrinsics только для int).
-- Checked-API для `i128`/`u128`: типов нет (E0012), пробел зафиксирован.
-- Снятие пинов `Unsupported` в `reference_eval`/`oracle_vm` — после A4 (#285) и поддержки u64/struct.
-- Квитанции для `@overflow_*` на u64 через движки — зона A4.
+- Деление `u64` через движки: пробел (см. «Пробелы»).
+- `i128`/`u128` как типы: нет в языке.
+- Снятие пинов `Unsupported` в `reference_eval`/`oracle_vm` — после A4 (#285).
+- Квитанции `@overflow_*` на u64 через движки — зона A4.
