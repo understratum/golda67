@@ -1,12 +1,20 @@
 import "project_scan.gld"
 import "../core/project_bits.gld"
+import "../core/project_worklist.gld"
 import "../../runtime/host/linux_source_io.gld"
 import "../../runtime/host/linux_metadata.gld"
 import "../../runtime/host/linux_bulk_io.gld"
 
 // Node = [device, inode, path offset, path length, source offset, source length,
-//         scan cursor, color]. State = [node count, path bytes, source bytes, order count].
+//         (unused), color]. State = [node count, path bytes, source bytes, order count].
 // All storage is caller-owned and initialized. No borrowed pointer is persisted.
+//
+// Step 3 (§4.1, §7): word 6 was the destructive resume cursor `nodes[node * 8 + 6] = edge.next`. It
+// is gone — the cursor now rides in the worklist item that replaced `stack`, so the only record field
+// the traversal still writes is word 7, the colour shadow, and the node table is otherwise immutable
+// after publish. Word 7 itself leaves in step 4, which has to convert `project_source_map.gld:51` to
+// read the bit lanes first. The eight-word stride stays: shrinking it to six words is a separate
+// representation change, and §6.4 records the size honestly as still eight words per node.
 fn project_check_source(bytes: &[u8], used: int) -> int {
     match host_source_validate(bytes, used) {
         Err(error) => { return error },
@@ -45,7 +53,9 @@ fn project_load_fd(fd: int, path: &[u8], paths: &mut [u8], sources: &mut [u8], n
     nodes[at + 3] = len(path)
     nodes[at + 4] = source_at
     nodes[at + 5] = used
-    nodes[at + 6] = 0
+    // Word 6 was zeroed here as the initial scan cursor. The cursor is a worklist item now, so the
+    // field is simply unwritten: the record keeps its eight-word stride, and word 7 — the colour
+    // shadow — is the only field left that a traversal still writes.
     nodes[at + 7] = 0
     state[0] = node + 1
     state[1] = path_at + len(path)
@@ -62,10 +72,13 @@ fn project_load_candidate(candidate: &[u8], used: int, paths: &mut [u8], sources
     defer { host_close(fd) }
     return project_load_fd(fd, candidate.slice(0, used), paths, sources, nodes, state)
 }
-fn project_scan_node(sources: &[u8], nodes: &[int], node: int) -> Result[ProjectImport, int] {
+// The scan resumes at the caller's cursor, which is the worklist item's second word and no longer a
+// field of the record. `nodes[at + 5]` still comes from the table because the extent is published
+// data; the offset into it is traversal state, and traversal state lives in the worklist (§4.1).
+fn project_scan_node(sources: &[u8], nodes: &[int], node: int, cursor: int) -> Result[ProjectImport, int] {
     let at = node * 8
     let begin = nodes[at + 4]
-    return project_next_import(sources.slice(begin, begin + nodes[at + 5]), nodes[at + 6])
+    return project_next_import(sources.slice(begin, begin + nodes[at + 5]), cursor)
 }
 fn project_edge_path(paths: &[u8], sources: &[u8], nodes: &[int], node: int, start: int, end: int, scratch: &mut [u8]) -> Result[int, int] {
     let at = node * 8
@@ -93,7 +106,8 @@ fn project_graph_context(state: &mut [int], phase: int, node: int, anchor: int, 
 // tiers for a traversal (§4.2 note 9). Word 7 stays a **synced shadow**: it is written from the
 // derived colour on every mutation, so `project_source_map.gld:51` and `project_map_artifact.gld:108`
 // keep their exact old behaviour (the artifact path has no traversal, hence no bitmaps) and the
-// `#267` byte-identity gate keeps its authority. §7 step 3 removes the field.
+// `#267` byte-identity gate keeps its authority. Step 3 removed the *cursor* field next to it
+// (word 6); this one waits for step 4, which has to convert the validator to the lanes first.
 //
 // The domain is `len(lane) * 64` bits, derived from the lane itself, so `attach` always gets its
 // exact width (§4.2 note 9) and an over-wide lane is simply a larger domain. A lane too short to
@@ -149,11 +163,15 @@ fn project_graph_is_white(grey: &mut [int], gstate: &mut [int], ghandle: Project
     return 0
 }
 
-fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], grey: &mut [int], black: &mut [int], scratch: &mut [u8]) -> Result[int, int] {
+// `items` is the §4.1 worklist storage, not a node stack: two words per slot, `[slot] = node` and
+// `[slot + 1] = the offset to resume that node's scan from`, so a caller that stops mid-traversal can
+// resume from the item it stopped on instead of reloading. It must hold `2 * (len(nodes) / 8)` words,
+// because the pathological shape — §0c's chain — keeps one open item per node.
+fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], items: &mut [int], order: &mut [int], grey: &mut [int], black: &mut [int], scratch: &mut [u8]) -> Result[int, int] {
     project_graph_context(state, 0, -1, 0, 0)
     let capacity = len(nodes) / 8
     if capacity == 0 or len(nodes) % 8 != 0 or len(state) < 4 { return Err(-22) }
-    if len(stack) < capacity or len(order) < capacity { return Err(-22) }
+    if project_worklist_words_for(capacity) > len(items) or len(order) < capacity { return Err(-22) }
     // Colour lanes must cover the node table, and both must be the same width so one node index
     // means the same bit in each. The domain is derived from the lane, which is what makes the
     // exact-width requirement of `project_bits_attach` automatic.
@@ -162,8 +180,12 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
     if colour_bits < capacity { return Err(-22) }
     let mut gstate: [int; 8] = [0; 8]
     let mut bstate: [int; 8] = [0; 8]
+    let mut wstate: [int; 11] = [0; 11]
     if project_bits_attach(PROJECT_GREY_OWNER, colour_bits, grey, &mut gstate) != R2_OK { return Err(-22) }
     if project_bits_attach(PROJECT_BLACK_OWNER, colour_bits, black, &mut bstate) != R2_OK { return Err(-22) }
+    // LIFO, fixed here and never changed again: the published artifact's record order is a function of
+    // the pop order, so the bundle byte-identity gate *is* this argument (§4.1 property 4, I5).
+    if project_worklist_new(items, &mut wstate, capacity, PROJECT_WORKLIST_ORDER_LIFO) != R2_OK { return Err(-22) }
     let ghandle = project_bits_handle(&gstate)
     let bhandle = project_bits_handle(&bstate)
     for i in 0..4 { state[i] = 0 }
@@ -173,16 +195,21 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
     project_graph_context(state, 1, -1, 0, len(entry))
     match project_load_candidate(scratch, len(entry), paths, sources, nodes, state) {
         Err(error) => { return Err(error) },
-        Ok(root) => { stack[0] = root
+        Ok(root) => { if project_worklist_push(items, &mut wstate, root, 0) != R2_OK { return Err(-22) }
             if project_graph_paint(grey, &mut gstate, ghandle, black, &mut bstate, bhandle,
                     nodes, root, 1) < 0 { return Err(-22) } },
     }
-    let mut depth = 1
-    while depth > 0 {
-        let node = stack[depth - 1]
+    // The body is the same sequence of file operations, in the same order, with the same colour tests
+    // as before: only *where* the node and its cursor live changed. `depth` is gone because the
+    // worklist owns it, and the container's bound replaced the caller's hope that the array was big
+    // enough (§4.1 property 3, I12).
+    while not project_worklist_is_empty(&wstate) {
+        let node = project_worklist_pop(items, &mut wstate)
+        if node < 0 { return Err(node) }
+        let cursor = wstate[8]
         let mut edge = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
-        project_graph_context(state, 2, node, nodes[node * 8 + 6], 0)
-        match project_scan_node(sources, nodes, node) {
+        project_graph_context(state, 2, node, cursor, 0)
+        match project_scan_node(sources, nodes, node, cursor) {
             Err(error) => { return Err(error) },
             Ok(item) => { edge = item },
         }
@@ -191,9 +218,11 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
                     nodes, node, 2) < 0 { return Err(-22) }
             order[state[3]] = node
             state[3] = state[3] + 1
-            depth = depth - 1
         } else {
-            nodes[node * 8 + 6] = edge.next
+            // The continuation is re-pushed before the child is opened, so the child ends up on top of
+            // it — the identical stack shape the old `stack[depth] = child` produced, which is why the
+            // published postorder does not move.
+            if project_worklist_push(items, &mut wstate, node, edge.next) != R2_OK { return Err(-22) }
             let mut length = 0
             project_graph_context(state, 3, node, edge.directive, 0)
             match project_edge_path(paths, sources, nodes, node, edge.start, edge.end, scratch) {
@@ -211,10 +240,9 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
                     bhandle, child)
             if seen < 0 { return Err(-22) }
             if seen == 1 {
-                stack[depth] = child
+                if project_worklist_push(items, &mut wstate, child, 0) != R2_OK { return Err(-22) }
                 if project_graph_paint(grey, &mut gstate, ghandle, black, &mut bstate, bhandle,
                         nodes, child, 1) < 0 { return Err(-22) }
-                depth = depth + 1
             }
         }
     }
@@ -223,6 +251,12 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
     // here (§4.2 note 6). `project_bits_count` reads only metadata, so no lane loan is held.
     if project_bits_count(&gstate) != 0 { return Err(-22) }
     if project_bits_count(&bstate) != state[3] { return Err(-22) }
+    // The worklist is drained when a traversal succeeds, and it never held more items than the node
+    // table has slots — §0c's invariant, asserted by the container and re-checked here instead of
+    // inferred from where colour happens to live (I12).
+    if project_worklist_len(&wstate) != 0 { return Err(-22) }
+    if project_worklist_depth(&wstate) > capacity { return Err(-22) }
+    if project_worklist_retire(&mut wstate) != R2_OK { return Err(-22) }
     // `state[0]` is the node count and `state[3]` the finished count; a graph that ran to completion
     // has painted every record black, so the two must agree. Kept as an assertion of the old
     // contract rather than a new one: the return value below is still `state[0]`.
@@ -359,4 +393,71 @@ test "step 2b colour lanes derive the shadow through a graph-shaped walk" {
     assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
             &mut nodes, 64, 1) == -1)
     assert(gstate[5] == R2_ERR_BOUNDS and bstate[5] == R2_ERR_BOUNDS)
+}
+
+// Step 3 (§4.1 property 2, §7): the node table stops changing when it is published. The traversal
+// over a real two-file graph — `selfhost/core/project_worklist.gld` importing `storage.gld`, run from
+// the repository root like every other gate here — must leave record word 6 exactly as it found it.
+// Word 6 was the destructive resume cursor: `nodes[node * 8 + 6] = edge.next` on every step, so a
+// value that survives a traversal is a field the traversal no longer owns. Word 7 is the control: it
+// is still written, because the colour shadow is what step 4 removes, not step 3. The same cursor is
+// then handed to `project_scan_node` by hand, which is all the resumption ever was: an argument.
+test "step 3 a real traversal resumes from item cursors and never writes record word 6" {
+    let mut paths: [u8; 4096] = [u8(0); 4096]
+    let mut sources: [u8; 65536] = [u8(0); 65536]
+    let mut nodes: [int; 64] = [0; 64]
+    let mut state: [int; 4] = [0; 4]
+    let mut items: [int; 128] = [0; 128]
+    let mut order: [int; 8] = [0; 8]
+    let mut grey: [int; 1] = [0; 1]
+    let mut black: [int; 1] = [0; 1]
+    let mut scratch: [u8; 256] = [u8(0); 256]
+    let mut tight: [int; 2] = [0; 2]
+    for slot in 0..8 { nodes[slot * 8 + 6] = 77 }
+    let count = project_graph("selfhost/core/project_worklist.gld", &mut paths, &mut sources,
+            &mut nodes, &mut state, &mut items, &mut order, &mut grey, &mut black, &mut scratch)
+    assert(count.unwrap_or(-1) == 2)
+    assert(state[0] == 2 and state[3] == 2)
+    // Postorder: the import finishes before the file that imports it.
+    assert(order[0] == 1 and order[1] == 0)
+    for slot in 0..8 {
+        assert(nodes[slot * 8 + 6] == 77)
+    }
+    assert(nodes[7] == 2 and nodes[15] == 2)
+    // Resuming is passing an offset. From zero the node's first directive is found; from the offset
+    // the scan returned last, and from the end of the extent, there is nothing left to find.
+    let mut edge = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
+    match project_scan_node(&sources, &nodes, 0, 0) {
+        Err(error) => { assert(error == 0) },
+        Ok(item) => { edge = item },
+    }
+    assert(edge.found == 1 and edge.next > 0)
+    assert(nodes[6] == 77)
+    let mut rest = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
+    match project_scan_node(&sources, &nodes, 0, edge.next) {
+        Err(error) => { assert(error == 0) },
+        Ok(item) => { rest = item },
+    }
+    assert(rest.found == 0)
+    let mut tail = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
+    match project_scan_node(&sources, &nodes, 0, nodes[5]) {
+        Err(error) => { assert(error == 0) },
+        Ok(item) => { tail = item },
+    }
+    assert(tail.found == 0)
+    assert(nodes[6] == 77)
+    // The capacity contract moved with the field: an items array is now judged in *items*, so two
+    // words per node slot. Eight node slots want sixteen words, and a caller that still passes the
+    // old node-count-sized array is refused with -22 while `state[4]` is still phase 0 — before the
+    // entry path is copied into scratch, before any file is opened.
+    let mut pstate: [int; 8] = [0; 8]
+    let mut refused = 0
+    match project_graph("selfhost/core/project_worklist.gld", &mut paths, &mut sources,
+            &mut nodes, &mut pstate, &mut tight, &mut order, &mut grey, &mut black,
+            &mut scratch) {
+        Err(error) => { refused = error },
+        Ok(count) => {},
+    }
+    assert(refused == -22)
+    assert(pstate[4] == 0)
 }

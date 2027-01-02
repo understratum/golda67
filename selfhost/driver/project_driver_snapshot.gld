@@ -116,7 +116,10 @@ fn project_driver_attempt(entry: str, bundle_stage: str, bundle: str, map_stage:
         free_buf(paths_owner)
         return allocation_status[0]
     }
-    let stack_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    // Step 3 (§4.1): `stack` is the worklist's item storage, and an item is two words — a node and
+    // the offset its scan resumes from — so the lane is 2 * node_capacity. Growth stays a budget
+    // decision of this caller, which is what §4.1 property 1 says it must be.
+    let stack_owner = owned_try_alloc(node_capacity * 2, &mut allocation_status)
     if allocation_status[0] < 0 {
         free_buf(stack_owner)
         free_buf(nodes_owner)
@@ -182,7 +185,7 @@ fn project_driver_attempt(entry: str, bundle_stage: str, bundle: str, map_stage:
     let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
     let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
     let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
-    let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
+    let stack: &mut [int] = buf_slice(stack_owner, node_capacity * 2)
     let order: &mut [int] = buf_slice(order_owner, node_capacity)
     let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
     let grey: &mut [int] = buf_slice(grey_owner, colour_words)
