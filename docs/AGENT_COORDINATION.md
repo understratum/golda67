@@ -5566,3 +5566,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   прецедент #296/#298. A1d maps/sets
   теперь в main; конвергенция с B0 -
   отдельным срезом, директива прежняя.
+- 2027-01-02: ПРАВИЛО (указание владельца):
+  агент, не закончивший свой блок R2
+  полностью по плану, получает промпт
+  следующего среза НЕМЕДЛЕННО по завершении
+  предыдущего - без ожидания отдельного
+  сигнала. Применено к A3: #284 смержен -
+  выдан срез КОНВЕРГЕНЦИИ maps на foundation
+  по конвенциям coordinator от 2027-01-01:
+  two-owner (ключи - byte_builder,
+  records+values - word-vector, values в
+  record word, arena отклонён), явный
+  MapMetadata (builder state + vec state +
+  header 5..7); public revision = container
+  revision, foundation revisions внутренние
+  (handles минтятся на вызов, owners rebind +
+  header resync из state на ВСЕХ путях);
+  ошибки foundation-native: mismatch -61
+  (старые -18/-116 у maps НЕ сохраняем),
+  shape -22, nomem -12, overflow -75;
+  explicit grow realloc+rehash, один bump на
+  committed grow; failed grow публично
+  транзакционен (содержимое + container
+  revision + public handles); auto-growth
+  нет; append батчем только после preflight
+  capacity; LIFE_FREED: -75, owner free,
+  metadata retired, далее -61. Бенчмарк по
+  итогам конвергенции перемерить на
+  финальном дереве (3 run'а) - be98faaf
+  больше не переиспользовать.
