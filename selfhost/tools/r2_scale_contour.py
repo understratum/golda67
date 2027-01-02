@@ -295,6 +295,10 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
         values = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
         return statistics.median(values) if values else 0
 
+    def spread_of(rows, key):
+        values = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
+        return (min(values), max(values)) if values else (0, 0)
+
     ladder, flaky = [], []
     for (rung, shape, verb, profile), rows in sorted(by.items()):
         outcomes = {r["outcome"] for r in rows}
@@ -303,6 +307,11 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
                      codes=sorted({c for r in rows for c in r["codes"]}),
                      wall_ms=round(med(rows, "wall_ms"), 1), cpu_ms=round(med(rows, "cpu_ms"), 1),
                      peak_kib=round(med(rows, "peak_kib")), panic=any(r["panic"] for r in rows),
+                     repeats=len(rows),
+                     wall_ms_min=round(spread_of(rows, "wall_ms")[0], 1),
+                     wall_ms_max=round(spread_of(rows, "wall_ms")[1], 1),
+                     peak_kib_min=round(spread_of(rows, "peak_kib")[0]),
+                     peak_kib_max=round(spread_of(rows, "peak_kib")[1]),
                      messages=[r["message"] for r in rows if r["message"]][:1],
                      source_bytes=rows[0].get("source_bytes", 0),
                      probe=any(r.get("probe") for r in rows))
@@ -773,6 +782,14 @@ def main() -> int:
                 f"probes={w['probes']} bracketed={w['bracketed']} "
                 f"codes={','.join(w.get('refusal_codes') or []) or '-'} "
                 f"said={(w.get('refusal_message') or '-')[:120]}" for w in summary["tree_walls"]]))
+        range_rows = [e for e in ladder_rows if e.get("repeats", 1) >= 2]
+        if range_rows:
+            groups.append(("R2_SCALE_REPEAT_RANGES", [
+                f"R2_SCALE_REPEAT_RANGE rung={e['rung']} shape={e['shape']} verb={e['verb']} "
+                f"profile={e['profile']} repeats={e['repeats']} outcome={e['outcome']} "
+                f"wall_ms_median={e['wall_ms']} wall_ms_min={e['wall_ms_min']} wall_ms_max={e['wall_ms_max']} "
+                f"peak_kib_median={e['peak_kib']} peak_kib_min={e['peak_kib_min']} "
+                f"peak_kib_max={e['peak_kib_max']}" for e in range_rows]))
         if failures:
             groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0
