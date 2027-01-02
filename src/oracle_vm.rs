@@ -82,6 +82,7 @@ enum Op {
     SliceGet { elem_size:u8, signed:bool, bits:u8, is_f32:bool }, SliceSet { elem_size:u8, is_f32:bool },
     SliceSubslice { elem_size:u8 }, BufLen, StrByteAt { string: usize },
     SretBorrow { slot: usize }, SretStore { field: usize }, FieldLoad { slot: usize, offset: usize },
+    TryResizeBuf, SliceFromArray { slot: usize },
 }
 #[derive(Debug)]
 struct Instruction { fuel: usize, op: Op }
@@ -113,7 +114,7 @@ pub struct Scratch {
     values: Vec<Value>, locals: Vec<Option<Value>>, frames: Vec<Frame>, observations: Vec<Observation>,
     heap: HeapState,
 }
-struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize, sret_pending: Vec<(usize, u64)> }
+struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize, sret_pending: Vec<(usize, u64)>, slice_pending: Vec<(usize, u64)> }
 
 enum Task<'a> {
     Expr(&'a SirExpr, usize),
@@ -204,6 +205,22 @@ impl<'a> Builder<'a> {
                                 SretStore{field}=>{
                                     if args.len()!=2{self.emit(Op::Fail(EvalError::Arity))?;continue;}
                                     self.task(Task::Emit(Op::SretStore{field:*field}))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                EmptyBuf=>{
+                                    if !args.is_empty(){self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::BufAlloc{kind:0}))?;
+                                    self.task(Task::Emit(Op::Const(Value::Int(0))))?;
+                                },
+                                TryResizeBuf=>{
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::TryResizeBuf))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                SliceFromArray=>{
+                                    if args.len()!=2{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    let slot=match &args[0]{SirExpr::Var(s)=>*s,_=>usize::MAX};
+                                    self.task(Task::Emit(Op::SliceFromArray{slot}))?;
                                     for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
                                 },
                                 AllocBuf|DmaAlloc=>{
@@ -668,7 +685,7 @@ impl PreparedProgram {
             s.locals[base + slot] = Some(value.clone());
         }
         s.values.truncate(values_base);
-        s.frames.push(Frame { function, pc: 0, locals_base: base, values_base, sret_pending: Vec::new() });
+        s.frames.push(Frame { function, pc: 0, locals_base: base, values_base, sret_pending: Vec::new(), slice_pending: Vec::new() });
         Ok(())
     }
     fn run(&self, name: &str, args: &[Value], fuel: &mut usize, s: &mut Scratch) -> Result<Value, EvalError> {
@@ -714,6 +731,45 @@ impl PreparedProgram {
                         _ => return Err(EvalError::Type),
                     };
                     push(&mut s.values, out, self.limits.values)?;
+                }
+                Op::SliceFromArray { slot } => {
+                    let count = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let base = pop(&mut s.values, frame.values_base)?;
+                    let Value::Array(elems) = base else { return Err(EvalError::Type) };
+                    if count < 0 { return Err(EvalError::Type); }
+                    let mut words: Vec<Value> = Vec::with_capacity(count as usize);
+                    for el in elems.iter().take(count as usize) { words.push(Value::Int(scalar_word(el)?)); }
+                    while words.len() < (count as usize) { words.push(Value::Int(0)); }
+                    let id = s.heap.alloc_values(words, HeapKind::Buffer)?;
+                    if *slot != usize::MAX { frame.slice_pending.push((*slot, id)); }
+                    push(&mut s.values, Value::Slice { buffer: id, offset: 0, len: count as usize }, self.limits.values)?;
+                }
+                Op::TryResizeBuf => {
+                    let status = pop(&mut s.values, frame.values_base)?;
+                    let words = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let buf = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(old) = buf else { return Err(EvalError::Type) };
+                    let Value::Slice { buffer: sbuf, offset: soff, len: slen } = status else { return Err(EvalError::Type) };
+                    if slen == 0 { return Err(EvalError::Bounds); }
+                    if s.heap.heap_kind(old)? != HeapKind::Buffer { return Err(EvalError::Type); }
+                    let (status_val, result_id) = if words <= 0 { (-22, old) }
+                        else if words > 0x0FFF_FFFF_FFFF_FFFE { (-75, old) }
+                        else { match s.heap.resize_try(old, words as usize) { Ok(nid) => (0, nid), Err(_) => (-12, old) } };
+                    let canon = s.heap.write_bytes(sbuf, soff, 8, status_val)?;
+                    s.observations.push(Observation::HeapWrite { buffer: sbuf, offset: soff, value: canon });
+                    // Immediate copy-back for SliceFromArray status slices.
+                    if let Some(pos) = frame.slice_pending.iter().position(|&(_, b)| b == sbuf) {
+                        let (slot, _) = frame.slice_pending.remove(pos);
+                        let cbase = frame.locals_base;
+                        if cbase + slot >= s.locals.len() { return Err(EvalError::Bounds); }
+                        let cur = s.locals[cbase + slot].clone().ok_or(EvalError::Uninitialized)?;
+                        let Value::Array(old_elems) = cur else { return Err(EvalError::Type) };
+                        let words_now = s.heap.words_snapshot(sbuf)?;
+                        let mut elems = old_elems;
+                        for i in 0..elems.len().min(words_now.len()) { elems[i] = words_now[i].clone(); }
+                        s.locals[cbase + slot] = Some(Value::Array(elems));
+                    }
+                    push(&mut s.values, Value::Heap(result_id), self.limits.values)?;
                 }
                 Op::SretBorrow { slot } => {
                     let id = s.heap.sret_alloc()?;
@@ -834,6 +890,19 @@ impl PreparedProgram {
                                 let words = s.heap.sret_take(id)?;
                                 if cbase + slot >= s.locals.len() { return Err(EvalError::Bounds); }
                                 s.locals[cbase + slot] = Some(Value::Array(words));
+                            }
+                        }
+                        if !caller.slice_pending.is_empty() {
+                            let pending = std::mem::take(&mut caller.slice_pending);
+                            let cbase = caller.locals_base;
+                            for (slot, buffer) in pending {
+                                let words = s.heap.words_snapshot(buffer)?;
+                                if cbase + slot >= s.locals.len() { return Err(EvalError::Bounds); }
+                                let cur = s.locals[cbase + slot].clone().ok_or(EvalError::Uninitialized)?;
+                                let Value::Array(old_elems) = cur else { return Err(EvalError::Type) };
+                                let mut elems = old_elems;
+                                for i in 0..elems.len().min(words.len()) { elems[i] = words[i].clone(); }
+                                s.locals[cbase + slot] = Some(Value::Array(elems));
                             }
                         }
                     }
@@ -1090,7 +1159,7 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
 // length before allocation; jump/call/local references are validated.
 // Decoding never panics on malformed input, it returns Err.
 const REPLAY_MAGIC: &[u8; 4] = b"GVMP";
-const REPLAY_VERSION: u8 = 4; // v4: struct schemas + SretBorrow/SretStore/FieldLoad ops (34/35/36), Ty::Struct/Sret tags (8/9); v3: per-function hidden-local count (DivOr temporaries); v2 added string table + Op::StrByteAt(33)
+const REPLAY_VERSION: u8 = 5; // v5: TryResizeBuf (37) + SliceFromArray (38) ops; v4: struct schemas + SretBorrow/SretStore/FieldLoad ops (34/35/36), Ty::Struct/Sret tags (8/9); v3: per-function hidden-local count (DivOr temporaries); v2 added string table + Op::StrByteAt(33)
 
 fn w_u8(out: &mut Vec<u8>, v: u8) { out.push(v); }
 fn w_u64(out: &mut Vec<u8>, v: u64) { out.extend_from_slice(&v.to_le_bytes()); }
@@ -1193,6 +1262,8 @@ fn w_op(out: &mut Vec<u8>, op: &Op) {
         Op::SretBorrow { slot } => { w_u8(out, 34); w_usize(out, *slot); }
         Op::SretStore { field } => { w_u8(out, 35); w_usize(out, *field); }
         Op::FieldLoad { slot, offset } => { w_u8(out, 36); w_usize(out, *slot); w_usize(out, *offset); }
+        Op::TryResizeBuf => w_u8(out, 37),
+        Op::SliceFromArray { slot } => { w_u8(out, 38); w_usize(out, *slot); }
     }
 }
 
@@ -1282,6 +1353,8 @@ impl<'a> Cursor<'a> {
             34 => { let slot = self.usize()?; Op::SretBorrow { slot } }
             35 => { let field = self.usize()?; Op::SretStore { field } }
             36 => { let slot = self.usize()?; let offset = self.usize()?; Op::FieldLoad { slot, offset } }
+            37 => Op::TryResizeBuf,
+            38 => { let slot = self.usize()?; Op::SliceFromArray { slot } }
             23 => Op::Fail(err_from_tag(self.u8()?)?),
             _ => return Err(EvalError::Unsupported),
         })
@@ -1433,6 +1506,9 @@ impl PreparedProgram {
                         if *slot >= f.locals { return Err(EvalError::Bounds); }
                     }
                     Op::SretBorrow { slot } => {
+                        if *slot != usize::MAX && *slot >= f.locals { return Err(EvalError::Bounds); }
+                    }
+                    Op::SliceFromArray { slot } => {
                         if *slot != usize::MAX && *slot >= f.locals { return Err(EvalError::Bounds); }
                     }
                     _ => {}

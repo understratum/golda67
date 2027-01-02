@@ -13,12 +13,13 @@
 //! - native O0/O1/O2/O3: full differential traces below (agree/diverge).
 //! - reference_eval / oracle_vm / vm-replay: NOT runnable for the
 //!   storage/interner containers -- measured Err(Unsupported) at
-//!   the first core forms (OwnedBuf lifecycle StdCalls, &mut-slice
-//!   parameters). Pinned as factual Unsupported; the bisect
-//!   drivers name the first unsupported forms. Struct VALUES
-//!   themselves are supported since the struct-return slice
-//!   (literal+field and arith receipts exact below; the containers
-//!   still block earlier, at the OwnedBuf lifecycle forms).
+//!   the first core forms (named per leg below: Assert StdCall in
+//!   r2_require_state for vec/builder/arena; FieldAssign stmt for
+//!   interner). The OwnedBuf lifecycle forms (empty_buf/alloc_buf/
+//!   try_resize_buf/free_buf) and &mut-[int] slice parameters are
+//!   exact since the buf-lifecycle slice
+//!   (engine_buf_lifecycle_and_mut_slice_exact); struct VALUES are
+//!   supported since the struct-return slice.
 //! - arith receipts return structs: direct engine entry is exact
 //!   since the struct-return slice (SRET materialization; full
 //!   grid pins in tests/r2_arith_u64_tests.rs
@@ -1223,10 +1224,12 @@ fn main() {
 /// Engine legs (reference_eval / oracle_vm / vm-replay) are NOT
 /// runnable for storage/interner containers: measured
 /// Err(Unsupported) in both engines (replay: bytes decode, execute
-/// Unsupported). First unsupported forms (bisect-pinned below):
-/// OwnedBuf lifecycle (empty_buf/buf_len/free_buf), &mut-[int]
-/// slice parameters, struct literal/field values. Native traces
-/// above are the differential legs for these containers.
+/// Unsupported). First unsupported forms per leg (bisect-pinned
+/// below): StdCall Assert in r2_require_state (storage.gld) for
+/// vec/builder/arena; SirStmt FieldAssign in the interner main
+/// (unwrap_or lowering). The lifecycle/slice/struct-literal forms
+/// themselves are exact since their slices. Native traces above
+/// are the differential legs for these containers.
 #[test]
 fn engine_legs_not_runnable_measured() {
     let vec_ret = flat_src(
@@ -1244,6 +1247,8 @@ fn main() -> int {
 "#,
         &["storage.gld", "vector.gld"],
     );
+    // First unsupported form here: StdCall Assert in r2_require_state
+    // (storage.gld), the first statement r2_init_storage executes.
     let (r, v, replay) = engine_main_outcomes(&vec_ret);
     assert_eq!(r, "Err(Unsupported)", "reference vec");
     assert_eq!(v, "Err(Unsupported)", "vm vec");
@@ -1303,34 +1308,42 @@ fn main() -> int {
 "#,
         &["storage.gld", "byte_builder.gld", "interner.gld"],
     );
+    // First unsupported form here: SirStmt FieldAssign in main
+    // (unwrap_or lowering). init_with_capacity/root_handle/
+    // fallback_handle execute exact on all engines before it.
     let (r, v, _) = engine_main_outcomes(&interner);
     assert_eq!(r, "Err(Unsupported)", "reference interner");
     assert_eq!(v, "Err(Unsupported)", "vm interner");
 
-    // Bisect pins: the first unsupported forms themselves.
-    let forms: Vec<(&str, &str)> = vec![
+    // Bisect forms: exact since the buf-lifecycle slice (values are
+    // the native-measured outcomes; memory_oracle agrees on the &mut
+    // form and rejects EmptyBuf outright).
+    let forms: Vec<(&str, &str, i64)> = vec![
         (
             "empty_buf lifecycle",
             "fn main() -> int {\n    let b = empty_buf()\n    let n = buf_len(b)\n    free_buf(b)\n    return n\n}\n",
+            0,
         ),
         (
             "&mut slice param",
             "fn bump(s: &mut [int]) -> int {\n    s[0] = s[0] + 1\n    return s[0]\n}\nfn main() -> int {\n    let mut state: [int; 8] = [0; 8]\n    return bump(&mut state)\n}\n",
+            1,
         ),
     ];
-    for (label, src) in forms {
+    for (label, src, want) in forms {
         let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("form compile");
         let mut fuel = 4_000_000usize;
         assert_eq!(
             evaluate(&p, "main", &[], &mut fuel),
-            Err(EvalError::Unsupported),
+            Ok(Value::Int(want)),
             "reference form {label}"
         );
+        let vm = PreparedProgram::new(&p).expect("prepare form");
         let mut f2 = 4_000_000usize;
-        let vv = PreparedProgram::new(&p)
-            .expect("prepare form")
-            .execute("main", &[], &mut f2, &mut Scratch::default());
-        assert_eq!(vv, Err(EvalError::Unsupported), "vm form {label}");
+        assert_eq!(vm.execute("main", &[], &mut f2, &mut Scratch::default()), Ok(Value::Int(want)), "vm form {label}");
+        let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay form");
+        let mut f3 = 4_000_000usize;
+        assert_eq!(replay_vm.execute("main", &[], &mut f3, &mut Scratch::default()), Ok(Value::Int(want)), "replay form {label}");
     }
 
     // Struct literal+field: exact since the struct-return slice
@@ -1379,4 +1392,87 @@ fn main() -> int {
         .expect("prepare kernel")
         .execute("main", &[], &mut f2, &mut Scratch::default());
     assert_eq!(vv, Ok(Value::Int(i64::MIN)), "vm @wrap_add kernel spec");
+}
+
+/// Buf-lifecycle slice (Agent 4): OwnedBuf lifecycle forms and
+/// &mut-[int] slice parameters are exact on reference_eval /
+/// oracle_vm / replay. Expected values are the native-measured
+/// outcomes (memory_oracle agrees on the &mut forms and is itself
+/// Unsupported on EmptyBuf/TryResizeBuf: its intrinsic dispatch
+/// has no arms for them). Remaining named gaps are pinned at the
+/// end with their causes.
+#[test]
+fn engine_buf_lifecycle_and_mut_slice_exact() {
+    let cases: &[(&str, &str, i64)] = &[
+        ("E1 alloc_buf(1) control", "fn probe() -> int {\n    let b = alloc_buf(1)\n    let n = buf_len(b)\n    free_buf(b)\n    return n\n}\n", 1),
+        ("E2 empty_buf lifecycle", "fn probe() -> int {\n    let b = empty_buf()\n    let n = buf_len(b)\n    free_buf(b)\n    return n\n}\n", 0),
+        ("E3 empty -> resize(3)", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = empty_buf()\n    let nb = try_resize_buf(b, 3, &mut st)\n    let n = buf_len(nb)\n    buf_write(nb, 2, 7)\n    let v = buf_read(nb, 2, -1)\n    free_buf(nb)\n    return st[0] * 10000 + n * 100 + v\n}\n", 307),
+        ("E4 alloc(3) -> resize(8)", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = alloc_buf(3)\n    buf_write(b, 0, 11)\n    buf_write(b, 1, 12)\n    let nb = try_resize_buf(b, 8, &mut st)\n    let n = buf_len(nb)\n    let w0 = buf_read(nb, 0, -1)\n    let w1 = buf_read(nb, 1, -1)\n    let w7 = buf_read(nb, 7, -1)\n    free_buf(nb)\n    return n * 100000 + w0 * 1000 + w1 * 10 + w7 + st[0] * 10000000\n}\n", 811120),
+        ("E4neg resize(-1)", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = alloc_buf(3)\n    buf_write(b, 0, 11)\n    let nb = try_resize_buf(b, -1, &mut st)\n    let n = buf_len(nb)\n    let w0 = buf_read(nb, 0, -1)\n    free_buf(nb)\n    return n * 100 + w0 + (st[0] + 100) * 10000\n}\n", 780311),
+        ("E4z resize(0)", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = alloc_buf(3)\n    buf_write(b, 0, 11)\n    let nb = try_resize_buf(b, 0, &mut st)\n    let n = buf_len(nb)\n    free_buf(nb)\n    return n * 100 + (st[0] + 100) * 10000\n}\n", 780300),
+        ("E5 resize overflow", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = alloc_buf(2)\n    buf_write(b, 0, 5)\n    let nb = try_resize_buf(b, 4611686018427387904, &mut st)\n    let n = buf_len(nb)\n    let w0 = buf_read(nb, 0, -1)\n    free_buf(nb)\n    return n * 100 + w0 + (st[0] + 100) * 10000\n}\n", 250205),
+        ("E6 resize shrink 8->3", "fn probe() -> int {\n    let mut st: [int; 1] = [0]\n    let b = alloc_buf(8)\n    buf_write(b, 0, 11)\n    buf_write(b, 2, 13)\n    buf_write(b, 7, 17)\n    let nb = try_resize_buf(b, 3, &mut st)\n    let n = buf_len(nb)\n    let w0 = buf_read(nb, 0, -1)\n    let w2 = buf_read(nb, 2, -1)\n    free_buf(nb)\n    return n * 10000 + w0 * 100 + w2 * 10 + st[0]\n}\n", 31230),
+        ("S1 &mut param read", "fn rd(s: &mut [int]) -> int { return s[0] + s[1] }\nfn probe() -> int {\n    let mut a: [int; 2] = [3, 4]\n    return rd(&mut a)\n}\n", 7),
+        ("S2 &mut param write", "fn wr(s: &mut [int]) -> int { s[0] = 9; return s[0] }\nfn probe() -> int {\n    let mut a: [int; 2] = [3, 4]\n    let r = wr(&mut a)\n    return r * 10 + a[0]\n}\n", 99),
+        ("S3 &mut param nested", "fn inner(s: &mut [int]) -> int { s[1] = s[1] + 1; return s[1] }\nfn outer(s: &mut [int]) -> int { return inner(s) }\nfn probe() -> int {\n    let mut a: [int; 2] = [3, 4]\n    let r = outer(&mut a)\n    return r * 10 + a[1]\n}\n", 55),
+    ];
+    for (label, body, want) in cases {
+        let src = format!("{body}fn main() {{ println(probe()) }}\n");
+        let p = golda::compile_to_sir_with_tier(&src, OptTier::O0)
+            .unwrap_or_else(|e| panic!("{label} compile: {}", e.replace('\u{1b}', "")));
+        let mut fuel = 4_000_000usize;
+        assert_eq!(evaluate(&p, "probe", &[], &mut fuel), Ok(Value::Int(*want)), "reference {label}");
+        let vm = PreparedProgram::new(&p).expect("prepare form");
+        let mut f2 = 4_000_000usize;
+        assert_eq!(vm.execute("probe", &[], &mut f2, &mut Scratch::default()), Ok(Value::Int(*want)), "vm {label}");
+        let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay form");
+        let mut f3 = 4_000_000usize;
+        assert_eq!(replay_vm.execute("probe", &[], &mut f3, &mut Scratch::default()), Ok(Value::Int(*want)), "replay {label}");
+    }
+
+    // Ordinal parity: empty_buf consumes a zero-word heap ordinal in
+    // both engines (allocations emit no observation; memory_oracle
+    // rejects EmptyBuf outright so no cross-engine sequence exists
+    // to match). The observable HeapWrite stream must agree exactly.
+    {
+        let src = "fn probe() -> int {\n    let e = empty_buf()\n    let b = alloc_buf(2)\n    buf_write(b, 0, 5)\n    free_buf(b)\n    free_buf(e)\n    return 0\n}\nfn main() { println(probe()) }\n";
+        let p = golda::compile_to_sir_with_tier(src, OptTier::O0).expect("ordinal compile");
+        let mut fuel = 4_000_000usize;
+        let rec_ref = golda::reference_eval::evaluate_observed(&p, "probe", &[], &mut fuel);
+        let vm = PreparedProgram::new(&p).expect("prepare ordinal");
+        let mut f2 = 4_000_000usize;
+        let (out_vm, obs_vm) = vm.execute_observed("probe", &[], &mut f2, &mut Scratch::default());
+        assert_eq!(rec_ref.outcome, Ok(Value::Int(0)), "ordinal ref outcome");
+        assert_eq!(out_vm, rec_ref.outcome, "ordinal vm outcome parity");
+        assert_eq!(obs_vm, rec_ref.observations, "ordinal observation parity");
+        assert!(!rec_ref.observations.is_empty(), "expected a HeapWrite observation");
+    }
+
+    // Remaining named gaps (measured Unsupported on all three engines):
+    // - Assert StdCall: no engine arm. memory_oracle models
+    //   true->Void, false->Invalid("assertion failed"); native false
+    //   aborts. The engine error class for a failed assert is a
+    //   separate slice's decision -- pinned Unsupported, not modeled.
+    //   First unsupported form on the vec/builder/arena legs
+    //   (r2_require_state, storage.gld, first statement there).
+    // - FieldAssign stmt: no statements()/Builder arm. First
+    //   unsupported form on the interner leg (main unwrap_or lowering;
+    //   init/root_handle/fallback_handle execute exact before it).
+    let gaps: &[(&str, &str)] = &[
+        ("assert", "fn probe() -> int {\n    assert(1 == 1)\n    return 7\n}\n"),
+        ("field assign", "struct H { a: int, b: int }\nfn probe() -> int {\n    let mut h = H::{a: 1, b: 2}\n    h.a = 5\n    return h.a * 10 + h.b\n}\n"),
+    ];
+    for (label, body) in gaps {
+        let src = format!("{body}fn main() {{ println(probe()) }}\n");
+        let p = golda::compile_to_sir_with_tier(&src, OptTier::O0)
+            .unwrap_or_else(|e| panic!("gap {label} compile: {}", e.replace('\u{1b}', "")));
+        let mut fuel = 4_000_000usize;
+        assert_eq!(evaluate(&p, "probe", &[], &mut fuel), Err(EvalError::Unsupported), "reference gap {label}");
+        let vm = PreparedProgram::new(&p).expect("gap vm");
+        let mut f2 = 4_000_000usize;
+        assert_eq!(vm.execute("probe", &[], &mut f2, &mut Scratch::default()), Err(EvalError::Unsupported), "vm gap {label}");
+        let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("gap replay");
+        let mut f3 = 4_000_000usize;
+        assert_eq!(replay_vm.execute("probe", &[], &mut f3, &mut Scratch::default()), Err(EvalError::Unsupported), "replay gap {label}");
+    }
 }

@@ -367,16 +367,17 @@ fn parity_matrix() {
     );
 
     // Item 4: SliceGet/SliceSet bounds, shape A (SliceFromArray zone:
-    // trust+memory; reference/VM Unsupported -- no such zone there).
-    check_row("sliceggetA_ok", &slice_a_prog(vec![ret_stmt(slice_get(var(1), int(1)))]), V(20), U, V(20), U);
-    check_row("sliceggetA_oob", &slice_a_prog(vec![ret_stmt(slice_get(var(1), int(5)))]), E(Bounds), U, E(Bounds), U);
+    // all four engines since the buf-lifecycle slice; slice writes
+    // copy back into the caller array slot).
+    check_row("sliceggetA_ok", &slice_a_prog(vec![ret_stmt(slice_get(var(1), int(1)))]), V(20), V(20), V(20), V(20));
+    check_row("sliceggetA_oob", &slice_a_prog(vec![ret_stmt(slice_get(var(1), int(5)))]), E(Bounds), E(Bounds), E(Bounds), E(Bounds));
     check_row(
         "slicesetA_ok",
         &slice_a_prog(vec![
             slice_set(var(1), int(1), int(99)),
             ret_stmt(slice_get(var(1), int(1))),
         ]),
-        V(99), U, V(99), U,
+        V(99), V(99), V(99), V(99),
     );
     check_row(
         "slicesetA_oob",
@@ -384,7 +385,7 @@ fn parity_matrix() {
             slice_set(var(1), int(5), int(99)),
             ret_stmt(int(0)),
         ]),
-        E(Bounds), U, E(Bounds), U,
+        E(Bounds), E(Bounds), E(Bounds), E(Bounds),
     );
 
     // Shape B (AllocBuf/SliceFromBuf zone: reference+VM+memory;
@@ -878,17 +879,38 @@ fn p8_use_after_free_stays_explicit() {
         ]),
         U, V(3), V(3), V(3),
     );
-    // TryResizeBuf: Unsupported in all four engines (memory names
-    // it "intrinsic TryResizeBuf" -- class asserted
-    // here; exact text pinned in memory_oracle_tests). No engine
-    // fabricates a resized buffer or silently keeps the old view.
+    // TryResizeBuf on a freed owner (real 3-arg shape): explicit
+    // error in the value engines -- no fabricated resized buffer,
+    // no silently-kept old view. reference/vm: Type (dead entry,
+    // the same class as freed BufLen above); memory names the
+    // intrinsic Unsupported (class asserted here; exact text
+    // pinned in memory_oracle_tests); trust Unsupported.
     check_row(
-        "p8_resize_unsupported_everywhere",
-        &slice_b_freed_prog(vec![
-            let_stmt(2, SirExpr::StdCall { func: StdFn::TryResizeBuf, args: vec![var(0), int(6)] }),
-            ret_stmt(var(2)),
-        ]),
-        U, U, U, U,
+        "p8_resize_freed_owner",
+        &prog(
+            vec![func(
+                "main",
+                vec![
+                    LocalSlot { name: "b".to_string(), ty: Type::OwnedBuf, qword_count: 1 },
+                    local_slice("s"),
+                    local_arr("st", 1),
+                    local_slice("sts"),
+                    local_int("r"),
+                ],
+                vec![
+                    let_stmt(0, SirExpr::StdCall { func: StdFn::AllocBuf, args: vec![int(3)] }),
+                    let_stmt(1, SirExpr::StdCall { func: StdFn::SliceFromBuf, args: vec![var(0), int(3)] }),
+                    slice_set(var(1), int(0), int(42)),
+                    SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args: vec![var(0)] }),
+                    let_stmt(2, SirExpr::ArrayLit { slot: 2, elems: vec![int(0)] }),
+                    let_stmt(3, SirExpr::StdCall { func: StdFn::SliceFromArray, args: vec![var(2), int(1)] }),
+                    let_stmt(4, SirExpr::StdCall { func: StdFn::TryResizeBuf, args: vec![var(0), int(6), var(3)] }),
+                    ret_stmt(var(4)),
+                ],
+            )],
+            Vec::new(),
+        ),
+        U, ty(), U, ty(),
     );
 }
 
