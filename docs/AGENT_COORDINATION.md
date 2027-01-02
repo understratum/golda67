@@ -5595,3 +5595,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   итогам конвергенции перемерить на
   финальном дереве (3 run'а) - be98faaf
   больше не переиспользовать.
+- 2027-01-02: #301 (A6 срез 7, seeded
+  differential интернера) СМЕРЖЕН
+  coordinator: merge 1f4ced4, head
+  d8cff63 CI 22/22 exact-head. Модель -
+  независимый Rust append-only length-
+  prefixed (seed 0x6a09e667f3bcc909,
+  4 directed + 3 seeded сценария, forged
+  current/foreign owner/epoch); нативные
+  трассы O0-O3 (28) совпали точно по
+  ошибкам/длиннам/view_byte, расхождений
+  нет; программы делены по операциям без
+  потери операций; хэши receipt сверены
+  coordinator лично. Merge-tree vs
+  88dd7d3 чист; инвентарь --check и
+  partition (170) на merged tree current.
+  По правилу владельца A6 выдан СРЕЗ 8
+  (замер+дизайн): стоимость линейного
+  dedup-скана против n (медианы+диапазоны,
+  3 run'а) и дизайн maps-индекса поверх
+  packed records с сохранением epoch-
+  семантики (B1/B2A) и транзакционности;
+  реализация - только после конвергенции
+  maps A3, по сигналу coordinator.
