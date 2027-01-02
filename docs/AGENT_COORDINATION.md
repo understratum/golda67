@@ -5141,3 +5141,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   регенерация; прочие мержи заморожены до
   посадки #282. После мержа #282 - сигнал
   A3 (#284) и этап 2 A7.
+- 2027-01-02: #292 (A6 срез 4, r2_vec_reserve)
+  проверен coordinator: diff 235 строк
+  прочитан целиком, CI 21/21 на 55658b4.
+  Семантика - зеркало builder reserve
+  (required = полная capacity; failed/no-op
+  revision не трогают; overflow LIVE -75);
+  тесты vec_reserve_semantics полные +
+  builder reserve overflow пин. Мерж
+  ПОСТАВЛЕН В ОЧЕРЕДЬ после #282 (freeze):
+  иначе ledger A7 снова устареет от
+  vector.gld; в этап 2 A7 включён шаг 0 -
+  регенерация inventory с учётом #292.
