@@ -5841,3 +5841,31 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (таблица immutable-after-publish),
   T-W1..T-W7 + T-R1 + R-B2, гейт #267
   байт-идентичности в силе.
+- 2027-01-02: #306 (A4 struct-return в
+  движках) прочитан ЦЕЛИКОМ coordinator
+  (движки+3 тестовых файла+контур),
+  реализация принята по существу: SRET
+  backing heap-entry в reference_eval и
+  oracle_vm (bind по имени, SretStore со
+  схемной валидацией, материализация в
+  backing-слот на возврате), StructLit->
+  Array, replay v4 (теги 8/9, ops 34-36,
+  bounded decode); arith.gld не тронут.
+  Пины: 9 литеральных + engine_receipt_
+  pins (20 полей x256 x3 движка, ТЕ ЖЕ
+  спеки/ожидания), r2_arith_core (26
+  кейсов, wrap-контракт value), p8
+  struct-literal+chk_add exact; остаток
+  запинен честно: entry struct-return ->
+  Arity (hidden __sret), array-return
+  compile E0901, контейнерные ноги по-
+  прежнему Unsupported на OwnedBuf
+  lifecycle. CI head 99cb97c 22/22.
+  Merge-tree vs актуальный main b7da90b:
+  конфликт РОВНО в GOLDA_R2_LIMITS.md.
+  A4 выдан resync: merge-only на актуаль-
+  ный tip, regen инвентаря на merged
+  tree отдельным коммитом, --check,
+  пуш с поименными checks. Файл тестов
+  общий с А2 срезом 6: правки локализо-
+  ваны в пинах (resync при его мерже).
