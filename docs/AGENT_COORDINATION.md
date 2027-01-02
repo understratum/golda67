@@ -5246,3 +5246,24 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   отдельным PR), следом этап 2; A1 -
   resync #294 после фикса (шапка на
   новый tip main + фраза §5).
+- 2027-01-02: отчёт A4 (probe u64 в движках,
+  src не тронут) ПРИНЯТ, спот-чек
+  coordinator подтвердил оба гейта:
+  reference_eval value_type без BitInt-arm
+  (catch-all Unsupported) и oracle_vm
+  Ty::from_sir BitInt->Unsupported;
+  memory_oracle уже validate-only.
+  Гипотеза A4 доказана probe'ом (30 форм
+  x 3 движка + replay): семантика u64
+  исполняется точно внутри вызова,
+  блокирует только boundary type-check;
+  internal-only BitInt уже Ok везде.
+  Решение coordinator: validate-only
+  вариант одобрен (~3-6 строк ref,
+  ~1-2 строки vm, replay неизменен);
+  реализация выдана A4 скалярным срезом
+  (шаги 1-5 + регресс internal-only).
+  Struct-return пины #289 НЕ снимаются
+  этим срезом (struct-gap - отдельный
+  срез позже); нормализация на границе
+  не одобрена для первого среза.
