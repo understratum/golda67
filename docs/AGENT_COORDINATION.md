@@ -6066,3 +6066,38 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   тирам - где именно owner-fact (128)
   против memory-place (127). Только
   замер, src/ не трогать.
+- 2027-01-02: A3 ПРОМОУШН РАЗРЕШЁН.
+  Decomposed draft (maps_sets_new.gld в
+  recovery clone): authoritative матрица
+  60/60 O0-O3 + check 60/60, foundation
+  transaction probe зелён; найдены и
+  закрыты регрессиями два дефекта
+  (S_REHASH_PHASE leak, stale validation
+  index bypass), grow-only records/keys
+  validation gate обязателен в протоколе.
+  Benchmark draft n=4000 медианы x3:
+  init 0.008s insert 0.168s present
+  1.077s absent 21.43s (публиковать как
+  есть, порога в срезе нет). Блокеры
+  классифицированы coordinator: (1) 19-
+  словный metadata layout - принимается
+  как transitional pinned layout с
+  пословной таблицей в receipt/docs
+  (формулировка draft/unproved снимается
+  явной таблицей, не доказательством);
+  (2) exploratory aggregated/rehash
+  E0901 на O2/O3 (borrow solver) -
+  ЗАРЕГИСТРИРОВАННЫЙ остаток зоны
+  компилятора, гейтом интеграции НЕ
+  является; authoritative decomposed
+  suite есть гейт. A3 выдан tracked
+  integration: step0 push как есть +
+  merge-only main, draft -> tracked
+  maps_sets.gld, generated copies
+  refresh с той же версии, tracked
+  benchmark x3 на финальном дереве,
+  inventory regen отдельным коммитом,
+  src/ НОЛЬ. Красное на authoritative
+  после интеграции = стоп. После мержа
+  конвергенции A3 снимается гейт среза 9
+  A6.
