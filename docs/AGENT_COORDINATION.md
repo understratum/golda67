@@ -5446,3 +5446,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (source_intrinsic_runtime_matrix_
   spec_exact), нит комментария «22 fields»
   по пути. После мержа A4 - флип C1 P8.
+- 2027-01-02: #297 (A5 шаг 2b) прочитан
+  ЦЕЛИКОМ coordinator (2601 строк), head
+  4b36a30 CI 23/23 exact-head. Реализация
+  принята: project_bits_attach (exact
+  width, inline metadata, inert refusals,
+  zeroing), &mut view receivers, loader
+  derived domain len(lane)*64, paint/
+  is_white с shadow word 7, O(1) pre-
+  return count checks, threading 10 сайтов
+  с rollback-порядком, сюит вынесен в
+  project_bits_tests.gld дословно + T-B11/
+  B11b (12 блоков), CI-гейт
+  bits_container_suite_is_green_at_every_
+  tier, §6.4 критерий 4 честно исправлен
+  13->26 KiB (два битмапа, 32x). Merge-tree
+  vs 059ff63: конфликты РОВНО в
+  limits-inventory.json + GOLDA_R2_LIMITS
+  (обе стороны регенерировали). A5 выдан
+  resync + regen инвентаря на merged tree
+  отдельным коммитом; §8.8 п.10 пере-
+  формулировать (гейт в CI есть с #282;
+  урок - regen на merged tree до мержа).
+  Шаг 3 (Worklist) - после мержа #297.
