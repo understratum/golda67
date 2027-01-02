@@ -233,3 +233,92 @@ bundling also accepts hyphenated absolute paths, with a regression covering that
 case.  Exact commands, hashes, and targeted limitations are recorded there.
 This is not a full R2/compiler completion claim, and no maps/sets convergence is
 included.
+
+## Transitional R2 maps and sets
+
+`maps_sets.gld` provides byte-keyed maps and sets without Agent 6's `Vec`, a
+hidden allocator, or a second byte-storage buffer. The first caller-owned
+`&mut [u8]` slice stores keys. The caller-owned `&mut [int]` slice stores the
+header, slot records, and map word values. A map is therefore `bytes -> word`
+(Golda `int`); a set stores the same byte keys with a zero word value.
+
+### API and ownership
+
+- `map_init` and `set_init` initialize the caller-owned metadata. Reinitializing
+  a valid existing container clears its records and advances `revision`; it
+  cannot reset the revision to resurrect an old root. `map_root_handle` and
+  `set_root_handle` mint fresh root capabilities. `MapHandle` and `SetHandle`
+  are distinct nominal structs; they cannot be substituted for one another or
+  for the internal handle.
+- `map_get` returns `Result[Option[int], int]`, so an absent key is distinct
+  from a stored zero. `map_insert` overwrites an existing value and returns a
+  fresh handle. `map_remove` returns the old value in `Option`, and
+  `map_contains` returns `0` or `1` in `Result[int, int]`. `map_value` reads a
+  value through an entry handle.
+- `set_get` returns `Option[SetHandle]`, `set_insert` is idempotent for a
+  duplicate key, `set_remove` returns `0` or `1`, and `set_contains` returns
+  `0` or `1`. Set duplicates and absent removals do not change the revision.
+- The header is `[owner, revision, used, active, slots, storage_cap, state_cap]`.
+  The declared record capacity is `(state_cap - 7) / 5`; `slots` is the
+  high-water mark (one past the highest nonzero-status record), so records may
+  be sparse. Each record is `[offset, length, hash, value, status]`, with status
+  `0` empty, `1` active, or `2` tombstone. Removal leaves tombstones and never
+  moves or reclaims key bytes.
+- Every successful overwrite, new insertion, removal, explicit grow, and
+  reinitialization bumps `revision`. Handle-mediated operations validate
+  owner, revision, header/capacities, index, and every touched record before
+  access. Stale handles return `-116`; foreign owners return `-18`; malformed
+  state or capacity transitions return `-22`; exhaustion returns `-12`; checked
+  overflow returns `-75`. `container_self_check` performs the deeper
+  whole-container hash/range/duplicate validation for tests and shape changes;
+  ordinary operations do not perform pairwise whole-table scans.
+- `map_grow` and `set_grow` require larger slices over the same caller-owned
+  backing arrays. They return a fresh root and invalidate every old handle.
+  Passing a larger slice without grow is rejected rather than silently adopted.
+  If the record capacity changes, metadata is rehashed in place using only the
+  caller's arrays and one scratch record; key bytes stay in place and tombstones
+  become empty records. Validation, overflow checks, and capacity checks precede
+  the first write, so storage or metadata exhaustion has no partial insertion.
+
+### Complexity
+
+Ordinary handle-mediated operations do not rescan the whole container. Header
+and anchor checks are constant-time; a linear probe is O(record capacity) in
+the worst case, with expected constant probe length when the load is bounded
+and hashes are well distributed. Explicit `container_self_check`,
+reinitialization, and capacity-changing growth retain whole-container
+validation; pairwise overlap and duplicate checks can therefore be quadratic
+in the record count. The differential benchmark in
+`benchmarks/maps_sets_differential.py` measures the ordinary paths without that
+global validation tax.
+
+The hash is a deterministic polynomial hash (`131`, modulus `1000000007`).
+Lookup uses deterministic linear probing over the declared record capacity;
+tombstones are skipped and an empty slot terminates the probe. The first
+insertion uses slot zero as an anchor, with an active-anchor comparison to keep
+that entry reachable without changing the normal probe order for other keys.
+After a hash and length match, the full key is compared byte-for-byte; distinct
+colliding keys therefore never alias. The collision tests include a real
+polynomial-hash collision and remove/reinsert checks for both keys.
+
+No borrowed views are exposed in this increment. `set_get` returns a
+revisioned handle, not a raw slice, and every handle-mediated access revalidates
+its owner, revision, header, anchor, and touched records after mutation.
+`container_self_check` provides the explicit whole-container validation.
+Caller-owned raw slices are not capabilities. As with other slice APIs,
+supplying larger slices over the *same* backing arrays is a caller contract;
+capacity checks do not prove pointer identity.
+
+**TODO merge:** convergence with Agent 6's Vec/builder/arenas foundation is a
+separate slice after #284. Do not introduce a hidden `Vec` dependency in this
+file; this resync does not include that convergence.
+
+Run the suite with:
+
+```sh
+target/debug/golda test -O0 selfhost/core/maps_sets.gld
+```
+
+The Rust integration harness `tests/maps_sets_core_tests.rs` runs the same 32
+tests at O0, O1, O2, and O3 and checks the nominal-handle compile failure.
+Verification details are in `selfhost/core/maps_sets_receipt.json`.
