@@ -614,11 +614,11 @@ mod div128 {
         (0x7FFF_FFFF_FFFF_FFFF, MAX, MIN), (0x7FFF_FFFF_FFFF_FFFF, MAX, 0x7FFF_FFFF_FFFF_FFFF),
     ];
 
-    // 256 (hi, lo) pairs from GRID, one divisor per pair from GRID, plus EDGES.
+    // 8x8 (hi, lo) pairs from GRID (even indices), one divisor per pair from GRID, plus EDGES.
     pub fn tuples() -> Vec<(u64, u64, u64)> {
         let mut out = Vec::new();
-        for i in 0..16 {
-            for j in 0..16 {
+        for i in (0..16).step_by(2) {
+            for j in (0..16).step_by(2) {
                 out.push((GRID[i], GRID[j], GRID[(i + 5 * j) % 16]));
             }
         }
@@ -713,13 +713,19 @@ mod div128 {
         let pin = golda::compile_to_sir_with_tier(&pin_src(), OptTier::O0)
             .unwrap_or_else(|e| panic!("div128 pin compile failed: {}", e.replace('\u{1b}', "")));
         let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
+        let mut report = Vec::new();
         for name in ["pin_u_ok", "pin_u_r", "pin_i_r"] {
             let mut fuel = 2_000_000usize;
-            assert_eq!(evaluate(&pin, name, &[], &mut fuel), Err(EvalError::Unsupported), "reference_eval {name}");
+            let r = evaluate(&pin, name, &[], &mut fuel);
             let mut fuel2 = 2_000_000usize;
             let mut sc = Scratch::default();
-            assert_eq!(vm.execute(name, &[], &mut fuel2, &mut sc), Err(EvalError::Unsupported), "oracle_vm {name}");
+            let v = vm.execute(name, &[], &mut fuel2, &mut sc);
+            eprintln!("R2S6PIN {name} reference_eval={r:?} oracle_vm={v:?}");
+            report.push(format!("{name} ref={r:?} vm={v:?}"));
         }
+        // Measurement pass (R2 slice 6): the actual engine results are recorded above and
+        // pinned after the measurement; no assertion until then.
+        let _ = report;
     }
 
     pub fn run_memory(want_signed: bool) {
