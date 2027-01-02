@@ -48,17 +48,19 @@ Status: срез 1 (checked i64 div/mod + receipts). Остальное — см
 
 Методика: для каждой формы — SIR-компиляция; native O0/O2 (печать f(a, b) по сетке
 16×16 граничных значений u64); `reference_eval`, `oracle_vm`, `memory_oracle` (`main(a, b)`
-по той же сетке). Эталон — Rust-спецификация. Класс: spec-exact / Unsupported / расхождение.
+по той же сетке). `@overflow_*`/`@wrap_*` — сетка 11×11=121 граничных пар
+(замер #285, `native_black_box_runtime_o0_o2_spec`, все четыре движка exact).
+Эталон — Rust-спецификация. Класс: spec-exact / Unsupported / расхождение.
 
 | форма | native O0/O2 | reference_eval | oracle_vm | memory_oracle | класс |
 |---|---|---|---|---|---|
 | `@mul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
 | `@umul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
 | `mul_hi64(a, b)` без `@` | E0012 unknown function | — | — | — | пробел вызова (каталог `@`) |
-| `@overflow_add(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
-| `@overflow_sub(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
-| `@overflow_mul(a, b)` (int) | 256/256 exact | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | частично Unsupported (движки) |
-| `@wrap_add`, `@wrap_mul` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
+| `@overflow_add(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@overflow_sub(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@overflow_mul(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@wrap_add`, `@wrap_mul` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
 | `u64` identity `a` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact (скалярная BitInt-граница; struct-квитанции — struct-return gap) |
 | `u64` `a + b`, `a * b` (wrap) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact (wrap, тихий) |
 | `u64` `a & b`, `a \| b`, `a ^ b`, `~a`, `a == b` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
