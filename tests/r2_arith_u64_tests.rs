@@ -698,33 +698,39 @@ mod div128 {
         check_native(&lines, &format!("native_{}", tag.to_uppercase()));
     }
 
-    fn pin_src() -> String {
+    // One program per pinned function: main calls exactly that function, so it is present in SIR
+    // (an unreachable pin is MissingFunction, not a measurement of the engine gap).
+    const PINS: &[(&str, &str, &str)] = &[
+        ("pin_u_ok", "bool", "let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.ok"),
+        ("pin_u_r", "u64", "let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.r"),
+        ("pin_i_r", "int", "let q = chk_div128_i64((-1), (0x0), (0x7))\n    return q.r"),
+    ];
+
+    fn pin_src(name: &str, ret: &str, body: &str) -> String {
         let mut src = String::from(super::CORE);
-        src.push_str("fn pin_u_ok() -> bool {\n    let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.ok\n}\n");
-        src.push_str("fn pin_u_r() -> u64 {\n    let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.r\n}\n");
-        src.push_str("fn pin_i_r() -> int {\n    let q = chk_div128_i64((-1), (0x0), (0x7))\n    return q.r\n}\n");
-        src.push_str("fn main() {\n    println(pin_u_ok())\n}\n");
+        src.push_str(&format!("fn {name}() -> {ret} {{\n    {body}\n}}\n"));
+        src.push_str(&format!("fn main() {{\n    println({name}())\n}}\n"));
         src
     }
 
-    // Pinned Unsupported: struct-returning receipts (the measured engine gap, PR #289 and
-    // slice 4). Support is owned by A4 and is not lifted here.
+    // Struct-return receipts in reference_eval / oracle_vm: measured result per pin (see the
+    // R2S6PIN lines in the slice 6 measurement). Support is owned by A4 and is not lifted here.
     pub fn run_engine_pins() {
-        let pin = golda::compile_to_sir_with_tier(&pin_src(), OptTier::O0)
-            .unwrap_or_else(|e| panic!("div128 pin compile failed: {}", e.replace('\u{1b}', "")));
-        let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
         let mut report = Vec::new();
-        for name in ["pin_u_ok", "pin_u_r", "pin_i_r"] {
+        for (name, ret, body) in PINS {
+            let pin = golda::compile_to_sir_with_tier(&pin_src(name, ret, body), OptTier::O0)
+                .unwrap_or_else(|e| panic!("div128 pin {name} compile failed: {}", e.replace('\u{1b}', "")));
+            let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
             let mut fuel = 2_000_000usize;
             let r = evaluate(&pin, name, &[], &mut fuel);
             let mut fuel2 = 2_000_000usize;
             let mut sc = Scratch::default();
             let v = vm.execute(name, &[], &mut fuel2, &mut sc);
             eprintln!("R2S6PIN {name} reference_eval={r:?} oracle_vm={v:?}");
-            report.push(format!("{name} ref={r:?} vm={v:?}"));
+            report.push((name, r, v));
         }
-        // Measurement pass (R2 slice 6): the actual engine results are recorded above and
-        // pinned after the measurement; no assertion until then.
+        // Measurement pass: results are printed above; the pinned assertion is added after
+        // the measured values are known.
         let _ = report;
     }
 
