@@ -13,28 +13,32 @@ permissions:
 
 jobs:
   diag:
-    name: diag-c2-rest-a
+    name: diag-div128
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run shard without fail-fast and summarize
+      - name: Build test binary
+        shell: bash
+        run: cargo test --no-run --test r2_arith_u64_tests > build.txt 2>&1 || true
+      - name: Run each div128 test with timing
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          args="$(python3 tests/support/cargo_test_partition.py --args full-c2-rest-a)"
-          rc=0
-          cargo test --no-fail-fast $args > diag.txt 2>&1 || rc=$?
-          {
-            echo "sha=${GITHUB_SHA} rc=${rc}"
-            echo '```'
-            grep -E "^test .* FAILED$|Running tests/|test result: FAILED|error\[|^error" diag.txt | head -60
-            echo '```'
-            echo '```'
-            grep -A12 "^---- " diag.txt | head -c 9000
-            echo '```'
-          } > comment.md
-          gh pr comment 305 --body-file comment.md || true
+          : > report.md
+          for t in r2_div128_native_all_tiers_match_rust_spec r2_div128_engine_pins_unsupported_struct_return r2_div128_memory_oracle_matches_spec r2_u64_and_wide128_receipts_match_native_and_pin_engine_gaps; do
+            start=$(date +%s)
+            rc=0
+            timeout 1500 cargo test --test r2_arith_u64_tests $t -- --exact > out_$t.txt 2>&1 || rc=$?
+            end=$(date +%s)
+            {
+              echo "### $t rc=$rc secs=$((end-start))"
+              echo '```'
+              grep -E "panicked|assert|FAILED|test result|memory_oracle|error" out_$t.txt | head -c 2500
+              echo '```'
+            } >> report.md
+          done
+          gh pr comment 305 --body-file report.md || true
           exit 0
