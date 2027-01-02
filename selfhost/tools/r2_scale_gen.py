@@ -136,7 +136,59 @@ def emit(rung: int, shape: str) -> str:
         return dense(rung)
     if shape == "spread":
         return spread(rung)
+    if shape.startswith("fan"):
+        return fan(rung, int(shape[3:]))
     raise SystemExit(f"unknown shape {shape}")
+
+def fan(rung: int, per: int) -> str:
+    """Back-to-front chain with `per` objects per function (stage-4 discriminant axis, M2).
+
+    spread pins per=50 and tree pins per=2, so on those shapes object count and function count
+    always move together and no single run can say which axis a cost tracks. fan(per) holds the
+    object count fixed while the function count (and the per-function size) varies. Emission is
+    back-to-front for the same E0012 reason as spread.
+    """
+    functions = (rung + per - 1) // per
+    parts = [HEADER.format(rung=rung, shape=f"fan{per}", objects=rung)]
+    for f in reversed(range(functions)):
+        parts.append(f"fn ladder{f:05d}() -> int {{\n")
+        start = f * per
+        stop = min(rung, start + per)
+        for index in range(start, stop):
+            parts.append(object_block(index, *object_kind(index)))
+        callee = f"ladder{f + 1:05d}()" if f + 1 < functions else "0"
+        parts.append(f"    return {callee} + 1\n}}\n")
+    parts.append("fn main() -> int {\n    return ladder00000()\n}\n")
+    return "".join(parts)
+
+
+def owner_trip(form: str, trips: int) -> str:
+    """One main() threading linear owners through an identity transit helper (stage-4 M3).
+
+    form "one": a single ownership chain b0 -> b1 -> ... -> bN, each step a fresh let-binding
+    (a new SirFunc local, hence a new owner-fact in sir_lifetime verify); form "two": two such
+    chains interleaved in the same main, `trips` round-trips per owner. Final bindings are freed
+    as statements, so by construction the only refusal this shape invites is a budget refusal.
+    """
+    body = []
+    if form == "one":
+        body.append("    let b0000: OwnedBuf = empty_buf()\n")
+        for i in range(1, trips + 1):
+            body.append(f"    let b{i:04d}: OwnedBuf = transit(b{i - 1:04d})\n")
+        body.append(f"    free_buf(b{trips:04d})\n")
+    elif form == "two":
+        body.append("    let a0000: OwnedBuf = empty_buf()\n")
+        body.append("    let b0000: OwnedBuf = empty_buf()\n")
+        for i in range(1, trips + 1):
+            body.append(f"    let a{i:04d}: OwnedBuf = transit(a{i - 1:04d})\n")
+            body.append(f"    let b{i:04d}: OwnedBuf = transit(b{i - 1:04d})\n")
+        body.append(f"    free_buf(a{trips:04d})\n")
+        body.append(f"    free_buf(b{trips:04d})\n")
+    else:
+        raise SystemExit(f"unknown owner_trip form {form}")
+    return ("fn transit(b: OwnedBuf) -> OwnedBuf {\n    return b\n}\n"
+            "fn main() -> int {\n" + "".join(body) + "    return 0\n}\n")
+
 
 
 def stats(rung: int, shape: str, text: str) -> dict:
@@ -182,7 +234,7 @@ def load_ledger() -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rung", type=int, default=127, help="total objects in the generated program")
-    ap.add_argument("--shape", choices=("dense", "spread", "tree"), default="dense")
+    ap.add_argument("--shape", choices=("dense", "spread", "tree", "fan1", "fan8", "fan32"), default="dense")
     ap.add_argument("--out", help="write here instead of stdout")
     ap.add_argument("--check", nargs="*", default=None, metavar="FILE",
                     help="verify each committed fixture equals the generator output for its header rung/shape")
@@ -198,7 +250,30 @@ def main() -> int:
             print("LADDER_LITERAL_TABLE_MISMATCH " + ", ".join(missing), file=sys.stderr)
             return 1
         print(f"LADDER_LITERAL_TABLE width_pairs_in_fixture={found} cycle={len(CYCLE)} OK")
+        fan_problems = selfcheck_fan()
+        if fan_problems:
+            print("FAN_SELFCHECK_MISMATCH " + ", ".join(fan_problems), file=sys.stderr)
+            return 1
+        print("FAN_SELFCHECK per=1,8,32,50 objects=400 order=back-to-front OK")
         return 0
+
+def selfcheck_fan() -> list[str]:
+    """Invariants of the fan axis (stage-4 M2): object count, function count, emission order."""
+    problems = []
+    for per in (1, 8, 32, 50):
+        text = fan(400, per)
+        functions = (400 + per - 1) // per
+        objects = text.count("black_box(")
+        if objects != 400:
+            problems.append(f"fan{per}: objects={objects} != 400")
+        found = text.count("\nfn ladder")
+        if found != functions:
+            problems.append(f"fan{per}: functions={found} != {functions}")
+        first = text.index("fn ladder")
+        if f"fn ladder{functions - 1:05d}" not in text[first:first + 24]:
+            problems.append(f"fan{per}: emission is not back-to-front")
+    return problems
+
 
     if args.report:
         rows = [stats(r, s, emit(r, s)) for r in LADDER for s in SHAPES]
