@@ -387,7 +387,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `tests/project_source_map_tests.rs` | 29 | `order` | 16 |
 | `tests/project_source_map_tests.rs` | 30 | `scratch` | 4096 |
 | `tests/project_source_map_tests.rs` | 82 | `nodes` | 16 |
-| `tests/r2_arith_u64_tests.rs` | 15 | `GRID` | 16 |
+| `tests/r2_arith_u64_tests.rs` | 18 | `GRID` | 16 |
 | `tests/r2_p8_real_driver_tests.rs` | 347 | `state` | 17 |
 | `tests/random_io_runtime_tests.rs` | 13 | `bytes` | 144 |
 | `tests/random_io_runtime_tests.rs` | 161 | `bytes` | 160 |

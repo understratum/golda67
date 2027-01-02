@@ -265,14 +265,14 @@ fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,
 }
 fn value_type(v:&Value,t:&Type)->Result<(),EvalError> {
     match (v,t) {
-        (Value::Int(_),Type::Int(_))|(Value::Bool(_),Type::Bool)|(Value::FloatBits(_),Type::Float(_))|(Value::Void,Type::Void)=>Ok(()),
+        (Value::Int(_),Type::Int(_))|(Value::Int(_),Type::BitInt{bits:1..=64,..})|(Value::Bool(_),Type::Bool)|(Value::FloatBits(_),Type::Float(_))|(Value::Void,Type::Void)=>Ok(()),
         (Value::Array(elems),Type::Array(elem,len))=>{
             if elems.len()!=*len { return Err(EvalError::Type); }
             for el in elems { value_type(el,elem)?; }
             Ok(())
         },
         (Value::Heap(_),Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight)|(Value::Slice{..},Type::Slice{..})=>Ok(()),
-        (_,Type::Int(_)|Type::Bool|Type::Float(_)|Type::Void|Type::Array(..))=>Err(EvalError::Type),
+        (_,Type::Int(_)|Type::BitInt{bits:1..=64,..}|Type::Bool|Type::Float(_)|Type::Void|Type::Array(..))=>Err(EvalError::Type),
         _=>Err(EvalError::Unsupported),
     }
 }
