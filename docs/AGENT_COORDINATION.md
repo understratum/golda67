@@ -5994,3 +5994,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   капа с GLDMAP2 clean break - решение
   шага 5, зафиксировано); T-M1..T-M6,
   T-G5 замером.
+- 2027-01-02: A5 шаг 4 - ENVIRONMENT
+  BLOCK, решение coordinator. Песочница
+  пересоздана, cargo/rustc/target/debug
+  отсутствуют, egress static.rust-lang.org
+  закрыт. Step-0 sync ПРИНЯТ: ветка на
+  64cd438, diff vs main пуст, ledger
+  --check current (528, fp dbeea261),
+  partition 170 (python); старые копии в
+  /tmp/rescue - вне репо, не потеряны.
+  Маршрут верификации: (а) ПРЕДПОЧТИТЕЛЬНО
+  восстановить тулчейн npm-маршрутом A4
+  из #306 - пакеты @rustbin/*-1.88.0-
+  x86_64-unknown-linux-gnu с
+  registry.npmjs.org (egress разрешён;
+  1.101.0 на npm нет, 1.88.0 есть);
+  A/B байт-гейты валидны одним бинарём,
+  абсолютные байты перевыводятся, CI -
+  авторитет для мержа. (б) FALLBACK:
+  staged-коммиты с явной маркировкой
+  unverified-locally, малыми шагами
+  (word 7 отдельно), верификация - CI
+  23 чека на PR; coordinator мержит
+  только зелёное; два одинаковых слепых
+  красных CI -> стоп-кейс. Поверхность
+  конверсии word 7 в 4 сайта принята
+  как план; stride 8 остаётся. Генератор
+  фикстур гейта #267 (fan1024/fan4095)
+  обязан зайти в репо отдельным
+  python-проверяемым коммитом - гейт не
+  должен жить в /tmp.
