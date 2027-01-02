@@ -36,7 +36,7 @@ jobs:
             {
               echo "### $t rc=$rc secs=$((end-start))"
               echo '```'
-              grep -E "panicked|assert|FAILED|test result|memory_oracle|error" out_$t.txt | head -c 2500
+              grep -E "R2S6PIN|panicked|assert|FAILED|test result|memory_oracle|error" out_$t.txt | head -c 2500
               echo '```'
             } >> report.md
           done
