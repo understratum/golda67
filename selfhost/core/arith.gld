@@ -207,3 +207,88 @@ fn wide_add_i128(ah: int, al: u64, bh: int, bl: u64) -> ChkWideI {
     let ov = ((ah >> 63) == (bh >> 63)) and ((hi_res >> 63) != (ah >> 63))
     return new ChkWideI { ok: not ov, hi: hi_res, lo: lo }
 }
+
+// ---- Slice 6: 128/64 division (unsigned and trunc-signed) ----
+// Long division by word: q_hi, r1 = div(hi, d); then q_lo, r = div from start remainder r1 over lo.
+// Each stage is the slice-3 restoring division (div_u64_core, 8 chunks of 8 steps, measured
+// exact at native O0-O3). The 128-bit state variant (5-field struct, 4-step leaves) failed the
+// native O2/O3 borrow solver work limit (E0901, measured in PR #305 diag), so it is not used.
+
+// Same 64 restoring steps as div_u64_core, starting from remainder r0 (requires r0 < b).
+fn div_u64_from(r0: u64, a: u64, b: u64) -> DivSt {
+    let c0 = div_s8(r0, (0x0), a, b)
+    let c1 = div_s8(c0.r, c0.q, c0.x, b)
+    let c2 = div_s8(c1.r, c1.q, c1.x, b)
+    let c3 = div_s8(c2.r, c2.q, c2.x, b)
+    let c4 = div_s8(c3.r, c3.q, c3.x, b)
+    let c5 = div_s8(c4.r, c4.q, c4.x, b)
+    let c6 = div_s8(c5.r, c5.q, c5.x, b)
+    let c7 = div_s8(c6.r, c6.q, c6.x, b)
+    return c7
+}
+
+// 128/64 unsigned restoring division of (hi:lo) by b != 0. Returns quotient (qh, ql), remainder r.
+struct Div128St { qh: u64, ql: u64, r: u64 }
+
+fn div128_core(hi: u64, lo: u64, b: u64) -> Div128St {
+    let h = div_u64_core(hi, b)
+    let l = div_u64_from(h.r, lo, b)
+    return new Div128St { qh: h.q, ql: l.q, r: l.r }
+}
+
+// Unsigned 128/64 receipts: ok = (d != 0); zeros when not ok.
+struct ChkDiv128U { ok: bool, qhi: u64, qlo: u64, r: u64 }
+
+fn chk_div128_u64(hi: u64, lo: u64, d: u64) -> ChkDiv128U {
+    if d == 0 {
+        return new ChkDiv128U { ok: false, qhi: (0x0), qlo: (0x0), r: (0x0) }
+    }
+    let st = div128_core(hi, lo, d)
+    return new ChkDiv128U { ok: true, qhi: st.qh, qlo: st.ql, r: st.r }
+}
+
+// nz64(v) = 1 iff v != 0 (the top bit of v | -v is set exactly when v != 0).
+fn nz64(v: u64) -> u64 {
+    return ((v | ((0x0) - v)) >> 63) & 1
+}
+
+// Conditional two's-complement negation for n in {0, 1}: (x ^ m) + n, m = all-ones when n = 1.
+fn cneg_lo(l: u64, n: u64) -> u64 {
+    let m = (0x0) - n
+    return (l ^ m) + n
+}
+
+// High word of the conditional negation of (h:l): carry out of the low word is n & (low == 0).
+fn cneg_hi(h: u64, l: u64, n: u64) -> u64 {
+    let m = (0x0) - n
+    let lo1 = (l ^ m) + n
+    let c = n & ((0x1) - nz64(lo1))
+    return (h ^ m) + c
+}
+
+// Signed 128/64 trunc receipts (value = hi * 2^64 + lo, hi signed; divisor int).
+// Quotient magnitude by unsigned restoring division on |dividend| and |divisor|;
+// quotient sign = sign(a) xor sign(d); remainder sign = sign(a) (trunc).
+// ok = false iff d == 0 or (a == -2^127 and d == -1); then all fields are 0.
+struct ChkDiv128I { ok: bool, qhi: int, qlo: u64, r: int }
+
+fn chk_div128_i64(hi: int, lo: u64, d: int) -> ChkDiv128I {
+    if d == 0 {
+        return new ChkDiv128I { ok: false, qhi: 0, qlo: (0x0), r: 0 }
+    }
+    let ov = (hi == (-9223372036854775807 - 1)) and (lo == (0x0)) and (d == (-1))
+    if ov {
+        return new ChkDiv128I { ok: false, qhi: 0, qlo: (0x0), r: 0 }
+    }
+    let na = @int_cast(u64, (hi >> 63) & 1)
+    let nd = @int_cast(u64, (d >> 63) & 1)
+    let mh = cneg_hi(@int_cast(u64, hi), lo, na)
+    let ml = cneg_lo(lo, na)
+    let dm = cneg_lo(@int_cast(u64, d), nd)
+    let st = div128_core(mh, ml, dm)
+    let nq = na ^ nd
+    let qh = cneg_hi(st.qh, st.ql, nq)
+    let ql = cneg_lo(st.ql, nq)
+    let rr = cneg_lo(st.r, na)
+    return new ChkDiv128I { ok: true, qhi: @int_cast(int, qh), qlo: ql, r: @int_cast(int, rr) }
+}
