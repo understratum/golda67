@@ -147,7 +147,20 @@ def build() -> dict:
     capacities: dict[int, int] = {}
     for row in table:
         capacities[row["capacity"]] = capacities.get(row["capacity"], 0) + 1
+    # Split every count by tree zone. Without it the headline numbers read as if they described the
+    # shipped model, while about half of the capacity-16 rows are test fixtures: #289 added
+    # `const GRID: [u64; 16]` in tests/r2_arith_u64_tests.rs and the capacity-16 count went up by one
+    # without the compiler gaining anything. The split is computed here so the report cannot drift
+    # away from it.
+    def zone(rows):
+        b0 = sum(1 for r in rows if not r["file"].startswith("tests/"))
+        return dict(b0=b0, tests=len(rows) - b0)
+
+    cap16 = [r for r in table if r["capacity"] == 16]
     headline = dict(
+        zones=dict(b0="src/, runtime/, selfhost/", tests="tests/ fixtures, not shipped limits"),
+        mask_by_zone=zone(mask), table_by_zone=zone(table), budget_by_zone=zone(budget),
+        capacity16_by_zone=zone(cap16),
         mask_word_domains=sorted({r["domain"] for r in mask}),
         widest_object_domain=max((r["domain"] for r in mask), default=0),
         mask_sites=len(mask), mask_sites_unproven=len(unbounded),
@@ -197,12 +210,18 @@ def markdown(inventory: dict) -> str:
            "\n## Headline\n",
            f"- fixed mask word domains: **{', '.join(str(d) for d in h['mask_word_domains'])}** "
            f"(objects/bytes addressable per word); widest object domain **{h['widest_object_domain']}**",
+           f"- by tree zone (`b0` = src/ + runtime/ + selfhost/, `tests` = tests/ fixtures): mask "
+           f"{h['mask_by_zone']['b0']} b0 + {h['mask_by_zone']['tests']} tests; table "
+           f"{h['table_by_zone']['b0']} b0 + {h['table_by_zone']['tests']} tests; budget "
+           f"{h['budget_by_zone']['b0']} b0 + {h['budget_by_zone']['tests']} tests",
            f"- mask sites {h['mask_sites']}, of which **{h['mask_sites_unproven']}** have no bound within "
            f"3 lines (the ±6-line window used by `r2_wrap_gates.py` is the gate of record)",
            f"- fixed capacity histogram (capacity: sites): "
            f"{', '.join(f'{k}: {v}' for k, v in h['capacity_hist'].items())}",
-           f"- **{h['fixed_collections_at_16']}** fixed-size collections of 16 elements (the R1-GROW row: "
-           f"`ArrayList.items: [int; 16]` and friends)",
+           f"- **{h['fixed_collections_at_16']}** fixed-size collections of 16 elements = "
+           f"{h['capacity16_by_zone']['b0']} in b0 sources + {h['capacity16_by_zone']['tests']} in tests/ "
+           f"fixtures (the R1-GROW row: `ArrayList.items: [int; 16]` and friends; only the b0 half is a "
+           f"claim about shipped limits)",
            f"- named budget diagnostics ({len(h['named_budgets'])} shown of {inventory['counts']['budget']}): "
            f"{'; '.join(h['named_budgets'][:12])}", ""]
     out.append("\n## Mask sites without a nearby bound (silent-wrap candidates)\n")

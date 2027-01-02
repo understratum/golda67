@@ -3,12 +3,20 @@
     "budget": 89,
     "mask": 63,
     "mask_unbounded": 38,
-    "table": 341
+    "table": 342
   },
-  "fingerprint": "4ddd944f985d3fdd",
+  "fingerprint": "acbf1e01137d79e0",
   "headline": {
+    "budget_by_zone": {
+      "b0": 85,
+      "tests": 4
+    },
+    "capacity16_by_zone": {
+      "b0": 32,
+      "tests": 31
+    },
     "capacity_hist": {
-      "16": 62,
+      "16": 63,
       "32": 23,
       "64": 27,
       "128": 10,
@@ -17,7 +25,11 @@
       "512": 15,
       "4096": 30
     },
-    "fixed_collections_at_16": 62,
+    "fixed_collections_at_16": 63,
+    "mask_by_zone": {
+      "b0": 59,
+      "tests": 4
+    },
     "mask_sites": 63,
     "mask_sites_unproven": 38,
     "mask_word_domains": [
@@ -52,7 +64,15 @@
       "owner-fact budget exceeded",
       "parameter-contract work budget exceeded"
     ],
-    "widest_object_domain": 128
+    "table_by_zone": {
+      "b0": 137,
+      "tests": 205
+    },
+    "widest_object_domain": 128,
+    "zones": {
+      "b0": "src/, runtime/, selfhost/",
+      "tests": "tests/ fixtures, not shipped limits"
+    }
   },
   "mask_domains": [
     8,
@@ -3418,6 +3438,15 @@
       "group": "rust",
       "line": 82,
       "name": "nodes"
+    },
+    {
+      "capacity": 16,
+      "code": "const GRID: [u64; 16] = [",
+      "family": "table",
+      "file": "tests/r2_arith_u64_tests.rs",
+      "group": "rust",
+      "line": 15,
+      "name": "GRID"
     },
     {
       "capacity": 144,
