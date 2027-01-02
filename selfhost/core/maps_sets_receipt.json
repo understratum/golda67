@@ -1,7 +1,8 @@
 {
   "zone": "A1d/A2",
-  "base": "be98faaf3572b781eafba7ec044aec3bdad3a472",
-  "main_base": "922f03891ce9adc58d7198ca08ccf0d559ab44fd",
+  "base": "6509064ffb05896f1b4c7ec4227febc29b6ba81c",
+  "main_base": "e8f45ba57634e92af00176efcbf0b140ba060e31",
+  "verified_tree": "6509064ffb05896f1b4c7ec4227febc29b6ba81c",
   "implementation": "selfhost/core/maps_sets.gld",
   "storage": "caller-owned byte slice for keys and caller-owned int slice for metadata and word values; no Vec",
   "complexity": {
@@ -19,20 +20,22 @@
       "O2",
       "O3"
     ],
-    "stress": "deterministic map growth/tombstone harness passed at O0, O1, O2, and O3 on the merged tree"
+    "stress": "deterministic map growth/tombstone/reinsert/self-check harness passed at O0, O1, O2, and O3 on verified tree 6509064ffb05896f1b4c7ec4227febc29b6ba81c"
   },
   "rust_suite": {
     "command": "cargo test --test maps_sets_core_tests",
-    "result": "2 passed; 0 failed",
+    "result": "2 passed; 0 failed on verified tree 6509064ffb05896f1b4c7ec4227febc29b6ba81c",
     "includes": "nominal-handle E0100 and the native Golda suite at every optimization tier"
   },
   "interner_suite": {
     "command": "cargo test --test interner_core_tests",
-    "result": "3 passed; 0 failed"
+    "result": "3 passed; 0 failed on verified tree 6509064ffb05896f1b4c7ec4227febc29b6ba81c"
   },
-  "partition_check": "170 direct tests, exactly one chunk each",
+  "partition_check": "170 direct tests, exactly one chunk each on verified tree 6509064ffb05896f1b4c7ec4227febc29b6ba81c",
   "differential_benchmark": {
     "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-resync-main922-bench1.json",
+    "measurement_tree": "be98faaf3572b781eafba7ec044aec3bdad3a472",
+    "measurement_label": "be98faaf",
     "lookups_per_mode": 4000,
     "sizes": [
       250,
@@ -93,7 +96,7 @@
       1.86454,
       2.625369
     ],
-    "result": "three sequential uncontended runs on the final merged tree; primary run shown; one insert_total_ms doubling ratio (4.077692x, run 3 at n=2000) exceeded 4x, all other observed doubling ratios were below 4x; timings differ from ba84363 and show run-to-run variance",
+    "result": "three sequential uncontended runs on measurement tree be98faaf3572b781eafba7ec044aec3bdad3a472; primary run shown; one insert_total_ms doubling ratio (4.077692x, run 3 at n=2000) exceeded 4x, all other observed doubling ratios were below 4x; timings differ from ba84363 and show run-to-run variance; retained for verified tree 6509064ffb05896f1b4c7ec4227febc29b6ba81c because the implementation, Rust test, and benchmark files have an empty diff against ba84363",
     "run_count": 3,
     "run_artifacts": [
       "/tmp/maps-resync-main922-bench1.json",
