@@ -517,6 +517,24 @@ dropped, see §4.2 note 8 and §8.1.
    That is the shape step 2's loader patch will take; the patch as written first (owners inside
    `project_graph`) was reverted rather than shipped at two tiers out of four.
 
+10. **`project_bits_attach` is the lane constructor, and three things about it are measured** (step 2b).
+   (a) *Exact width.* `words` must be exactly `project_bits_words_for(nbits)` long, because
+   `project_bits_refuse` compares the receiver length against `state[1]`; a padded array attaches and
+   then answers `-22` forever. The loader therefore derives the domain **from the lane** — `nbits =
+   len(grey) * 64` — which makes exactness structural and lets a caller oversize a lane harmlessly.
+   (b) *`&mut` receivers.* All three view forms take `&mut [int]`, not `&[int]`: a lane caller holds a
+   mutable slice, and a shared receiver forces a shared-from-mutable reborrow that lives beside the
+   mutable alias — `E0901: mutable and shared views of one object are live together` (measured; the
+   reads do not write the words, so this is purely a receiver-type consequence). (c) *One handle for
+   the traversal.* `set`/`clear`/`read` never advance `state[3]`; only `reset` does (note 7), which is
+   what lets `project_graph` take one handle at `attach` and keep it to the return. Pinned in
+   `project_loader.gld`'s walk test (`bstate[3] == 0` after twelve mutations).
+   Finally: **`test` blocks in an imported module are compiled into every importer.** With the suite
+   beside the API, `project_bundle.gld` at `-O0` measured 88 522 bytes against 29 522 before the
+   container was imported; the suite now lives in `selfhost/core/project_bits_tests.gld` and the
+   bundler is 50 090 bytes. The container API is still ~20 KB of that, which is the honest price of
+   the representation change.
+
 ### 4.3 Key → record map (`selfhost/core/project_map.gld`)
 
 Replaces the O(n²) scans (§2.1) and makes the identity explicit.
@@ -710,7 +728,7 @@ const-folded `0 == (2 % 2)`).
 | ID | Scale | Proves |
 | --- | --- | --- |
 | T-G1 | `n = 10 000` (2.4× cap), chain | completes under a raised budget; failure mode is a *budget*, not an arithmetic wall |
-| T-G2 | `n = 100 000`, random DAG, `m = 10n` | worklist peak ≤ declared bound; colour = 12 500 B (vs 781 KiB word-per-node); wall within the §6.4 exit criteria |
+| T-G2 | `n = 100 000`, random DAG, `m = 10n` | worklist peak ≤ declared bound; colour = 25 000 B as two bitmaps, 12 500 B each (vs 781 KiB word-per-node); wall within the §6.4 exit criteria |
 | T-G3 | `n = 1 000 000`, paths ≈ 64 MiB, sources = 0 | the 4096 wall is gone; `path_bytes > 1 MiB` now needs an explicit raise ⇒ must diagnose `-36` naming the limit |
 | T-G4 | fan-out star, `n = 100 000` | one node with 99 999 children: cursor lives in the worklist, records stay immutable (I13) |
 | T-G5 | 100 000 extents, half overlapping | first-overlap answer **identical** to a reference O(n²) implementation (I9) |
@@ -723,7 +741,14 @@ const-folded `0 == (2 % 2)`).
 2. For `n ∈ {10 000, 100 000}` the driver **completes** where today it returns `-7`.
 3. Artifact preflight **sub-linear per node** at `n = 4095`: today 0.260 ms/node with 13.6×
    growth from `n = 256`; the target is **≤ 2×** growth across the same 16× span.
-4. Colour memory at `n = 100 000` **≤ 13 KiB** (today 781 KiB word-per-node; 64× at every `n`).
+4. Colour memory at `n = 100 000` **≤ 26 KiB** (`ceil(n/64) × 8 B` **per bitmap × two bitmaps** =
+   25 000 B, against 781 KiB word-per-node today ⇒ **32×** at every `n`). *Corrected in step 2b*: this
+   read "≤ 13 KiB; 64× at every `n`", which is the size of **one** bitmap. §4.2 note 2 mandates
+   three colours as two bitmaps (`gray`, `black`) and forbids 2-bit packing, so the reachable target is
+   2 bits/node, not 1. The reduction is 32×, and it is arithmetic on the shipped formula
+   (`selfhost/core/project_bits.gld:65`, `project_bits_words_for`), not a measured allocation — the
+   4096-node cap still binds today, which is what step 5 removes. At the cap: 1024 B of colour for
+   4096 nodes, against 32 768 B of record field.
 5. No test may depend on `ulimit -v < 24 MiB`.
 6. All four ladders reduced to one `budget_grow` call site, and the seven limit copies reduced
    to one `Budget` declaration (grep-countable).
@@ -792,6 +817,12 @@ for f in project_budget project_heap project_publication project_driver_snapshot
          project_binding project_loader; do
   for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/driver/$f.gld | tail -1; done
 done
+# the container and its suite (the suite is a separate file: docs §4.2 note 10)
+for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits.gld | tail -1; done
+for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits_tests.gld | tail -1; done
+# ledger: any edit to a scanned .gld/.rs can shift a recorded line, so regenerate before committing
+python3 selfhost/tools/r2_limits_inventory.py --write --markdown docs/GOLDA_R2_LIMITS.md
+python3 selfhost/tools/r2_limits_inventory.py --check
 for f in project_driver project_bundle_new project_bundle_heap project_bundle_timed; do
   ./target/debug/golda build -O0 selfhost/driver/$f.gld -o /tmp/$f; done
 ```
@@ -819,8 +850,49 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
    `E0901: borrow solver work limit` at -O2 and -O3 in `project_graph`, and every alternative
    receiver shape measured in §4.0's last four rows. It was **reverted** rather than ship a loader
    that is green on two tiers instead of four; `project_loader.gld` is byte-identical to main again.
-   Still open in step 2: the migration itself in caller-owned-array form, the graph-level half of
-   T-B3, and the `#267` byte-identity re-run after them.
+   *Migration landed as step 2b.* `project_graph` now takes `grey` and `black` word lanes beside
+   `stack` and `order`, bound by `project_bits_attach`, and all four colour sites
+   (`project_loader.gld:100,112,131,132`) go through `project_graph_paint` /
+   `project_graph_is_white` instead of the record field. Word 7 stays as a **synced shadow** written
+   from the derived colour, because `project_source_map.gld:51` reads it off an artifact-loaded table
+   where no traversal ran; step 3 deletes the field. Ten call sites were threaded:
+   `project_bundle`, `project_bundle_diagnostic` (wrapper + `main`), `project_heap`,
+   `project_publication`, `project_driver_snapshot` (`_io` signature + `_attempt` owners) and the
+   three inline programs in `tests/project_loader_runtime_tests.rs`,
+   `tests/project_diagnostic_runtime_tests.rs`, `tests/project_source_map_tests.rs`. The graph also
+   gained the O(1) pre-return check note 6 promised — `count(gray) == 0`, `count(black) == order
+   length` — and a lane that cannot cover `len(nodes)/8` nodes answers `-22` before any file opens.
+   The graph-level half of T-B3 landed as an in-file walk test (grey descent, black finish, diamond,
+   self-cycle, out-of-domain refusal), and the `#267` byte-identity gate was re-run after all of it.
+   `selfhost/r1/windows/` is untouched: it is the frozen R1 mirror and keeps its own word-7 copy.
+
+   Measured at the commit that lands step 2b (re-run with §6.6 plus the timing recipe below; do not
+   trust this table, trust the commands):
+
+   | measurement | before (`76339e3`) | after step 2b |
+   | --- | --- | --- |
+   | colour storage per node | 8 B (record word 7) | 2 bits (two dense bitmaps), word 7 kept as a shadow |
+   | colour at `n = 1024` / `4096` / `100\,000` | 8 192 / 32 768 / 800 000 B | 256 / 1 024 / 25 000 B — **32× at every n** |
+   | colour sites in `project_graph` | 5 direct `nodes[… + 7]` reads/writes | 0 direct sites; every read/write goes through `project_graph_paint` / `project_graph_is_white` |
+   | wall `-O0`, fan-out tree, median of 7 | 19.4 ms (n=1024), 145.2 ms (n=4095) | 21.7 ms (**1.12×**), 150.1 ms (**1.03×**) — inside §6.4 criterion 1 |
+   | bundle artifact bytes | 68 609 / 274 366 | identical (`cmp`, plus sha256 prefix) at both n |
+   | `project_bundle.gld` at -O0 | 29 522 B | 50 090 B (88 522 B if the container's `test` blocks stay in the API file) |
+   | `.gld` suites, all four tiers | — | 9 files green at -O0/-O1/-O2/-O3: bits 12, loader 12, bundle 12, diagnostic 16, heap 29, publication 31, snapshot 38, driver 41, budget 8, binding 6 |
+   | Rust suites | driver 16, pub 8, loader 8, p8 5, scale **5 pass / 1 FAIL** | driver **16**, publication **8**, loader **8**, p8 **5**, scale **6**, diagnostic **3**, source map **5** — 51 tests, 0 failures |
+
+   Timing recipe (the same trees for both binaries, so only the representation differs):
+
+   ```sh
+   ./target/debug/golda build -O0 selfhost/driver/project_bundle_timed.gld -o /tmp/timed_after
+   git worktree add --detach /tmp/before2b 76339e3
+   ./target/debug/golda build -O0 /tmp/before2b/selfhost/driver/project_bundle_timed.gld -o /tmp/timed_before
+   # entry.gld imports N stub modules; "project elapsed ns" is on stderr
+   for i in 1 2 3 4 5 6 7; do (cd /tmp/fan4095 && /tmp/timed_before entry.gld >/dev/null); done
+   ```
+
+   Still open after 2b: `project_source_map.gld:51` still reads the shadow rather than `bits_is_black`
+   (it validates artifact-loaded tables, which have no traversal — step 4 owns that), and the record
+   field itself is only removed in step 3.
 3. **Worklist** (§4.1); cursor leaves `word 6`, `word 7` removed from the record ⇒
    record table becomes immutable-after-publish. Fixes §0d. T-W1…T-W7, T-R1, R-B2.
 4. **Map** (§4.3) inside `project_source_map.gld` / `project_map_artifact.gld`; kills the
@@ -846,6 +918,34 @@ the `#267` byte-identity gate keeps its authority at every step.
    arm is sound control flow (the arms are exclusive and both diverge or continue), yet it reports
    `E0201`. This is what forced the single-exit rewrite and is the reason `defer` cannot retire
    container owners.
+
+9. **Four verifier/codegen items from step 2b**, all hit while migrating the loader, none of them
+   driver design:
+   * *A `while` induction variable is not proven non-negative.*
+     `let mut at = 0` → `while at < 4 { … table[at] … }` fails `E0102` with the note "index has proven
+     range [−9223372036854775808..3]" — and putting `assert(at >= 0)` in the body immediately before
+     the index **did not refine it either** (measured, `project_bits.gld` T-B11 draft). The tests use
+     constant indices instead, which is fine for four words but not a pattern that scales; either the
+     loop entry range should survive the back edge or `assert` should refine.
+   * *`&mut` of a `&mut [int]` parameter is rejected with a misleading message.* Taking `&mut param`
+     inside a function whose parameter is already `&mut [int]` answers
+     `E0109: cannot take &mut slice of immutable array … array is not declared mut`, naming a
+     parameter the caller did declare mutable. The fix is to pass the parameter onward; the diagnostic
+     sent me looking for a `mut` keyword on the wrong declaration.
+   * *No forward references.* A helper defined below its caller is `E0012: unknown function`, so the
+     colour helpers had to be hoisted above `project_graph`. Worth a real message ("defined later in
+     this file") instead of "unknown".
+   * *`test` blocks are linked into `golda build` output for importers.* A module's test suite and its
+     helpers are emitted into every program that imports it (measured through §4.2 note 10: 88 522 vs
+     50 090 bytes), so a container that is tested in place makes every driver tool carry its tests.
+     Either exclude `test` blocks from `build`, or every core container needs the file split we just did.
+10. **The limits ledger gate is not enforced by CI.** `r2_limits_inventory_matches_sources`
+    (`tests/r2_scale_gates_tests.rs:71`) failed on merged main at `76339e3` — in the *before* baseline,
+    before step 2b touched anything — with four rows missing (three `selfhost/core/project_bits.gld`
+    test arrays, one `tests/r2_p8_real_driver_tests.rs` array) from two PRs that each passed CI green.
+    The regeneration also catches a line-number shift: adding two lines above a recorded fixed array
+    makes the ledger stale even when the row count is identical, so any edit to a scanned file needs
+    `--write`. Recommend the check run in CI, or the ledger rots silently between steps.
 
 ## 8. Open questions for D-R2 / review
 

@@ -27,8 +27,10 @@ let mut nodes:[int;128]=[0;128]
 let mut state:[int;4]=[0;4]
 let mut stack:[int;16]=[0;16]
 let mut order:[int;16]=[0;16]
+let mut grey:[int;1]=[0;1]
+let mut black:[int;1]=[0;1]
 let mut scratch:[u8;4096]=[u8(0);4096]
-match project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch){
+match project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch){
 Err(code)=>{number(code)\nreturn 1},Ok(count)=>{
 let table:&[int]=(&nodes).slice(0,count*8)
 let sequence:&[int]=(&order).slice(0,count)

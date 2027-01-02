@@ -3,9 +3,9 @@
     "budget": 89,
     "mask": 63,
     "mask_unbounded": 38,
-    "table": 342
+    "table": 347
   },
-  "fingerprint": "acbf1e01137d79e0",
+  "fingerprint": "26012ab5ce63d88f",
   "headline": {
     "budget_by_zone": {
       "b0": 85,
@@ -13,19 +13,19 @@
     },
     "capacity16_by_zone": {
       "b0": 32,
-      "tests": 31
+      "tests": 32
     },
     "capacity_hist": {
-      "16": 63,
+      "16": 64,
       "32": 23,
-      "64": 27,
+      "64": 28,
       "128": 10,
       "144": 32,
       "256": 15,
-      "512": 15,
+      "512": 16,
       "4096": 30
     },
-    "fixed_collections_at_16": 63,
+    "fixed_collections_at_16": 64,
     "mask_by_zone": {
       "b0": 59,
       "tests": 4
@@ -65,8 +65,8 @@
       "parameter-contract work budget exceeded"
     ],
     "table_by_zone": {
-      "b0": 137,
-      "tests": 205
+      "b0": 141,
+      "tests": 206
     },
     "widest_object_domain": 128,
     "zones": {
@@ -1100,6 +1100,33 @@
       "name": "expected"
     },
     {
+      "capacity": 512,
+      "code": "let mut colour: [int; 512] = [0; 512]",
+      "family": "table",
+      "file": "selfhost/core/project_bits_tests.gld",
+      "group": "gld",
+      "line": 259,
+      "name": "colour"
+    },
+    {
+      "capacity": 200,
+      "code": "let mut flags: [int; 200] = [0; 200]",
+      "family": "table",
+      "file": "selfhost/core/project_bits_tests.gld",
+      "group": "gld",
+      "line": 339,
+      "name": "flags"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut model: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/core/project_bits_tests.gld",
+      "group": "gld",
+      "line": 418,
+      "name": "model"
+    },
+    {
       "capacity": 8192,
       "code": "let mut storage: [u8; 8192] = [u8(0); 8192]",
       "family": "table",
@@ -1204,7 +1231,7 @@
       "family": "table",
       "file": "selfhost/driver/project_bundle.gld",
       "group": "gld",
-      "line": 13,
+      "line": 15,
       "name": "scratch"
     },
     {
@@ -1258,7 +1285,7 @@
       "family": "table",
       "file": "selfhost/driver/project_bundle_diagnostic.gld",
       "group": "gld",
-      "line": 30,
+      "line": 32,
       "name": "scratch"
     },
     {
@@ -1294,8 +1321,17 @@
       "family": "table",
       "file": "selfhost/driver/project_loader.gld",
       "group": "gld",
-      "line": 16,
+      "line": 17,
       "name": "metadata"
+    },
+    {
+      "capacity": 80,
+      "code": "let mut nodes: [int; 80] = [0; 80]",
+      "family": "table",
+      "file": "selfhost/driver/project_loader.gld",
+      "group": "gld",
+      "line": 295,
+      "name": "nodes"
     },
     {
       "capacity": 24,
@@ -3274,7 +3310,7 @@
       "family": "table",
       "file": "tests/project_diagnostic_runtime_tests.rs",
       "group": "rust",
-      "line": 50,
+      "line": 52,
       "name": "scratch"
     },
     {
@@ -3373,7 +3409,7 @@
       "family": "table",
       "file": "tests/project_loader_runtime_tests.rs",
       "group": "rust",
-      "line": 116,
+      "line": 118,
       "name": "scratch"
     },
     {
@@ -3427,7 +3463,7 @@
       "family": "table",
       "file": "tests/project_source_map_tests.rs",
       "group": "rust",
-      "line": 30,
+      "line": 32,
       "name": "scratch"
     },
     {
@@ -3436,7 +3472,7 @@
       "family": "table",
       "file": "tests/project_source_map_tests.rs",
       "group": "rust",
-      "line": 82,
+      "line": 84,
       "name": "nodes"
     },
     {
@@ -3447,6 +3483,15 @@
       "group": "rust",
       "line": 15,
       "name": "GRID"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut state: [int; 16] = [0; 16]",
+      "family": "table",
+      "file": "tests/r2_p8_real_driver_tests.rs",
+      "group": "rust",
+      "line": 347,
+      "name": "state"
     },
     {
       "capacity": 144,

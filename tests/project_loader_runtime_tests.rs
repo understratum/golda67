@@ -113,12 +113,14 @@ let mut nodes:[int;64]=[0;64]
 let mut state:[int;4]=[0;4]
 let mut stack:[int;8]=[0;8]
 let mut order:[int;8]=[0;8]
+let mut grey:[int;1]=[0;1]
+let mut black:[int;1]=[0;1]
 let mut scratch:[u8;1024]=[u8(0);1024]
 for i in 0..64{{
-assert(project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).unwrap_or(-1)==1)
-assert(project_graph(host_arg_at(2),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
-assert(project_graph(host_arg_at(3),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
-assert(project_graph(host_arg_at(4),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
+assert(project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).unwrap_or(-1)==1)
+assert(project_graph(host_arg_at(2),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
+assert(project_graph(host_arg_at(3),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
+assert(project_graph(host_arg_at(4),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
 let next=host_open("/dev/null",0)
 assert(next==baseline)
 assert(host_close(next)==0)
