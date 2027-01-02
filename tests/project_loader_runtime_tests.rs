@@ -111,14 +111,16 @@ let mut paths:[u8;4096]=[u8(0);4096]
 let mut sources:[u8;4096]=[u8(0);4096]
 let mut nodes:[int;64]=[0;64]
 let mut state:[int;4]=[0;4]
-let mut stack:[int;8]=[0;8]
+let mut stack:[int;16]=[0;16]
 let mut order:[int;8]=[0;8]
+let mut grey:[int;1]=[0;1]
+let mut black:[int;1]=[0;1]
 let mut scratch:[u8;1024]=[u8(0);1024]
 for i in 0..64{{
-assert(project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).unwrap_or(-1)==1)
-assert(project_graph(host_arg_at(2),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
-assert(project_graph(host_arg_at(3),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
-assert(project_graph(host_arg_at(4),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut scratch).is_err())
+assert(project_graph(host_arg_at(1),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).unwrap_or(-1)==1)
+assert(project_graph(host_arg_at(2),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
+assert(project_graph(host_arg_at(3),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
+assert(project_graph(host_arg_at(4),&mut paths,&mut sources,&mut nodes,&mut state,&mut stack,&mut order,&mut grey,&mut black,&mut scratch).is_err())
 let next=host_open("/dev/null",0)
 assert(next==baseline)
 assert(host_close(next)==0)
@@ -158,6 +160,59 @@ return 0}"#;
         assert_eq!(golda::sir_verify::verify_program(&invalid).err().unwrap().code,"E0901");
         let mut invalid=golda::frontend::SinglePassCompiler::new("fn main()->int{let bytes:[u8;1]=[u8(65)]\nlet data:&[u8]=&bytes\nlet text=bytes_as_str(data)\nreturn 0}",TargetOs::LinuxX86_64).compile_unoptimized().unwrap();let main=&mut invalid.funcs[0];let text=main.locals.iter().position(|s|s.name=="text").unwrap();let slot=main.locals.len();main.locals.push(LocalSlot{name:"laundered".to_string(),ty:Type::Slice{elem:Box::new(Type::BitInt{signed:false,bits:8}),mutable:true},qword_count:2});let tail=main.body.pop().unwrap();main.body.push(SirStmt::Let{slot,init:c(StdFn::FatPtrMake,vec![c(StdFn::FatPtrRawPtr,vec![SirExpr::Var(text)]),c(StdFn::StrLen,vec![SirExpr::Var(text)])])});main.body.push(tail);
         assert_eq!(golda::sir_verify::verify_program(&invalid).err().unwrap().code,"E0901");
+    }
+}
+
+#[test]
+fn bits_container_suite_is_green_at_every_tier(){
+    // Step 2b put the loader's colour onto `Bits`, so the container suite is now a load-bearing gate —
+    // and until this test existed, nothing in CI compiled it: the four tiers were re-measured by hand
+    // through §6.6. It runs `golda test` (the CLI, not `compile_file_*`) because the .gld suite is the
+    // artifact, and it lives in `selfhost/core/project_bits_tests.gld` rather than beside the API: a
+    // `test` block in an imported module is linked into every importer, which measured 29 522 ->
+    // 88 522 bytes on `project_bundle.gld` at -O0 (docs §4.2 note 10).
+    let root=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suite=root.join("selfhost/core/project_bits_tests.gld");
+    assert!(suite.exists(),"missing container suite: {}",suite.display());
+    for tier in ["-O0","-O1","-O2","-O3"] {
+        let out=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&suite).output().unwrap();
+        let text=format!("{}{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",suite.display(),text);
+        assert!(!text.contains("[FAIL]"),"{tier} reported a failing container test:\n{text}");
+        assert!(!text.contains("error["),"{tier} failed to verify the container:\n{text}");
+        let passed=text.matches("[PASS]").count();
+        assert!(passed>=12,"expected the whole T-B suite at {tier}, saw {passed} passing lines:\n{text}");
+    }
+}
+
+#[test]
+fn worklist_container_suite_is_green_at_every_tier(){
+    // Step 3 moved the traversal's resume cursor out of node record word 6 and into `WorkItem.cursor`,
+    // so `selfhost/core/project_worklist.gld` is now load-bearing for every driver tool. Same gate
+    // shape as the Bits one above: `golda test` on the .gld suite, all four tiers, no `[FAIL]`, no
+    // `error[`, and the whole T-W list passing. The API file is also checked to hold no tests at all,
+    // because a `test` block that migrates back beside the API is silently paid for by every importer
+    // (docs §4.2 note 10: 29 522 -> 88 522 bytes on `project_bundle.gld` at -O0).
+    let root=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suite=root.join("selfhost/core/project_worklist_tests.gld");
+    let api=root.join("selfhost/core/project_worklist.gld");
+    assert!(suite.exists(),"missing container suite: {}",suite.display());
+    assert!(api.exists(),"missing container: {}",api.display());
+    for tier in ["-O0","-O1","-O2","-O3"] {
+        let out=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&suite).output().unwrap();
+        let text=format!("{}{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",suite.display(),text);
+        assert!(!text.contains("[FAIL]"),"{tier} reported a failing container test:\n{text}");
+        assert!(!text.contains("error["),"{tier} failed to verify the container:\n{text}");
+        let passed=text.matches("[PASS]").count();
+        assert!(passed>=10,"expected the whole T-W suite at {tier}, saw {passed} passing lines:\n{text}");
+        let bare=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&api).output().unwrap();
+        let bare_text=format!("{}{}",String::from_utf8_lossy(&bare.stdout),String::from_utf8_lossy(&bare.stderr));
+        assert_eq!(bare.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",api.display(),bare_text);
+        assert!(bare_text.contains("running 0 tests"),"{tier} found tests inside the API file:\n{bare_text}");
     }
 }
 

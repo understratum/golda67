@@ -1,0 +1,626 @@
+import "project_worklist.gld"
+
+// Test suite for the §4.1 Worklist container. Like `project_bits_tests.gld`, it lives in its own
+// file, apart from `selfhost/core/project_worklist.gld`, because a `test` block in an imported
+// module is compiled into every program that imports it — the driver tools must not pay for a
+// traversal-shaped suite. Run with:
+//
+//     ./target/debug/golda test -O0 selfhost/core/project_worklist_tests.gld
+//
+// and at -O1/-O2/-O3, per §6.6. The API file itself answers `running 0 tests`.
+//
+// T-W1 pop order equals the reference model · T-W2 push at capacity · T-W3 determinism and the
+// `order` word · T-W4 each edge examined once · T-W5 stop attribution · T-W6 empty pop diagnosed ·
+// T-W7 the §0c chain at 64 and 4096 nodes · T-R1 resumable retry · R-B2 the old node-only stack and
+// the worklist produce the same postorder · plus the shape/domain/released-binding codes.
+//
+// Every graph here is drawn in a fixed 5-node by 4-edge shape, and every index into one is written
+// under an `if` that states its own bound: Golda proves `arr[i]` at compile time (E0102) from
+// literal or `len()` bounds on the index, and an `assert` of the bound does not supply that proof
+// (measured in step 2b). The guards are therefore part of the test's shape, not decoration.
+const WL_NODES: int = 5
+const WL_SLOTS: int = 4
+const WL_EDGES: int = 20
+
+// The reference order model: LIFO takes from the end, FIFO from the front, nothing is ever
+// re-sorted. Written as a plain array so the container is compared against an independent
+// transcription of §4.1 property 4 rather than against itself.
+fn wl_model_push(model: &mut [int], count: int, node: int) -> int {
+    if count >= 0 and count < len(model) {
+        model[count] = node
+    }
+    return count + 1
+}
+
+fn wl_model_pop(model: &mut [int], count: int, order: int) -> int {
+    if count <= 0 or count > len(model) { return 0 - 1 }
+    if order == PROJECT_WORKLIST_ORDER_FIFO {
+        let head = model[0]
+        for at in 0..15 {
+            if at + 1 < count {
+                model[at] = model[at + 1]
+            }
+        }
+        return head
+    }
+    let head = model[count - 1]
+    model[count - 1] = 0
+    return head
+}
+
+// T-W1: pop order is what the construction-time choice promises, including under interleaving.
+test "T-W1 pop order matches the reference model for LIFO and FIFO" {
+    let mut items: [int; 32] = [0; 32]
+    let mut state: [int; 11] = [0; 11]
+    let mut model: [int; 16] = [0; 16]
+    for mode in 0..2 {
+        assert(project_worklist_new(&mut items, &mut state, 16, mode) == R2_OK)
+        let mut count = 0
+        let mut traced = 0
+        // A fixed script of pushes and pops, the shape a DFS actually makes: descend, back off one,
+        // descend again. If the container re-sorted internally, this is where it would show.
+        for step in 0..40 {
+            let value = 1 + (step * 7 + mode * 3) % 11
+            if value % 3 != 0 or count == 0 {
+                if count < 8 {
+                    assert(project_worklist_push(&mut items, &mut state, value, value * 10) == R2_OK)
+                    count = wl_model_push(&mut model, count, value)
+                }
+            } else {
+                let got = project_worklist_pop(&mut items, &mut state)
+                let want = wl_model_pop(&mut model, count, mode)
+                assert(got == want)
+                count = count - 1
+                traced = traced + 1
+            }
+        }
+        assert(project_worklist_len(&state) == count)
+        // Every item still queued is the same node, in the same slot order, as the model's.
+        for at in 0..8 {
+            if at < count {
+                assert(project_worklist_node(&items, at) == model[at])
+            }
+        }
+        assert(traced > 4)
+    }
+}
+
+// T-W2: push at capacity answers -12, leaves len alone, and never writes past the bound it was
+// given — the property I1 exists to protect, and the one §0c's chain argument needs.
+test "T-W2 push at capacity is exhausted, len unchanged, storage past the bound untouched" {
+    let mut items: [int; 16] = [7; 16]
+    let mut state: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut state, 5, PROJECT_WORKLIST_ORDER_LIFO) == R2_OK)
+    // `new` zeroes only the bound it is holding the caller to, so the words past it keep their
+    // content: a later overflow shows up as a changed byte instead of a coincidence.
+    assert(items[0] == 0 and items[9] == 0)
+    assert(items[10] == 7 and items[11] == 7 and items[15] == 7)
+    for i in 0..5 {
+        assert(project_worklist_push(&mut items, &mut state, i + 1, i) == R2_OK)
+    }
+    let revision = project_worklist_revision(&state)
+    for probe in 0..4 {
+        assert(project_worklist_push(&mut items, &mut state, 60 + probe, 61 + probe) == R2_ERR_NOMEM)
+        assert(project_worklist_len(&state) == 5)
+        assert(project_worklist_revision(&state) == revision)
+        assert(state[4] == -1 and state[5] == R2_ERR_NOMEM)
+    }
+    for at in 10..16 {
+        assert(items[at] == 7)
+    }
+    // The refused item was not half-written either: the bound's last slot still holds the fifth push.
+    assert(project_worklist_node(&items, 4) == 5 and project_worklist_cursor(&items, 4) == 4)
+    // A full queue still pops, and emptying it makes room again.
+    assert(project_worklist_pop(&mut items, &mut state) == 5)
+    assert(project_worklist_push(&mut items, &mut state, 9, 9) == R2_OK)
+    assert(project_worklist_push(&mut items, &mut state, 10, 10) == R2_ERR_NOMEM)
+    // FIFO is bounded the same way, at the pushing end. A fresh array, so "past the bound" is
+    // unambiguous: `new` zeroes only the words it is holding the caller to, and nothing outside the
+    // bound is ever read back — a leftover word cannot reach a traversal.
+    let mut fifo_items: [int; 16] = [7; 16]
+    assert(project_worklist_new(&mut fifo_items, &mut state, 3, PROJECT_WORKLIST_ORDER_FIFO) == R2_OK)
+    for i in 0..3 {
+        assert(project_worklist_push(&mut fifo_items, &mut state, i, i) == R2_OK)
+    }
+    assert(project_worklist_push(&mut fifo_items, &mut state, 3, 3) == R2_ERR_NOMEM)
+    assert(project_worklist_len(&state) == 3)
+    assert(fifo_items[4] == 2 and fifo_items[5] == 2)
+    for probe in 6..16 {
+        assert(fifo_items[probe] == 7)
+    }
+    assert(project_worklist_node(&fifo_items, 3) == 7)
+}
+
+// T-W3: the order is a property of the container, not of the run — so `order` must survive every
+// pop. §4.1 sketches the popped cursor as landing in state[7], which is the same word; the
+// amendment recorded there moves the cursor to state[8] precisely so that this test can pass.
+
+// One deterministic fill-and-drain, recording what each pop returned. The recording arrays are
+// parameters rather than locals so that `count < len(recorder)` can guard the write: an induction
+// variable in the same function has no proven range.
+fn wl_order_run(mode: int, first: &mut [int], cursors: &mut [int]) -> int {
+    let mut items: [int; 24] = [0; 24]
+    let mut state: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut state, 12, mode) == R2_OK)
+    let mut count = 0
+    // Push a deterministic stream, popping as it fills, so both ends are live at once.
+    for i in 0..12 {
+        assert(project_worklist_push(&mut items, &mut state, 100 + i, i * 3) == R2_OK)
+        if i % 4 == 3 {
+            let node = project_worklist_pop(&mut items, &mut state)
+            assert(node >= 0)
+            if count >= 0 and count < len(first) {
+                first[count] = node
+                cursors[count] = state[8]
+            }
+            count = count + 1
+            assert(project_worklist_order(&state) == mode)
+        }
+    }
+    assert(count == 3)
+    assert(project_worklist_order(&state) == mode)
+    assert(project_worklist_len(&state) == 9)
+    while project_worklist_len(&state) > 0 {
+        let node = project_worklist_pop(&mut items, &mut state)
+        assert(node >= 0)
+        if count >= 0 and count < len(first) {
+            first[count] = node
+            cursors[count] = state[8]
+        }
+        count = count + 1
+        assert(project_worklist_order(&state) == mode)
+    }
+    assert(count == 12)
+    return count
+}
+
+test "T-W3 a given input yields the same sequence every time and order survives every pop" {
+    let mut first: [int; 12] = [0; 12]
+    let mut cursors: [int; 12] = [0; 12]
+    let mut again: [int; 12] = [0; 12]
+    let mut again_cursors: [int; 12] = [0; 12]
+    let mut lifo_head = 0
+    let mut fifo_head = 0
+    for mode in 0..2 {
+        assert(wl_order_run(mode, &mut first, &mut cursors) == 12)
+        // The cursor returned is the one pushed with that node, never a stale neighbour's.
+        for k in 0..12 {
+            assert(cursors[k] == (first[k] - 100) * 3)
+        }
+        // Determinism: a second container, same input, same order word, same sequence, same cursors.
+        assert(wl_order_run(mode, &mut again, &mut again_cursors) == 12)
+        for k in 0..12 {
+            assert(again[k] == first[k])
+            assert(again_cursors[k] == cursors[k])
+        }
+        if mode == 0 {
+            lifo_head = again[0]
+        } else {
+            fifo_head = again[0]
+        }
+    }
+    // LIFO and FIFO must disagree, or the determinism above would be vacuous: the first pop of the
+    // same input is the top of the stack for one and the bottom for the other (103 and 100).
+    assert(lifo_head == 103)
+    assert(fifo_head == 100)
+}
+
+// The graph is 5 nodes by 4 edge slots, which is what makes the index proofs go through: `node < 5`
+// and `cursor < 4` bound `node * 4 + cursor` at 19, the whole adjacency.
+fn wl_nbr(nbrs: &[int], node: int, cursor: int) -> int {
+    if node >= 0 and node < WL_NODES and cursor >= 0 and cursor < WL_SLOTS {
+        return nbrs[node * WL_SLOTS + cursor]
+    }
+    return 0 - 1
+}
+
+fn wl_degree(deg: &[int], node: int) -> int {
+    if node >= 0 and node < WL_NODES { return deg[node] }
+    return 0 - 1
+}
+
+// The worklist traversal: an item is (node, cursor); the node's scan resumes where the cursor says,
+// the continuation is re-pushed before the child so the child is what LIFO pops next, and every
+// examined edge is counted so T-W4 can prove it was examined once.
+fn wl_new_walk(items: &mut [int], state: &mut [int], white: &mut [int], visits: &mut [int],
+        order: &mut [int], nbrs: &[int], deg: &[int]) -> int {
+    assert(project_worklist_new(items, state, 16, PROJECT_WORKLIST_ORDER_LIFO) == R2_OK)
+    for n in 0..WL_NODES { white[n] = 1 }
+    assert(project_worklist_push(items, state, 0, 0) == R2_OK)
+    white[0] = 0
+    let mut finished = 0
+    while project_worklist_len(state) > 0 {
+        let node = project_worklist_pop(items, state)
+        let cursor = state[8]
+        assert(node >= 0)
+        let degree = wl_degree(deg, node)
+        if cursor >= degree {
+            if finished >= 0 and finished < WL_NODES {
+                order[finished] = node
+                finished = finished + 1
+            }
+        } else {
+            if node >= 0 and node < WL_NODES and cursor >= 0 and cursor < WL_SLOTS {
+                // The continuation goes back first, so the child lands on top of it: that is the
+                // LIFO end of §4.1 property 4, and what makes the postorder the old one produced.
+                assert(project_worklist_push(items, state, node, cursor + 1) == R2_OK)
+                visits[node * WL_SLOTS + cursor] = visits[node * WL_SLOTS + cursor] + 1
+                let neighbour = wl_nbr(nbrs, node, cursor)
+                if neighbour >= 0 and neighbour < WL_NODES {
+                    if white[neighbour] == 1 {
+                        white[neighbour] = 0
+                        assert(project_worklist_push(items, state, neighbour, 0) == R2_OK)
+                    }
+                }
+            }
+        }
+    }
+    return finished
+}
+
+// The traversal the driver used to run: a node-only stack, the cursor in the record, and a `depth`
+// the caller had to keep right by hand — with no bound anywhere, which is I12's complaint.
+fn wl_old_walk(stack: &mut [int], cursor: &mut [int], seen: &mut [int], order: &mut [int],
+        nbrs: &[int], deg: &[int]) -> int {
+    for n in 0..WL_NODES {
+        cursor[n] = 0
+        seen[n] = 1
+    }
+    let mut depth = 1
+    stack[0] = 0
+    seen[0] = 0
+    let mut finished = 0
+    while depth > 0 {
+        if depth >= 1 and depth <= len(stack) {
+            let node = stack[depth - 1]
+            let at = wl_degree(cursor, node)
+            let degree = wl_degree(deg, node)
+            if at >= degree {
+                if finished >= 0 and finished < WL_NODES {
+                    order[finished] = node
+                    finished = finished + 1
+                }
+                depth = depth - 1
+            } else {
+                if node >= 0 and node < WL_NODES and at >= 0 and at < WL_SLOTS {
+                    cursor[node] = at + 1
+                    let neighbour = wl_nbr(nbrs, node, at)
+                    if neighbour >= 0 and neighbour < WL_NODES {
+                        if seen[neighbour] == 1 {
+                            seen[neighbour] = 0
+                            if depth >= 0 and depth < len(stack) {
+                                stack[depth] = neighbour
+                            }
+                            depth = depth + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return finished
+}
+
+// T-W4: every edge of the graph is examined exactly once — the traversal resumes at a cursor
+// instead of restarting a node's scan. A diamond and a back edge are in the graph so that "already
+// seen" is exercised as well as "not yet seen".
+test "T-W4 each edge is examined once and the postorder matches the hand-worked reference" {
+    // node 0 -> 1, 2 · node 1 -> 3, 0 (back edge) · node 2 -> 3 (diamond) · node 3 -> none
+    let nbrs: [int; 20] = [1, 2, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let deg: [int; 5] = [2, 2, 1, 0, 0]
+    let mut items: [int; 32] = [0; 32]
+    let mut state: [int; 11] = [0; 11]
+    let mut white: [int; 5] = [0; 5]
+    let mut visits: [int; 20] = [0; 20]
+    let mut order: [int; 5] = [0; 5]
+    assert(wl_new_walk(&mut items, &mut state, &mut white, &mut visits, &mut order, &nbrs, &deg) == 4)
+    // Worked by hand from the LIFO discipline: 3, 1, 2, 0.
+    assert(order[0] == 3 and order[1] == 1 and order[2] == 2 and order[3] == 0)
+    assert(order[4] == 0)
+    // Each of the five real edges examined once, and nothing else touched.
+    let mut examined = 0
+    for slot in 0..WL_EDGES {
+        assert(visits[slot] == 0 or visits[slot] == 1)
+        examined = examined + visits[slot]
+    }
+    assert(examined == 5)
+    assert(wl_degree(&deg, 4) == 0)
+    assert(white[0] == 0 and white[4] == 1)
+    assert(project_worklist_depth(&state) == 3)
+    assert(project_worklist_revision(&state) == 18)
+}
+
+// T-W5: stopping is attributable — element index and errno from the same structure (I7).
+test "T-W5 stopped_at and stop_errno are part of the value" {
+    let mut items: [int; 12] = [0; 12]
+    let mut state: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut state, 5, PROJECT_WORKLIST_ORDER_FIFO) == R2_OK)
+    assert(project_worklist_stopped_at(&state) == PROJECT_WORKLIST_NO_STOP)
+    for i in 0..4 {
+        assert(project_worklist_push(&mut items, &mut state, i, i * 2) == R2_OK)
+    }
+    let revision = project_worklist_revision(&state)
+    assert(project_worklist_stop(&mut items, &mut state, 2, -27) == R2_OK)
+    assert(project_worklist_stopped_at(&state) == 2)
+    assert(state[5] == -27)
+    assert(project_worklist_revision(&state) == revision + 1)
+    // The item that stopped the traversal is still there, readable, and still carries its cursor.
+    assert(project_worklist_node(&items, 2) == 2 and project_worklist_cursor(&items, 2) == 4)
+    // Attribution refuses a success code, the stale code itself, and an index that is not an item.
+    assert(project_worklist_stop(&mut items, &mut state, 0, R2_OK) == R2_ERR_BOUNDS)
+    assert(project_worklist_stop(&mut items, &mut state, 0, R2_ERR_STALE) == R2_ERR_BOUNDS)
+    assert(project_worklist_stop(&mut items, &mut state, 4, -28) == R2_ERR_BOUNDS)
+    assert(project_worklist_stop(&mut items, &mut state, 0 - 1, -28) == R2_ERR_BOUNDS)
+    assert(project_worklist_stopped_at(&state) == 2 and state[5] == R2_ERR_BOUNDS)
+    assert(project_worklist_revision(&state) == revision + 1)
+}
+
+// T-W6: an empty pop is diagnosed, not signalled by a sentinel the caller has to remember.
+test "T-W6 an empty pop and an empty peek are diagnosed without disturbing the table" {
+    let mut items: [int; 6] = [5; 6]
+    let mut state: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut state, 3, PROJECT_WORKLIST_ORDER_LIFO) == R2_OK)
+    assert(project_worklist_pop(&mut items, &mut state) == R2_ERR_BOUNDS)
+    assert(state[5] == R2_ERR_BOUNDS and state[4] == -1 and state[8] == -1)
+    assert(project_worklist_peek(&items, &mut state) == R2_ERR_BOUNDS)
+    assert(project_worklist_len(&state) == 0 and project_worklist_is_empty(&state) == true)
+    assert(project_worklist_revision(&state) == 0)
+    for at in 0..6 {
+        assert(items[at] == 0)
+    }
+    assert(project_worklist_depth(&state) == 0)
+    // A drained container answers the same way as an untouched one.
+    assert(project_worklist_push(&mut items, &mut state, 1, 1) == R2_OK)
+    assert(project_worklist_pop(&mut items, &mut state) == 1)
+    assert(project_worklist_pop(&mut items, &mut state) == R2_ERR_BOUNDS)
+    assert(project_worklist_len(&state) == 0 and state[4] == -1)
+}
+
+// T-W7: §0c's chain. The pathological case is a chain whose every node is still open, so the
+// container holds one item per node; the invariant is `depth <= capacity`, asserted by the
+// container rather than implied by where colour lives (I12). The refused extra push stands in for a
+// deliberately mis-coloured record: whatever the caller's colour bookkeeping concludes, the item it
+// wants to push next is refused at the bound and the storage past it is untouched.
+fn wl_chain(nodes: int, capacity: int, mode: int, visited: &mut [int]) -> int {
+    let mut items: [int; 8200] = [0; 8200]
+    let mut state: [int; 11] = [0; 11]
+    assert(nodes <= 4096)
+    assert(project_worklist_new(&mut items, &mut state, capacity, mode) == R2_OK)
+    assert(project_worklist_push(&mut items, &mut state, 0, 0) == R2_OK)
+    let mut high = 1
+    let mut popped = 0
+    let mut firsts = 0
+    while project_worklist_len(&state) > 0 {
+        let node = project_worklist_pop(&mut items, &mut state)
+        assert(node >= 0)
+        assert(project_worklist_len(&state) <= capacity)
+        let cursor = state[8]
+        popped = popped + 1
+        if cursor == 0 {
+            if node >= 0 and node < len(visited) {
+                assert(visited[node] == 0)
+                visited[node] = 1
+            }
+            firsts = firsts + 1
+            if node + 1 < nodes {
+                assert(project_worklist_push(&mut items, &mut state, node, 1) == R2_OK)
+                assert(project_worklist_push(&mut items, &mut state, node + 1, 0) == R2_OK)
+            }
+        }
+        if project_worklist_len(&state) > high { high = project_worklist_len(&state) }
+    }
+    assert(firsts == nodes)
+    assert(popped == nodes * 2 - 1)
+    assert(project_worklist_depth(&state) == high)
+    return high
+}
+
+test "T-W7 the chain fits its capacity at 64 and 4096 nodes and cannot overflow the bound" {
+    let mut visited: [int; 4096] = [0; 4096]
+    // Exact fit: for a depth-first chain, capacity == chain length is enough, and the high-water
+    // mark says so. The same chain under FIFO never gets deeper than two items, because the
+    // continuation is popped before the child can accumulate a second one.
+    for n in 0..4096 { visited[n] = 0 }
+    assert(wl_chain(64, 64, PROJECT_WORKLIST_ORDER_LIFO, &mut visited) == 64)
+    for n in 64..4096 { assert(visited[n] == 0) }
+    for n in 0..4096 { visited[n] = 0 }
+    assert(wl_chain(4096, 4096, PROJECT_WORKLIST_ORDER_LIFO, &mut visited) == 4096)
+    for n in 0..4096 { assert(visited[n] == 1) }
+    for n in 0..4096 { visited[n] = 0 }
+    assert(wl_chain(64, 64, PROJECT_WORKLIST_ORDER_FIFO, &mut visited) == 2)
+    for n in 0..4096 { visited[n] = 0 }
+    assert(wl_chain(4096, 4096, PROJECT_WORKLIST_ORDER_FIFO, &mut visited) == 2)
+    for n in 0..4096 { assert(visited[n] == 1) }
+    // One item short of what the chain needs: refused, not corrupted.
+    let mut items: [int; 132] = [7; 132]
+    let mut state: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut state, 64, PROJECT_WORKLIST_ORDER_LIFO) == R2_OK)
+    for i in 0..64 {
+        assert(project_worklist_push(&mut items, &mut state, i, 0) == R2_OK)
+    }
+    assert(project_worklist_push(&mut items, &mut state, 64, 0) == R2_ERR_NOMEM)
+    assert(project_worklist_depth(&state) == 64)
+    for at in 128..132 {
+        assert(items[at] == 7)
+    }
+    // The word past the bound is still the sentinel, and the observers refuse to read it as an item.
+    assert(project_worklist_cursor(&items, 64) == 7)
+    assert(project_worklist_node(&items, 4096) == -1)
+}
+
+// T-R1: a retry resumes from the cursor instead of reloading the node (§0d). The stopped item keeps
+// its cursor, the surviving items keep theirs, and the traversal still visits each node once.
+test "T-R1 a retry continues from the cursor and does not reload what it already reached" {
+    let nbrs: [int; 20] = [1, 2, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let deg: [int; 5] = [2, 2, 1, 0, 0]
+    let mut items: [int; 32] = [0; 32]
+    let mut state: [int; 11] = [0; 11]
+    let mut white: [int; 5] = [0; 5]
+    let mut visits: [int; 20] = [0; 20]
+    let mut order: [int; 5] = [0; 5]
+    // Reference run, uninterrupted: 4 nodes finished, postorder 3, 1, 2, 0, five edges examined.
+    assert(wl_new_walk(&mut items, &mut state, &mut white, &mut visits, &mut order, &nbrs, &deg) == 4)
+    let mut reference: [int; 5] = [0; 5]
+    for i in 0..5 { reference[i] = order[i] }
+    // Second run, stopped partway: walk until the queue holds three items, then record why.
+    assert(project_worklist_new(&mut items, &mut state, 16, PROJECT_WORKLIST_ORDER_LIFO) == R2_OK)
+    for n in 0..5 { white[n] = 1 }
+    let mut done: [int; 5] = [0; 5]
+    let mut resumes = 0
+    let mut popped = 0
+    assert(project_worklist_push(&mut items, &mut state, 0, 0) == R2_OK)
+    white[0] = 0
+    while project_worklist_len(&state) < 3 {
+        let node = project_worklist_pop(&mut items, &mut state)
+        popped = popped + 1
+        let cursor = state[8]
+        if cursor >= wl_degree(&deg, node) {
+            if node >= 0 and node < WL_NODES { done[node] = 1 }
+        } else {
+            if node >= 0 and node < WL_NODES and cursor >= 0 and cursor < WL_SLOTS {
+                assert(project_worklist_push(&mut items, &mut state, node, cursor + 1) == R2_OK)
+                let neighbour = wl_nbr(&nbrs, node, cursor)
+                if neighbour >= 0 and neighbour < WL_NODES {
+                    if white[neighbour] == 1 {
+                        white[neighbour] = 0
+                        assert(project_worklist_push(&mut items, &mut state, neighbour, 0) == R2_OK)
+                    }
+                }
+            }
+        }
+    }
+    // The hand-worked prefix: pop (0,0), pop (1,0), leaving three items. Nothing was reset — the two
+    // open continuations still carry the cursors the first half left them with, which is the whole
+    // §0d claim: a retry resumes where it stopped instead of reloading the node.
+    assert(popped == 2 and project_worklist_len(&state) == 3)
+    assert(project_worklist_node(&items, 0) == 0 and project_worklist_cursor(&items, 0) == 1)
+    assert(project_worklist_node(&items, 1) == 1 and project_worklist_cursor(&items, 1) == 1)
+    let head = project_worklist_head(&state)
+    assert(head == 2)
+    assert(project_worklist_node(&items, head) == 3 and project_worklist_cursor(&items, head) == 0)
+    assert(project_worklist_stop(&mut items, &mut state, head, -27) == R2_OK)
+    assert(project_worklist_stopped_at(&state) == head)
+    let revision = project_worklist_revision(&state)
+    // Resume: no re-push of the root, no reset of any cursor, the queue is simply read again.
+    while project_worklist_len(&state) > 0 {
+        let node = project_worklist_pop(&mut items, &mut state)
+        let cursor = state[8]
+        assert(node >= 0)
+        if cursor > 0 { resumes = resumes + 1 }
+        if cursor >= wl_degree(&deg, node) {
+            if node >= 0 and node < WL_NODES { done[node] = 1 }
+        } else {
+            if node >= 0 and node < WL_NODES and cursor >= 0 and cursor < WL_SLOTS {
+                assert(project_worklist_push(&mut items, &mut state, node, cursor + 1) == R2_OK)
+                let neighbour = wl_nbr(&nbrs, node, cursor)
+                if neighbour >= 0 and neighbour < WL_NODES {
+                    if white[neighbour] == 1 {
+                        // A node re-discovered after the break would be pushed a second time. The graph
+                        // has four reachable nodes, so more than four first visits is the failure this
+                        // test exists to catch.
+                        white[neighbour] = 0
+                        assert(project_worklist_push(&mut items, &mut state, neighbour, 0) == R2_OK)
+                    }
+                }
+            }
+        }
+    }
+    assert(project_worklist_revision(&state) > revision)
+    let mut finished = 0
+    for n in 0..5 {
+        if done[n] == 1 { finished = finished + 1 }
+    }
+    assert(finished == 4)
+    // At least one pop after the break came back with an advanced cursor rather than 0.
+    assert(resumes > 0)
+    assert(project_worklist_depth(&state) == 3)
+    assert(reference[0] == 3 and reference[3] == 0)
+}
+
+// R-B2 in container terms: the traversal the driver used to run — a node-only stack with the cursor
+// in the record — and the traversal the driver now runs — a worklist of (node, cursor) items —
+// finish the same nodes in the same postorder. That equality is what keeps the published bundle
+// byte-identical; the artifact-level proof stays the `#267` gate in the Rust suite.
+test "R-B2 the worklist reproduces the node-only stack postorder exactly" {
+    // A chain, the diamond with a back edge, a wide fan, and a re-entrant fan.
+    let shapes: [int; 80] = [
+        1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+        1, 2, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+    let degrees: [int; 20] = [1, 1, 1, 0, 0, 2, 2, 1, 0, 0, 4, 1, 0, 0, 1, 3, 1, 0, 1, 0]
+    let counts: [int; 4] = [4, 4, 5, 5]
+    for graph in 0..4 {
+        let mut nbrs: [int; 20] = [0; 20]
+        let mut deg: [int; 5] = [0; 5]
+        for slot in 0..WL_EDGES { nbrs[slot] = shapes[graph * 20 + slot] }
+        for node in 0..WL_NODES { deg[node] = degrees[graph * 5 + node] }
+        let mut items: [int; 32] = [0; 32]
+        let mut state: [int; 11] = [0; 11]
+        let mut white: [int; 5] = [0; 5]
+        let mut visits: [int; 20] = [0; 20]
+        let mut new_order: [int; 5] = [0; 5]
+        let mut stack: [int; 6] = [0; 6]
+        let mut cursor: [int; 5] = [0; 5]
+        let mut seen: [int; 5] = [0; 5]
+        let mut old_order: [int; 5] = [0; 5]
+        assert(wl_new_walk(&mut items, &mut state, &mut white, &mut visits, &mut new_order,
+                &nbrs, &deg) == counts[graph])
+        assert(wl_old_walk(&mut stack, &mut cursor, &mut seen, &mut old_order, &nbrs, &deg)
+                == counts[graph])
+        for i in 0..5 {
+            assert(new_order[i] == old_order[i])
+        }
+        // The container's own bound, which the old stack only had as a caller-side hope.
+        assert(project_worklist_capacity(&state) == 16)
+        assert(project_worklist_depth(&state) <= counts[graph])
+    }
+}
+
+// Shape, domain and the released binding: the codes a caller can reach without the traversal ever
+// starting, and the one code (-61) that means "that binding is gone".
+test "shape, domain and a released binding answer their own codes" {
+    let mut items: [int; 8] = [0; 8]
+    let mut state: [int; 11] = [0; 11]
+    let mut short: [int; 4] = [0; 4]
+    let mut tiny: [int; 4] = [0; 4]
+    // An items array narrower than the capacity asked for is refused, and so are a negative capacity
+    // and an order the container could not keep deterministic.
+    assert(project_worklist_new(&mut items, &mut state, 8, PROJECT_WORKLIST_ORDER_LIFO) == R2_ERR_BOUNDS)
+    assert(project_worklist_new(&mut items, &mut state, 0 - 1, PROJECT_WORKLIST_ORDER_LIFO) == R2_ERR_BOUNDS)
+    assert(project_worklist_new(&mut items, &mut state, 4, 7) == R2_ERR_BOUNDS)
+    assert(project_worklist_new(&mut short, &mut state, 2, PROJECT_WORKLIST_ORDER_FIFO) == R2_OK)
+    assert(project_worklist_push(&mut short, &mut state, 1, 1) == R2_OK)
+    // A state vector that is not the 11 words this container owns is -22, and nothing was touched.
+    assert(project_worklist_new(&mut items, &mut tiny, 2, PROJECT_WORKLIST_ORDER_LIFO) == R2_ERR_BOUNDS)
+    assert(project_worklist_pop(&mut items, &mut tiny) == R2_ERR_BOUNDS)
+    // Overflow: 2^62 slots do not fit a word count, and the answer is -75 before any allocation.
+    let mut huge: [int; 11] = [0; 11]
+    assert(project_worklist_new(&mut items, &mut huge, 4611686018427387904,
+            PROJECT_WORKLIST_ORDER_LIFO) == R2_ERR_OVERFLOW)
+    assert(project_worklist_words_for(4611686018427387904) < 0)
+    assert(project_worklist_words_for(4611686018427387903) == 9223372036854775806)
+    assert(project_worklist_words_for(0 - 1) == -1)
+    assert(project_worklist_node(&short, 0 - 1) == -1)
+    assert(project_worklist_cursor(&short, 2) == -1)
+    assert(project_worklist_len(&tiny) == -1 and project_worklist_capacity(&tiny) == -1)
+    assert(project_worklist_order(&tiny) == -1 and project_worklist_depth(&tiny) == -1)
+    assert(project_worklist_revision(&tiny) == -1 and project_worklist_stopped_at(&tiny) == -1)
+    // Released bindings answer -61, and a fresh `new` on the same storage works again.
+    assert(project_worklist_retire(&mut state) == R2_OK)
+    assert(project_worklist_push(&mut short, &mut state, 2, 2) == R2_ERR_STALE)
+    assert(project_worklist_pop(&mut short, &mut state) == R2_ERR_STALE)
+    assert(project_worklist_peek(&short, &mut state) == R2_ERR_STALE)
+    assert(project_worklist_stop(&mut short, &mut state, 0, -27) == R2_ERR_STALE)
+    assert(project_worklist_free(&mut short, &mut state) == R2_ERR_STALE)
+    assert(project_worklist_new(&mut items, &mut state, 4, PROJECT_WORKLIST_ORDER_FIFO) == R2_OK)
+    assert(project_worklist_pop(&mut items, &mut state) == R2_ERR_BOUNDS)
+    assert(project_worklist_push(&mut items, &mut state, 0 - 1, 0) == R2_ERR_BOUNDS)
+    assert(project_worklist_push(&mut items, &mut state, 0, 0 - 3) == R2_ERR_BOUNDS)
+    assert(project_worklist_len(&state) == 0)
+    // `free` clears the bound storage and retires the binding in one statement.
+    assert(project_worklist_push(&mut items, &mut state, 3, 4) == R2_OK)
+    assert(project_worklist_free(&mut items, &mut state) == R2_OK)
+    assert(items[0] == 0 and items[1] == 0 and state[6] == R2_LIFE_FREED)
+    assert(project_worklist_free(&mut items, &mut state) == R2_ERR_STALE)
+}

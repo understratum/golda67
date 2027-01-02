@@ -2,8 +2,8 @@ import "project_source_diagnostic.gld"
 // Bounded diagnostic entrypoint. Unlike legacy CLI output, paths are escaped
 // and dependency failures retain import anchors. Source output stays on stdout.
 // No helper process/compiler invocation. Adaptive integration remains separate.
-fn project_diagnostic_snapshot(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8]) -> int {
-    match project_graph(entry, paths, sources, nodes, state, stack, order, scratch) {
+fn project_diagnostic_snapshot(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], grey: &mut [int], black: &mut [int], scratch: &mut [u8]) -> int {
+    match project_graph(entry, paths, sources, nodes, state, stack, order, grey, black, scratch) {
         Err(error) => {
             match project_render_load_error(2, entry, paths, sources, nodes, state, scratch, error) {
                 Err(output_error) => { return 74 },
@@ -25,8 +25,10 @@ fn main() -> int {
     let mut sources: [u8; 262144] = [u8(0); 262144]
     let mut nodes: [int; 512] = [0; 512]
     let mut state: [int; 8] = [0; 8]
-    let mut stack: [int; 64] = [0; 64]
+    let mut stack: [int; 128] = [0; 128]   // step 3: worklist items, 2 words per node slot
     let mut order: [int; 64] = [0; 64]
+    let mut grey: [int; 1] = [0; 1]
+    let mut black: [int; 1] = [0; 1]
     let mut scratch: [u8; 4096] = [u8(0); 4096]
-    return project_diagnostic_snapshot(host_arg_at(1), &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut scratch)
+    return project_diagnostic_snapshot(host_arg_at(1), &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut grey, &mut black, &mut scratch)
 }

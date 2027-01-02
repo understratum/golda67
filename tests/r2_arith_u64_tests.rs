@@ -3,8 +3,13 @@
 //! Native O0/O2 must match the Rust spec over a boundary grid.
 //! Scalar u64 (BitInt) boundaries are supported by reference_eval and
 //! oracle_vm since the Agent-4 scalar slice (validate-only boundary
-//! check; measured grid below). Struct-returning receipt entries remain
-//! Unsupported (struct-return gap, measured in PR #289).
+//! check; measured grid below). Struct-returning receipt entries are
+//! exact on reference_eval / oracle_vm / replay since the struct-return
+//! slice (SRET backing materialization; measured grid below). Remaining
+//! measured gaps: direct entry invocation of a struct-returning
+//! function -> Arity (hidden __sret parameter; pinned in
+//! engine_receipt_pins); array-return forms stay compile-rejected
+//! (E0901 pins in the scalar section).
 //! Gaps and divergences are tabled in docs/GOLDA_R2_ARITHMETIC.md.
 
 use golda::ast::{OptTier, TargetOs};
@@ -471,23 +476,40 @@ fn run_scalar_engines() {
 
 fn run_engines() {
     let src = grid_program();
-    check_native(&native_output(&src, "o0", OptTier::O0), "native_O0");
-    check_native(&native_output(&src, "o2", OptTier::O2), "native_O2");
+    // Slice 5: every native tier (O0..O3) must match the same Rust spec; no per-tier expectations.
+    for (tag, tier) in [("o0", OptTier::O0), ("o1", OptTier::O1), ("o2", OptTier::O2), ("o3", OptTier::O3)] {
+        check_native(&native_output(&src, tag, tier), &format!("native_{}", tag.to_uppercase()));
+    }
 
     let pin = golda::compile_to_sir_with_tier(&pin_program(), OptTier::O0)
         .unwrap_or_else(|e| panic!("pin program compile failed: {}", e.replace('\u{1b}', "")));
     let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
-    for name in ["pin_add", "pin_sub", "pin_mul", "pin_wide_hi", "pin_wide_add", "pin_div_u64", "pin_mod_u64", "pin_wide_mul_i64", "pin_wide_add_i128"] {
-        // Pinned Unsupported: BLOCKED BY THE STRUCT-RETURN GAP, not by u64
-        // BitInt values. These entries read fields of struct-returning
-        // receipts; scalar BitInt boundaries are supported (see the scalar
-        // grid in run_scalar_engines). Struct-return support is a separate
-        // slice (measured gap since PR #289).
-        let mut fuel = 2_000_000usize;
-        assert_eq!(evaluate(&pin, name, &[], &mut fuel), Err(EvalError::Unsupported), "reference_eval {name}");
-        let mut fuel2 = 2_000_000usize;
+    // Struct-return slice: the nine literal receipt entries are exact on
+    // reference_eval / oracle_vm / replay (SRET field materialization).
+    // Expectations are the Rust spec (checked/wrapping u128/i128) for the
+    // literal calls in pin_program(); the full receipt grid over tuples()
+    // is pinned in engine_receipt_pins below.
+    let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay pin vm");
+    let pin_cases: [(&str, Value); 9] = [
+        ("pin_add", Value::Bool(u64::MAX.checked_add(1).is_some())),
+        ("pin_sub", Value::Bool(0u64.checked_sub(1).is_some())),
+        ("pin_mul", Value::Bool(0x1_0000_0000u64.checked_mul(0x1_0000_0000).is_some())),
+        ("pin_wide_hi", Value::Int((((u64::MAX as u128) * (u64::MAX as u128)) >> 64) as u64 as i64)),
+        ("pin_wide_add", Value::Bool((((u64::MAX as u128) << 64) | (u64::MAX as u128)).checked_add(1).is_some())),
+        ("pin_div_u64", Value::Bool(3u64 != 0)),
+        ("pin_mod_u64", Value::Int((u64::MAX % 3) as i64)),
+        ("pin_wide_mul_i64", Value::Int(((((-1i128) * (-1i128)) >> 64) as i64))),
+        ("pin_wide_add_i128", Value::Bool(((((i64::MAX as i128) << 64) + (u64::MAX as i128)).checked_add(1)).is_some())),
+    ];
+    for (name, want) in pin_cases {
+        let mut fuel = 8_000_000usize;
+        assert_eq!(evaluate(&pin, name, &[], &mut fuel), Ok(want.clone()), "reference_eval {name}");
+        let mut fuel2 = 8_000_000usize;
         let mut sc = Scratch::default();
-        assert_eq!(vm.execute(name, &[], &mut fuel2, &mut sc), Err(EvalError::Unsupported), "oracle_vm {name}");
+        assert_eq!(vm.execute(name, &[], &mut fuel2, &mut sc), Ok(want.clone()), "oracle_vm {name}");
+        let mut fuel3 = 8_000_000usize;
+        let mut sc3 = Scratch::default();
+        assert_eq!(replay_vm.execute(name, &[], &mut fuel3, &mut sc3), Ok(want), "replay {name}");
     }
     run_scalar_engines();
 }
@@ -500,6 +522,132 @@ fn r2_u64_and_wide128_receipts_match_native_and_pin_engine_gaps() {
         .expect("spawn")
         .join()
         .expect("u64 pin thread");
+}
+
+// Struct-return slice (Agent 4): the same 20 receipt fields as
+// memory_pins, but through reference_eval / oracle_vm / replay entry
+// points with scalar args. Wrappers are plain fns (not main) returning
+// the read field; expectations are the identical Rust spec closures and
+// the identical tuples() grid as memory_pins (ok=256 per field measured
+// on memory_oracle). Remaining measured gap: direct entry invocation of
+// a struct-returning function (hidden __sret param -> Arity), pinned at
+// the end of run().
+mod engine_receipt_pins {
+    use super::GRID;
+    use golda::oracle_vm::{PreparedProgram, Scratch};
+    use golda::reference_eval::{evaluate, EvalError, Value};
+
+    const CORE: &str = super::CORE;
+
+    fn tuples() -> Vec<[u64; 4]> {
+        let mut out = Vec::new();
+        for i in 0..16 { for j in 0..16 {
+            out.push([GRID[i], GRID[(3 * i + 1) % 16], GRID[j], GRID[(5 * j + 2) % 16]]);
+        }}
+        out
+    }
+
+    type Spec = fn([u64; 4]) -> u64;
+    struct Prog { name: &'static str, params: &'static str, ret: &'static str, body: &'static str, spec: Spec }
+    fn s(x: u64) -> i64 { x as i64 }
+
+    pub const PROGS: &[Prog] = &[
+        Prog { name: "add_ok", params: "a: u64, b: u64", ret: "bool", body: "let r = chk_add_u64(a, b)\n    return r.ok", spec: |t| t[0].checked_add(t[2]).is_some() as u64 },
+        Prog { name: "add_val", params: "a: u64, b: u64", ret: "u64", body: "let r = chk_add_u64(a, b)\n    return r.value", spec: |t| t[0].wrapping_add(t[2]) },
+        Prog { name: "sub_ok", params: "a: u64, b: u64", ret: "bool", body: "let r = chk_sub_u64(a, b)\n    return r.ok", spec: |t| (t[0] >= t[2]) as u64 },
+        Prog { name: "sub_val", params: "a: u64, b: u64", ret: "u64", body: "let r = chk_sub_u64(a, b)\n    return r.value", spec: |t| t[0].wrapping_sub(t[2]) },
+        Prog { name: "mul_ok", params: "a: u64, b: u64", ret: "bool", body: "let r = chk_mul_u64(a, b)\n    return r.ok", spec: |t| t[0].checked_mul(t[2]).is_some() as u64 },
+        Prog { name: "mul_val", params: "a: u64, b: u64", ret: "u64", body: "let r = chk_mul_u64(a, b)\n    return r.value", spec: |t| t[0].wrapping_mul(t[2]) },
+        Prog { name: "div_ok", params: "a: u64, b: u64", ret: "bool", body: "let r = chk_div_u64(a, b)\n    return r.ok", spec: |t| (t[2] != 0) as u64 },
+        Prog { name: "div_val", params: "a: u64, b: u64", ret: "u64", body: "let r = chk_div_u64(a, b)\n    return r.value", spec: |t| if t[2] == 0 { 0 } else { t[0] / t[2] } },
+        Prog { name: "mod_ok", params: "a: u64, b: u64", ret: "bool", body: "let r = chk_mod_u64(a, b)\n    return r.ok", spec: |t| (t[2] != 0) as u64 },
+        Prog { name: "mod_val", params: "a: u64, b: u64", ret: "u64", body: "let r = chk_mod_u64(a, b)\n    return r.value", spec: |t| if t[2] == 0 { 0 } else { t[0] % t[2] } },
+        Prog { name: "wmul_u_hi", params: "a: u64, b: u64", ret: "u64", body: "let w = wide_mul_u64(a, b)\n    return w.hi", spec: |t| (((t[0] as u128) * (t[2] as u128)) >> 64) as u64 },
+        Prog { name: "wmul_u_lo", params: "a: u64, b: u64", ret: "u64", body: "let w = wide_mul_u64(a, b)\n    return w.lo", spec: |t| t[0].wrapping_mul(t[2]) },
+        Prog { name: "wadd_u_ok", params: "ah: u64, al: u64, bh: u64, bl: u64", ret: "bool", body: "let w = wide_add_u128(ah, al, bh, bl)\n    return w.ok", spec: |t| { let x = ((t[0] as u128) << 64) | t[1] as u128; let y = ((t[2] as u128) << 64) | t[3] as u128; x.checked_add(y).is_some() as u64 } },
+        Prog { name: "wadd_u_hi", params: "ah: u64, al: u64, bh: u64, bl: u64", ret: "u64", body: "let w = wide_add_u128(ah, al, bh, bl)\n    return w.hi", spec: |t| { let x = ((t[0] as u128) << 64) | t[1] as u128; let y = ((t[2] as u128) << 64) | t[3] as u128; (x.wrapping_add(y) >> 64) as u64 } },
+        Prog { name: "wadd_u_lo", params: "ah: u64, al: u64, bh: u64, bl: u64", ret: "u64", body: "let w = wide_add_u128(ah, al, bh, bl)\n    return w.lo", spec: |t| t[1].wrapping_add(t[3]) },
+        Prog { name: "wmul_i_hi", params: "a: int, b: int", ret: "int", body: "let w = wide_mul_i64(a, b)\n    return w.hi", spec: |t| (((s(t[0]) as i128) * (s(t[2]) as i128)) >> 64) as i64 as u64 },
+        Prog { name: "wmul_i_lo", params: "a: int, b: int", ret: "u64", body: "let w = wide_mul_i64(a, b)\n    return w.lo", spec: |t| (((s(t[0]) as i128) * (s(t[2]) as i128)) as u64) },
+        Prog { name: "wadd_i_ok", params: "ah: int, al: u64, bh: int, bl: u64", ret: "bool", body: "let w = wide_add_i128(ah, al, bh, bl)\n    return w.ok", spec: |t| { let x = ((s(t[0]) as i128) << 64) + t[1] as i128; let y = ((s(t[2]) as i128) << 64) + t[3] as i128; x.checked_add(y).is_some() as u64 } },
+        Prog { name: "wadd_i_hi", params: "ah: int, al: u64, bh: int, bl: u64", ret: "int", body: "let w = wide_add_i128(ah, al, bh, bl)\n    return w.hi", spec: |t| { let x = ((s(t[0]) as i128) << 64) + t[1] as i128; let y = ((s(t[2]) as i128) << 64) + t[3] as i128; ((x.wrapping_add(y)) >> 64) as i64 as u64 } },
+        Prog { name: "wadd_i_lo", params: "ah: int, al: u64, bh: int, bl: u64", ret: "u64", body: "let w = wide_add_i128(ah, al, bh, bl)\n    return w.lo", spec: |t| t[1].wrapping_add(t[3]) },
+    ];
+
+    fn zero_args(params: &str) -> String {
+        params.split(',').map(|p| {
+            let ty = p.split(':').nth(1).unwrap().trim();
+            if ty == "u64" { "(0x0)" } else { "(0)" }
+        }).collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn run() {
+        let mut src = String::from(CORE);
+        let mut main_calls = String::new();
+        for p in PROGS {
+            src.push_str(&format!("fn g_{}({}) -> {} {{\n    {}\n}}\n", p.name, p.params, p.ret, p.body));
+            main_calls.push_str(&format!("    println(g_{}({}))\n", p.name, zero_args(p.params)));
+        }
+        src.push_str(&format!("fn main() {{\n{main_calls}}}\n"));
+        let prog = golda::compile_to_sir_with_tier(&src, golda::ast::OptTier::O0)
+            .unwrap_or_else(|e| panic!("engine receipts compile: {}", e.replace('\u{1b}', "")));
+        let vm = PreparedProgram::new(&prog).expect("prepare engine receipts vm");
+        let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay engine receipts vm");
+        let ts = tuples();
+        for p in PROGS {
+            let entry = format!("g_{}", p.name);
+            let arity4 = p.params.matches(',').count() == 3;
+            let (mut ok_ref, mut ok_vm, mut ok_replay) = (0usize, 0usize, 0usize);
+            let mut first: Option<String> = None;
+            for t in &ts {
+                let args: Vec<Value> = if arity4 {
+                    t.iter().map(|x| Value::Int(*x as i64)).collect()
+                } else {
+                    vec![Value::Int(t[0] as i64), Value::Int(t[2] as i64)]
+                };
+                let want_u = (p.spec)(*t);
+                let want = if p.ret == "bool" { Value::Bool(want_u != 0) } else { Value::Int(want_u as i64) };
+                let mut fuel = 8_000_000usize;
+                match evaluate(&prog, &entry, &args, &mut fuel) {
+                    Ok(v) if v == want => ok_ref += 1,
+                    other => { if first.is_none() { first = Some(format!("ref {t:x?} got={other:?} want={want:?}")); } }
+                }
+                let mut fuel2 = 8_000_000usize;
+                match vm.execute(&entry, &args, &mut fuel2, &mut Scratch::default()) {
+                    Ok(v) if v == want => ok_vm += 1,
+                    other => { if first.is_none() { first = Some(format!("vm {t:x?} got={other:?} want={want:?}")); } }
+                }
+                let mut fuel3 = 8_000_000usize;
+                match replay_vm.execute(&entry, &args, &mut fuel3, &mut Scratch::default()) {
+                    Ok(v) if v == want => ok_replay += 1,
+                    other => { if first.is_none() { first = Some(format!("replay {t:x?} got={other:?} want={want:?}")); } }
+                }
+            }
+            assert!(ok_ref == 256 && ok_vm == 256 && ok_replay == 256,
+                "engine receipts {} ref={ok_ref} vm={ok_vm} replay={ok_replay} first={}", p.name, first.unwrap_or_else(|| "-".into()));
+        }
+        // Remaining measured gap: direct entry invocation of a
+        // struct-returning function. Its SIR signature carries the
+        // hidden __sret parameter, so a scalar-only argument list is an
+        // arity mismatch on every engine (a direct entry call cannot
+        // supply the caller-side SRET backing slot). Receipts are
+        // always read by a caller, never entered directly.
+        let gap_src = "struct GS { ok: bool, value: int }\nfn gentry(a: int) -> GS { return GS::{ok: true, value: a} }\nfn main() { let r = gentry(7); println(r.value) }\n";
+        let gap = golda::compile_to_sir_with_tier(gap_src, golda::ast::OptTier::O0).expect("gap compile");
+        let gap_vm = PreparedProgram::new(&gap).expect("gap vm");
+        let gap_replay = PreparedProgram::from_bytes(&gap_vm.to_bytes()).expect("gap replay");
+        let mut fuel = 2_000_000usize;
+        assert_eq!(evaluate(&gap, "gentry", &[Value::Int(7)], &mut fuel), Err(EvalError::Arity), "reference entry struct-return");
+        let mut fuel2 = 2_000_000usize;
+        assert_eq!(gap_vm.execute("gentry", &[Value::Int(7)], &mut fuel2, &mut Scratch::default()), Err(EvalError::Arity), "oracle_vm entry struct-return");
+        let mut fuel3 = 2_000_000usize;
+        assert_eq!(gap_replay.execute("gentry", &[Value::Int(7)], &mut fuel3, &mut Scratch::default()), Err(EvalError::Arity), "replay entry struct-return");
+    }
+}
+
+#[test]
+fn r2_engine_receipts_match_spec_grid() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(engine_receipt_pins::run).expect("spawn").join().expect("engine receipt pins");
 }
 
 // R2 slice 4: memory_oracle on u64 and struct-returning receipts of arith.gld.

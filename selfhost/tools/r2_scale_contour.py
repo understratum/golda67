@@ -257,6 +257,81 @@ def locate_tree(exe: Path, verb: str, profile: str, budget: float, env: dict,
                 refusal_codes=refused_row["codes"] if refused_row else [])
 
 
+def owner_trip_probe(exe: Path, tier: int, form: str, trips: int, budget: float, env: dict) -> dict:
+    """Compile one owner-trip program at one golda tier and report outcome/code/message.
+
+    The tier is a golda `-O<level>` flag on the build verb, independent of the cargo profile the
+    binary was built with, so this probe does not go through `measure`/`command` (which map the
+    cargo profile to -O0/-O2). Round-trip programs contain no black_box objects by construction,
+    so they are deliberately not ladder cells and never enter the gate table; the bisection that
+    owns them publishes its own record with the first refusal line verbatim.
+    """
+    source = gen.owner_trip(form, trips)
+    with tempfile.TemporaryDirectory(prefix="golda-r2-owner-") as d:
+        tmp = Path(d)
+        src = tmp / f"owner_{form}.gld"
+        src.write_text(source)
+        started = time.monotonic_ns()
+        try:
+            p = subprocess.run([str(exe), "build", f"-O{tier}", str(src), "-o", str(tmp / "out")],
+                               cwd=tmp, env=env, capture_output=True, text=True,
+                               errors="replace", timeout=budget + 60)
+            text, outcome = ANSI.sub("", p.stdout + p.stderr), str(p.returncode)
+        except subprocess.TimeoutExpired as e:
+            text, outcome = ANSI.sub("", str(e.stdout or "") + str(e.stderr or "")), "timeout"
+        wall_ms = round((time.monotonic_ns() - started) / 1e6, 1)
+    first = next((re.sub(r"\s+", " ", l).strip()[:150] for l in text.splitlines() if PCODE.search(l)), "")
+    return dict(outcome=outcome, codes=sorted(set(PCODE.findall(text))), message=first, wall_ms=wall_ms)
+
+
+def locate_owner_fact(exe: Path, tier: int, form: str, hi: int, probes: int,
+                      budget: float, env: dict) -> dict:
+    """Bisect round-trips in one main() to the first E0901 owner-fact budget refusal (stage-4 M3).
+
+    Both bracket ends are probed on this tree (0 round-trips must compile; `hi` must refuse or
+    the wall is reported unbracketed above the range). The smallest refused probe's message and
+    codes are carried verbatim: at some tiers a different budget (e.g. borrow-solver work) may
+    trip first, and that refusal - not the budget we hoped for - is the measurement.
+    """
+    used = 0
+
+    def probe(trips: int) -> dict:
+        nonlocal used
+        row = owner_trip_probe(exe, tier, form, trips, budget, env)
+        used += 1
+        print(f"R2_OWNER_PROBE form={form} tier=O{tier} probe={used} trips={trips} rc={row['outcome']} "
+              f"codes={','.join(row['codes']) or '-'} wall_ms={row['wall_ms']}", flush=True)
+        return row
+
+    lo_row = probe(0)
+    if lo_row["outcome"] != "0":
+        return dict(form=form, tier=f"O{tier}", bracketed=False,
+                    reason=f"zero round-trips refused (outcome {lo_row['outcome']})",
+                    accepted_trips=None, refused_trips=0, probes=used,
+                    refusal_message=lo_row["message"], refusal_codes=lo_row["codes"])
+    hi_row = probe(hi)
+    if hi_row["outcome"] == "0":
+        return dict(form=form, tier=f"O{tier}", bracketed=False,
+                    reason=f"{hi} round-trips compiled; the wall is above this range",
+                    accepted_trips=hi, refused_trips=None, probes=used,
+                    refusal_message="", refusal_codes=[])
+    refused_row = hi_row
+    lo, hi_f = 0, hi
+    while hi_f - lo > 1 and used < probes:
+        mid = (lo + hi_f) // 2
+        row = probe(mid)
+        if row["outcome"] == "0":
+            lo = mid
+        else:
+            hi_f = mid
+            refused_row = row
+    return dict(form=form, tier=f"O{tier}", bracketed=(hi_f - lo == 1),
+                reason="" if hi_f - lo == 1 else f"probe budget exhausted with bracket {lo}..{hi_f} trips",
+                accepted_trips=lo, refused_trips=hi_f, probes=used,
+                refusal_message=refused_row["message"] if refused_row else "",
+                refusal_codes=refused_row["codes"] if refused_row else [])
+
+
 # ------------------------------------------------------------------ aggregation
 def fit_slope(points):
     """Least-squares slope of y against object count, with the scatter made visible.
@@ -460,6 +535,20 @@ def markdown(summary: dict, table: list[dict], head: str, budget: float, repeats
             if w.get("refusal_message"):
                 lines.append(f"  - first refusal said: `{w['refusal_message'][:120]}`")
         lines.append("")
+    if summary.get("owner_fact_walls"):
+        lines += ["Owner-fact budget wall (bisection over round-trips in one main(), per golda tier; "
+                  "both bracket ends probed, first refusal carried verbatim):", ""]
+        for w in summary["owner_fact_walls"]:
+            if w["bracketed"]:
+                lines.append(f"- form `{w['form']}` tier `{w['tier']}`: completes at "
+                             f"**{w['accepted_trips']}** round-trips, first refusal at "
+                             f"**{w['refused_trips']}**, {w['probes']} probes")
+            else:
+                lines.append(f"- form `{w['form']}` tier `{w['tier']}`: **not bracketed** - {w.get('reason')}, "
+                             f"{w['probes']} probes")
+            if w.get("refusal_message"):
+                lines.append(f"  - first refusal said: `{w['refusal_message'][:120]}`")
+        lines.append("")
     if summary["flaky"]:
         lines += ["Flaky cells, outcome differs across repeats and therefore not averaged: "
                   + "; ".join(summary["flaky"]), ""]
@@ -626,6 +715,14 @@ def main() -> int:
                     help="accepted bracket end, tree functions incl. main (16000 objects)")
     ap.add_argument("--tree-wall-hi", type=int, default=32001,
                     help="refused bracket end, tree functions incl. main (64000 objects)")
+    ap.add_argument("--owner-fact", action="store_true",
+                    help="also bisect owner round-trips to the E0901 owner-fact budget per tier/form")
+    ap.add_argument("--owner-fact-tiers", default="0,1,2,3",
+                    help="golda -O tiers for the owner-fact bisection (comma separated)")
+    ap.add_argument("--owner-fact-forms", default="one,two",
+                    help="owner_trip forms to bisect (comma separated)")
+    ap.add_argument("--owner-fact-hi", type=int, default=200,
+                    help="refused bracket end, round-trips in main (probed, not assumed)")
     ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
     ap.add_argument("--head", default=os.environ.get("GIT_HEAD", ""))
     ap.add_argument("--branch-head", default=os.environ.get("GIT_BRANCH_HEAD", ""),
@@ -711,6 +808,19 @@ def main() -> int:
                 tree_walls.append(locate_tree(exes[profile], verb, profile, args.budget, env,
                                               args.tree_wall_lo, args.tree_wall_hi, args.probes, table))
     summary["tree_walls"] = tree_walls
+    owner_walls = []
+    if args.owner_fact:
+        exe = exes[profiles[0]]
+        for form in args.owner_fact_forms.split(","):
+            form = form.strip()
+            if not form:
+                continue
+            for tier in args.owner_fact_tiers.split(","):
+                tier = tier.strip()
+                if tier:
+                    owner_walls.append(locate_owner_fact(exe, int(tier), form, args.owner_fact_hi,
+                                                         args.probes, args.budget, env))
+    summary["owner_fact_walls"] = owner_walls
     failures = gate(table, summary)
     receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head, branch_head=branch_head,
                    method=("one compiler process per cell; wall time monotonic; cpu and peak RSS from "
@@ -730,6 +840,7 @@ def main() -> int:
         gate_failures=len(failures)), sort_keys=True))
     print("R2_SCALE_WALLS " + json.dumps(summary.get("walls", []), sort_keys=True))
     print("R2_TREE_WALLS " + json.dumps(summary.get("tree_walls", []), sort_keys=True))
+    print("R2_OWNER_FACT_WALLS " + json.dumps(summary.get("owner_fact_walls", []), sort_keys=True))
     print("R2_SCALE_GROWTH_FIT " + json.dumps(summary["per_object"], sort_keys=True))
     print(f"R2_SCALE_RECEIPTS {out / 'contour.json'} rows={len(table)}")
 
@@ -770,7 +881,7 @@ def main() -> int:
                f"refused_objects={w['rejected_objects']} probes={w['probes']} "
                f"silent_beyond_domain={w['silent']} said={w['last_message'][:120] or '-'}"
                for w in summary.get("walls", [])]))
-        for shape in ("dense", "spread", "tree"):
+        for shape in ("dense", "spread", "tree") + tuple(sorted({e["shape"] for e in ladder_rows} - {"dense", "spread", "tree"})):
             rows = [e for e in ladder_rows if e["shape"] == shape]
             if rows:
                 groups.append((f"R2_SCALE_CELLS_{shape}", [cell(e) for e in rows]))
@@ -782,6 +893,12 @@ def main() -> int:
                 f"probes={w['probes']} bracketed={w['bracketed']} "
                 f"codes={','.join(w.get('refusal_codes') or []) or '-'} "
                 f"said={(w.get('refusal_message') or '-')[:120]}" for w in summary["tree_walls"]]))
+        if summary.get("owner_fact_walls"):
+            groups.append(("R2_SCALE_OWNER_FACT", [
+                f"R2_OWNER_FACT form={w['form']} tier={w['tier']} accepted_trips={w['accepted_trips']} "
+                f"refused_trips={w['refused_trips']} probes={w['probes']} bracketed={w['bracketed']} "
+                f"codes={','.join(w.get('refusal_codes') or []) or '-'} "
+                f"said={(w.get('refusal_message') or '-')[:120]}" for w in summary["owner_fact_walls"]]))
         # GitHub truncates an annotation message at ~4096 chars (measured on slice-2 run
         # 53287723986, where one uncapped ranges group was cut mid-line and the spread@32000 ranges
         # were lost). Range records are therefore chunked under a byte budget, and anything that
@@ -803,14 +920,29 @@ def main() -> int:
                 size += len(rec) + 1
             if cur:
                 chunks.append(cur)
-            slots = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
-            sent = chunks[:slots]
-            omitted = sum(len(c) for c in chunks[len(sent):])
+            # Reserve one slot for the omission marker when the records cannot all fit, exactly
+            # like the failures slot reserved above: before this, slots==0 left `sent` empty and
+            # the marker had nowhere to be written, so the omission vanished silently - the exact
+            # failure mode the marker exists to prevent. The reserved slot is spent on its own
+            # group only when no chunk fit at all; with chunks sent, the marker rides the last one.
+            avail = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
+            total_records = sum(len(c) for c in chunks)
+            fits_all = sum(len(c) for c in chunks[:avail]) >= total_records
+            sent = chunks[:avail if fits_all else max(0, avail - 1)]
+            omitted = total_records - sum(len(c) for c in sent)
             for i, chunk in enumerate(sent):
                 title = "R2_SCALE_REPEAT_RANGES" if i == 0 else f"R2_SCALE_REPEAT_RANGES_{i + 1}"
                 groups.append((title, chunk))
-            if omitted and sent:
-                groups[-1][1].append(f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)")
+            if omitted:
+                marker = f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)"
+                if sent:
+                    groups[-1][1].append(marker)
+                elif avail >= 1:
+                    groups.append(("R2_SCALE_RANGES_OMITTED", [marker]))
+                else:
+                    # annotate_limit was already exhausted before the ranges: no group slot exists
+                    # to spend, so the marker rides the SUMMARY group, which always emits first.
+                    groups[0][1].append(marker)
         if failures:
             groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0

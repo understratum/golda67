@@ -108,9 +108,9 @@ Single-sourcing limits **and** their growth meaning is §4.4's job.
 | --- | --- | --- |
 | `capacity = len(nodes) / 8` | `:89` | node ceiling derived from record width, not declared |
 | `len(nodes) % 8 != 0 or len(state) < 4 → -22` | `:90` | |
-| `len(stack) < capacity or len(order) < capacity → -22` | `:91` | the only stack-shape assertion |
-| **no `depth < len(stack)` check** | `:133-134` | safety via colour (§0c); unenforced |
-| destructive resume cursor `nodes[node*8+6] = edge.next` | `:117` | graph not a value (§0d) |
+| `len(stack) < capacity or len(order) < capacity → -22` | `:91` | the only stack-shape assertion — **step 3**: `project_worklist_words_for(capacity) > len(items)`, two words per node |
+| **no `depth < len(stack)` check** | `:133-134` | safety via colour (§0c); unenforced — **closed in step 3**: `push` refuses at capacity, `state[10]` tracks the high-water mark, and `project_graph` re-checks `depth <= capacity` before returning (I12) |
+| destructive resume cursor `nodes[node*8+6] = edge.next` | `:117` | graph not a value (§0d) — **gone in step 3**: the cursor is `WorkItem.cursor`, and `project_scan_node` takes it as an argument |
 | `for i in 0..state[0] { nodes[i*8]==device and nodes[i*8+1]==inode }` | `:24-26` | **O(n) dedupe per node ⇒ O(n²)**, keyed on `(device, inode)` *already* |
 | `len(path) > len(paths) - path_at → -36` | `:29` | subtraction-form bound (per `:36` comment) |
 | `sources.slice(source_at, len(sources))` | `:31` | short read → `-27`, fail-closed (§2.4) |
@@ -377,8 +377,10 @@ Anything in §4.1–§4.3 that contradicts this form is a drafting error; the fo
 
 ### 4.1 Worklist (`selfhost/core/project_worklist.gld`)
 
-Replaces `stack` (`project_loader.gld:91`, `project_bundle.gld:11`) and the in-record cursor
-`nodes[at+6]`.
+Replaces `stack` (`project_loader.gld:91`, `project_bundle.gld:11` — as-found line numbers, both are
+in §1.3's inventory) and the in-record cursor `nodes[at+6]`. **Landed in §7 step 3**, in the caller-owned
+`&mut [int]` form below rather than the sketched `OwnedBuf` one, and shipped as
+`selfhost/core/project_worklist.gld` + `selfhost/core/project_worklist_tests.gld`.
 
 ```
 // items: 2 words per slot — [0]=node, [1]=cursor, at slot*2
@@ -398,8 +400,49 @@ fn project_worklist_node(items: OwnedBuf, index: int) -> int
 
 Outcome is in `state[4]`: `0` ok, `-22` bad shape/domain, `-12` full (no room; growth is the
 budget owner's call, §4.4), `-61` stale owner+revision, `-75` arithmetic overflow. The popped
-item comes back as two scalars (`state[4]` = node, `state[7]` = cursor) because there are no
-tuple returns; `WorkItem` stays a conceptual pair, not a struct in a table.
+item comes back as two scalars (`state[4]` = node, <s>`state[7]`</s> **`state[8]`** = cursor) because
+there are no tuple returns; `WorkItem` stays a conceptual pair, not a struct in a table.
+
+> **Amended as §7 step 3 landed — three contradictions between the sketch above and §4.0's
+> normative form, resolved in favour of the form.**
+>
+> 1. **`state[7]` cannot be both `order` and the popped cursor.** The sketch lists `[7] order` in the
+>    state layout and then says the popped cursor lands in `state[7]`. They are the same word, and the
+>    container re-reads `order` on *every* pop to decide which end to take — so writing the cursor
+>    there would replace the traversal discipline after the first pop and make property 4 unimplementable.
+>    `order` keeps `state[7]` (immutable after `worklist_new`, property 4, pinned by T-W3, which asserts
+>    `project_worklist_order(state) == mode` after every single pop); the cursor gets the first extension
+>    word, `state[8]`.
+> 2. **The state vector is 11 words, not 8.** Words 0..7 are exactly the layout above; the sketch's own
+>    property 5 needs two more (`stopped_at`, and the `stop_errno` it pairs with is `state[5]`), and
+>    property 3's "depth ≤ capacity" is only checkable across a traversal if the container tracks the
+>    high-water mark — `state[10]`. So: `8` last cursor, `9` `stopped_at`, `10` depth high-water. A state
+>    slice shorter than 11 words answers `-22` **before** any word is written, because writing a result
+>    into a short array would be the out-of-range store the caller's shape error was supposed to prevent.
+> 3. **`items` is caller-owned storage (`&mut [int]`), not an `OwnedBuf`, and `state[2]` is therefore
+>    a reserved tag rather than a buffer owner.** §4.0's last line ("Anything in §4.1–§4.3 that
+>    contradicts this form is a drafting error; the form wins") decides this, and §4.2 note 9 measures
+>    it: a traversal that holds views for its whole life cannot also hand an owner to a function
+>    (E0901 "indirect loan escapes to external memory"), which is exactly why the colour lanes are
+>    arrays. `push`/`pop`/`stop` return codes rather than an owner for the same reason, and
+>    `project_worklist_free` is a statement: it zeroes the bound storage and retires the binding, and
+>    releasing the caller's array or buffer is the caller's (or, for the heap driver, §4.4's) business.
+>
+> Two more decisions the sketch left open, taken here because the `#267` gate depends on them.
+> **`-61` means "released binding"**: every mutator on a state whose `lifecycle` is not `LIVE` answers
+> `-61` (T-W/shape test), which is the stale-`(owner, revision)` case property 2 predicts for A6
+> handles; `state[2]` is filled with `PROJECT_WORKLIST_UNOWNED` and reserved for that binding.
+> **The driver constructs the worklist with `order = LIFO`.** Pop order determines the postorder, the
+> postorder determines the record sequence in the artifact, so LIFO is not a preference but the
+> byte-identity gate itself; FIFO is a supported, tested container mode (T-W1, T-W7) that no driver
+> uses yet. `capacity` is a caller argument — there is deliberately no 4096 or other node constant in
+> `project_worklist.gld`, since the ceiling belongs to `project_heap.gld:118-126` and
+> `project_map_artifact.gld` as policy (property 1).
+>
+> The suite lives in `selfhost/core/project_worklist_tests.gld`, not in the API file, for the measured
+> reason in §4.2 note 10; `worklist_container_suite_is_green_at_every_tier`
+> (`tests/project_loader_runtime_tests.rs`) compiles it at all four tiers in CI and asserts the API
+> file itself still answers `running 0 tests`.
 
 1. **Bounded by construction.** `capacity` is fixed at `worklist_new`; a push at capacity
    returns a diagnosed exhaustion code and leaves `len` unchanged. No silent doubling — growth
@@ -516,6 +559,24 @@ dropped, see §4.2 note 8 and §8.1.
    lane slices** (the `stack`/`order` pattern), not `OwnedBuf`s created inside `project_graph`.
    That is the shape step 2's loader patch will take; the patch as written first (owners inside
    `project_graph`) was reverted rather than shipped at two tiers out of four.
+
+10. **`project_bits_attach` is the lane constructor, and three things about it are measured** (step 2b).
+   (a) *Exact width.* `words` must be exactly `project_bits_words_for(nbits)` long, because
+   `project_bits_refuse` compares the receiver length against `state[1]`; a padded array attaches and
+   then answers `-22` forever. The loader therefore derives the domain **from the lane** — `nbits =
+   len(grey) * 64` — which makes exactness structural and lets a caller oversize a lane harmlessly.
+   (b) *`&mut` receivers.* All three view forms take `&mut [int]`, not `&[int]`: a lane caller holds a
+   mutable slice, and a shared receiver forces a shared-from-mutable reborrow that lives beside the
+   mutable alias — `E0901: mutable and shared views of one object are live together` (measured; the
+   reads do not write the words, so this is purely a receiver-type consequence). (c) *One handle for
+   the traversal.* `set`/`clear`/`read` never advance `state[3]`; only `reset` does (note 7), which is
+   what lets `project_graph` take one handle at `attach` and keep it to the return. Pinned in
+   `project_loader.gld`'s walk test (`bstate[3] == 0` after twelve mutations).
+   Finally: **`test` blocks in an imported module are compiled into every importer.** With the suite
+   beside the API, `project_bundle.gld` at `-O0` measured 88 522 bytes against 29 522 before the
+   container was imported; the suite now lives in `selfhost/core/project_bits_tests.gld` and the
+   bundler is 50 090 bytes. The container API is still ~20 KB of that, which is the honest price of
+   the representation change.
 
 ### 4.3 Key → record map (`selfhost/core/project_map.gld`)
 
@@ -710,12 +771,27 @@ const-folded `0 == (2 % 2)`).
 | ID | Scale | Proves |
 | --- | --- | --- |
 | T-G1 | `n = 10 000` (2.4× cap), chain | completes under a raised budget; failure mode is a *budget*, not an arithmetic wall |
-| T-G2 | `n = 100 000`, random DAG, `m = 10n` | worklist peak ≤ declared bound; colour = 12 500 B (vs 781 KiB word-per-node); wall within the §6.4 exit criteria |
+| T-G2 | `n = 100 000`, random DAG, `m = 10n` | worklist peak ≤ declared bound; colour = 25 000 B as two bitmaps, 12 500 B each (vs 781 KiB word-per-node); wall within the §6.4 exit criteria |
 | T-G3 | `n = 1 000 000`, paths ≈ 64 MiB, sources = 0 | the 4096 wall is gone; `path_bytes > 1 MiB` now needs an explicit raise ⇒ must diagnose `-36` naming the limit |
 | T-G4 | fan-out star, `n = 100 000` | one node with 99 999 children: cursor lives in the worklist, records stay immutable (I13) |
 | T-G5 | 100 000 extents, half overlapping | first-overlap answer **identical** to a reference O(n²) implementation (I9) |
 | T-G6 | `n = 100 000`, dirty sets `k ∈ {1, 30, 1000, n}` | sparse-dense crossover is a win or a tie, never a regression |
 | T-G7 | sources `20 MiB` (> 16 MiB cap) | diagnosed `-27`/`-12`, no partial artifact, ladder terminates |
+
+**Measured after §7 step 3** (record size and wall time re-derived for the new representation, at the
+commit that lands step 3 — criterion 1 and the record-size question, which are the two §6.4 rows step
+3 can move; criteria 2/3/5 still wait for steps 4–5 raising the 4096 cap):
+
+| quantity | step 2b | step 3 | how it was obtained |
+| --- | --- | --- | --- |
+| node record stride | 8 words = 64 B | **8 words = 64 B, unchanged** | `capacity = len(nodes) / 8` in `project_graph`; the stride is not narrowed until `word 7` leaves, which §7 step 3's case note puts in step 4 |
+| record fields written by the traversal | 2 (cursor `word 6`, shadow `word 7`) | **1** (`word 7` only) | `grep -c 'nodes\[.* + 6\]' selfhost/driver/*.gld` → 0; sentinel test in `project_loader.gld` |
+| traversal bookkeeping per node | 8 B (`stack` slot) | **16 B** (`[node, cursor]` item) | `project_worklist_words_for(capacity)` = `capacity * 2`, allocated as `node_capacity * 2` in the three heap drivers |
+| peak traversal words at `n = 4096` | 4 096 | 8 192 | arithmetic on the lane size above; the chain bound is the same `n`, the item is twice as wide |
+| wall `-O0` at `n = 1024` / `4095` | 25.1 / 166.5 ms | **24.3 / 166.6 ms** (0.97×, 1.00×) | median of 9 **interleaved** runs of `project_bundle_timed.gld`, both binaries built by the same compiler from the two trees, same `/tmp/fan1024` and `/tmp/fan4095`; a second round gave 1.07× / 1.01× |
+| §6.4 criterion 1 (wall ≤ 1.5× at `n ≤ 4096`) | met | **met** | the row above |
+| artifact byte identity | 68 609 / 274 366 B | **byte-identical** | `cmp` of both `n`, plus `sha256sum` prefixes |
+| colour (step 2b, for reference) | 2 bits/node | **2 bits/node** | unchanged by step 3 |
 
 **Machine-readable exit criteria for slice 2** (so "beyond current thresholds" is checkable):
 
@@ -723,7 +799,14 @@ const-folded `0 == (2 % 2)`).
 2. For `n ∈ {10 000, 100 000}` the driver **completes** where today it returns `-7`.
 3. Artifact preflight **sub-linear per node** at `n = 4095`: today 0.260 ms/node with 13.6×
    growth from `n = 256`; the target is **≤ 2×** growth across the same 16× span.
-4. Colour memory at `n = 100 000` **≤ 13 KiB** (today 781 KiB word-per-node; 64× at every `n`).
+4. Colour memory at `n = 100 000` **≤ 26 KiB** (`ceil(n/64) × 8 B` **per bitmap × two bitmaps** =
+   25 000 B, against 781 KiB word-per-node today ⇒ **32×** at every `n`). *Corrected in step 2b*: this
+   read "≤ 13 KiB; 64× at every `n`", which is the size of **one** bitmap. §4.2 note 2 mandates
+   three colours as two bitmaps (`gray`, `black`) and forbids 2-bit packing, so the reachable target is
+   2 bits/node, not 1. The reduction is 32×, and it is arithmetic on the shipped formula
+   (`selfhost/core/project_bits.gld:65`, `project_bits_words_for`), not a measured allocation — the
+   4096-node cap still binds today, which is what step 5 removes. At the cap: 1024 B of colour for
+   4096 nodes, against 32 768 B of record field.
 5. No test may depend on `ulimit -v < 24 MiB`.
 6. All four ladders reduced to one `budget_grow` call site, and the seven limit copies reduced
    to one `Budget` declaration (grep-countable).
@@ -792,6 +875,16 @@ for f in project_budget project_heap project_publication project_driver_snapshot
          project_binding project_loader; do
   for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/driver/$f.gld | tail -1; done
 done
+# the container and its suite (separate files: docs §4.2 note 10). These four runs are also
+# reproduced in CI by `bits_container_suite_is_green_at_every_tier` (tests/project_loader_runtime_tests)
+for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits.gld | tail -1; done
+for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits_tests.gld | tail -1; done
+# ledger: freshness is a MERGED-TREE property (§8.8 item 10) - a recorded line shifts when any
+# earlier scanned file grows, including from another PR. So: merge origin/main first, regenerate both
+# artifacts (never by hand), then --check on the merged tree, and only then call the step ready.
+python3 selfhost/tools/r2_limits_inventory.py --write
+python3 selfhost/tools/r2_limits_inventory.py --write --markdown docs/GOLDA_R2_LIMITS.md
+python3 selfhost/tools/r2_limits_inventory.py --check
 for f in project_driver project_bundle_new project_bundle_heap project_bundle_timed; do
   ./target/debug/golda build -O0 selfhost/driver/$f.gld -o /tmp/$f; done
 ```
@@ -819,10 +912,118 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
    `E0901: borrow solver work limit` at -O2 and -O3 in `project_graph`, and every alternative
    receiver shape measured in §4.0's last four rows. It was **reverted** rather than ship a loader
    that is green on two tiers instead of four; `project_loader.gld` is byte-identical to main again.
-   Still open in step 2: the migration itself in caller-owned-array form, the graph-level half of
-   T-B3, and the `#267` byte-identity re-run after them.
-3. **Worklist** (§4.1); cursor leaves `word 6`, `word 7` removed from the record ⇒
-   record table becomes immutable-after-publish. Fixes §0d. T-W1…T-W7, T-R1, R-B2.
+   *Migration landed as step 2b.* `project_graph` now takes `grey` and `black` word lanes beside
+   `stack` and `order`, bound by `project_bits_attach`, and all four colour sites
+   (`project_loader.gld:100,112,131,132`) go through `project_graph_paint` /
+   `project_graph_is_white` instead of the record field. Word 7 stays as a **synced shadow** written
+   from the derived colour, because `project_source_map.gld:51` reads it off an artifact-loaded table
+   where no traversal ran; step 3 deletes the field. Ten call sites were threaded:
+   `project_bundle`, `project_bundle_diagnostic` (wrapper + `main`), `project_heap`,
+   `project_publication`, `project_driver_snapshot` (`_io` signature + `_attempt` owners) and the
+   three inline programs in `tests/project_loader_runtime_tests.rs`,
+   `tests/project_diagnostic_runtime_tests.rs`, `tests/project_source_map_tests.rs`. The graph also
+   gained the O(1) pre-return check note 6 promised — `count(gray) == 0`, `count(black) == order
+   length` — and a lane that cannot cover `len(nodes)/8` nodes answers `-22` before any file opens.
+   The graph-level half of T-B3 landed as an in-file walk test (grey descent, black finish, diamond,
+   self-cycle, out-of-domain refusal), the `#267` byte-identity gate was re-run after all of it, and
+   the container suite is now gated in CI itself (`bits_container_suite_is_green_at_every_tier`,
+   `tests/project_loader_runtime_tests.rs`) — before it, nothing in CI compiled `project_bits.gld`
+   at all, so the four-tier claim rested on hand-run §6.6 commands.
+   `selfhost/r1/windows/` is untouched: it is the frozen R1 mirror and keeps its own word-7 copy.
+
+   Measured at the commit that lands step 2b (re-run with §6.6 plus the timing recipe below; do not
+   trust this table, trust the commands):
+
+   | measurement | before (`76339e3`) | after step 2b |
+   | --- | --- | --- |
+   | colour storage per node | 8 B (record word 7) | 2 bits (two dense bitmaps), word 7 kept as a shadow |
+   | colour at `n = 1024` / `4096` / `100\,000` | 8 192 / 32 768 / 800 000 B | 256 / 1 024 / 25 000 B — **32× at every n** |
+   | colour sites in `project_graph` | 5 direct `nodes[… + 7]` reads/writes | 0 direct sites; every read/write goes through `project_graph_paint` / `project_graph_is_white` |
+   | wall `-O0`, fan-out tree, median of 7 | 19.4 ms (n=1024), 145.2 ms (n=4095) | 21.7 ms (**1.12×**), 150.1 ms (**1.03×**) — inside §6.4 criterion 1 |
+   | bundle artifact bytes | 68 609 / 274 366 | identical (`cmp`, plus sha256 prefix) at both n |
+   | `project_bundle.gld` at -O0 | 29 522 B | 50 090 B (88 522 B if the container's `test` blocks stay in the API file) |
+   | `.gld` suites, all four tiers | — | 9 files green at -O0/-O1/-O2/-O3: bits 12, loader 12, bundle 12, diagnostic 16, heap 29, publication 31, snapshot 38, driver 41, budget 8, binding 6 |
+   | Rust suites | driver 16, pub 8, loader 8, p8 5, scale **5 pass / 1 FAIL** | driver **16**, publication **8**, loader **8**, p8 **5**, scale **6**, diagnostic **3**, source map **5** — 51 tests, 0 failures |
+
+   Timing recipe (the same trees for both binaries, so only the representation differs):
+
+   ```sh
+   ./target/debug/golda build -O0 selfhost/driver/project_bundle_timed.gld -o /tmp/timed_after
+   git worktree add --detach /tmp/before2b 76339e3
+   ./target/debug/golda build -O0 /tmp/before2b/selfhost/driver/project_bundle_timed.gld -o /tmp/timed_before
+   # entry.gld imports N stub modules; "project elapsed ns" is on stderr
+   for i in 1 2 3 4 5 6 7; do (cd /tmp/fan4095 && /tmp/timed_before entry.gld >/dev/null); done
+   ```
+
+   Still open after 2b: `project_source_map.gld:51` still reads the shadow rather than `bits_is_black`
+   (it validates artifact-loaded tables, which have no traversal — step 4 owns that), and the record
+   field itself is only removed in step 3.
+3. **Worklist** (§4.1) — *landed*. The cursor left `word 6` and the record table is immutable after
+   publish **except colour**, which is the promise §4.1 property 2 actually makes; `word 7` itself is
+   **not** removed, and that is a case, not an omission (see the last paragraph). Fixes §0d.
+   T-W1…T-W7, T-R1, R-B2.
+
+   `selfhost/core/project_worklist.gld` is the container: two words per item, capacity fixed at
+   `project_worklist_new`, `push` at capacity answering `-12` with `len` and `revision` unmoved and no
+   word written past the bound, LIFO/FIFO chosen once at construction, `stopped_at`/`stop_errno` part
+   of the value, all arithmetic through the checked A2 helpers (`r2_checked_mul` on `capacity * 2`, so
+   `2^62` slots answer `-75` before any allocation), and no node-count constant in the file. Its suite
+   is the separate `project_worklist_tests.gld` (§4.2 note 10), gated in CI at all four tiers.
+   §4.1's three contradictions with §4.0's normative form — `state[7]` as both `order` and the popped
+   cursor, the 8-word state versus `stopped_at`, and `OwnedBuf` items — are resolved in the amendment
+   written into §4.1, not silently in code.
+
+   `project_graph`'s `stack` parameter became worklist storage with the **same arity**: the item array
+   is caller-owned like `order` and the two colour lanes, and the state vector is a local, so no
+   signature in the tree grew again. Ten call sites changed size instead of shape — `project_bundle`,
+   `project_bundle_diagnostic`, `project_heap`, `project_publication`, `project_driver_snapshot`
+   (the lane is now `2 * node_capacity`, allocated by the same budget owner, so growth stays a §4.4
+   decision and not a container side effect) and the three inline programs in
+   `tests/project_loader_runtime_tests.rs`, `tests/project_diagnostic_runtime_tests.rs`,
+   `tests/project_source_map_tests.rs`. Inside the graph, `let mut depth = 1` is gone: the loop is
+   `while not project_worklist_is_empty(&wstate)`, the continuation is re-pushed with `edge.next`
+   before the child is opened, and the child lands on top of it — the identical stack shape
+   `stack[depth] = child` produced, which is *why* the artifact bytes do not move. Three sites
+   deleted: `nodes[at + 6] = 0` at publish, `nodes[node * 8 + 6] = edge.next` in the walk, and
+   `nodes[slot + 6] = 0` in the artifact decoder. One read moved to an argument:
+   `project_scan_node(..., cursor)`. `selfhost/r1/windows/` is untouched, as in 2b.
+
+   Measured at the commit that lands step 3 (re-run with §6.6 plus §7 step 2b's timing recipe; trust
+   the commands, not this table). Before = `b7da90b` (step 2b), same compiler, same trees:
+
+   | measurement | before (step 2b) | after step 3 |
+   | --- | --- | --- |
+   | resume cursor | record word 6, written 2×/node during the walk | worklist item word 2; **0** record reads/writes of word 6 |
+   | node fields a traversal writes | 2 (words 6 and 7) | 1 (word 7, the colour shadow) — stride still 8 words |
+   | worklist storage per node | 8 B (one `int` slot in `stack`) | 16 B (two words: node + cursor), allocated by the Budget owner |
+   | wall `-O0`, fan-out tree, median of 9 interleaved | 25.1 ms (n=1024), 166.5 ms (n=4095) | 24.3 ms (**0.97×**), 166.6 ms (**1.00×**) — §6.4 criterion 1 holds. Two interleaved rounds were run against the shipped binary; the ratios were 0.97× and 1.07× at n=1024, 1.00× and 1.01× at n=4095, i.e. the movement is inside the spread of the recipe, not a trend |
+   | bundle artifact bytes | 68 609 / 274 366 | **identical** (`cmp` clean, `sha256` prefixes `7ccef2bb1091b24f` / `914406f2f0ece4a9`) at both n |
+   | `project_bundle.gld` at -O0 | 50 090 B | 60 802 B (**+21.4 %**); 67 858 B if the suite stays in the API file |
+   | `project_bundle_timed.gld` at -O0 | 73 373 B | 84 117 B (+14.6 %) |
+   | `.gld` suites, all four tiers | 9 files | **15 files** green at -O0/-O1/-O2/-O3: worklist API 0 tests, worklist suite **10**, bits 12, loader **13**, bundle 13, diagnostic 17, heap 30, publication 32, snapshot 39, map artifact 20, source map 16, budget 8, binding 6, driver 42 |
+   | Rust suites | driver 16, loader 9, source map 3, diagnostic 5, heap 6, scale gates 6 | driver **16**, loader **10** (9 plus `worklist_container_suite_is_green_at_every_tier`), source map **3**, diagnostic **5**, heap **6**, scale gates **6** — 0 failures, `identity_gate_reforges_stale_records_without_leaving_descriptors` and `r2_limits_inventory_matches_sources` included |
+   | limits ledger | fingerprint `b5a9112775ef7662`, 510 rows | `dbeea261ede38515`, **528** rows (`table 358 → 376`: +12 from the suite's fixed arrays, +5 from the loader's step-3 test, +1 from a resized inline program) |
+
+   The **+10 712 B** on the bundler is the container compiled into every driver tool — including the
+   API surface no driver calls yet (`peek`, `stop`, `free`, the observers), because Golda emits every
+   function of an imported module. It is otherwise the whole cost of the step: the traversal is the
+   same number of operations, and the wall time moved 1.07× at `n = 1024` and 1.01× at `n = 4095`,
+   which is inside run-to-run spread for this recipe. Keeping the suite inside the API file would have
+   added a further **7 056 B** on top of that (60 802 → 67 858), which is why §4.2 note 10 is a rule and not a preference.
+
+   **The `word 7` case, recorded rather than worked around.** Deleting the colour shadow is not a
+   two-line change: `project_source_map.gld:51` answers "is this record finished?" by reading
+   `nodes[at + 7] != 2` off an **artifact-loaded** table — a table that never ran a traversal and so
+   has no `Bits` lanes bound over it. `project_map_validate` takes only `paths, sources, nodes, order`,
+   so converting that read to `project_bits_is_black` means threading two lanes plus their state into
+   `project_map_validate`, `project_map_artifact_emit/publish/check`, `project_driver_snapshot.gld:47`
+   and the decode path that fills `nodes[slot + 7] = 2` in the first place. That is §4.2/§7 step 4's
+   scope, and a publish-boundary conversion cannot be done byte-neutrally today because the artifact
+   decoder *is* the thing that writes the field the validator reads. So step 3 leaves word 7 written
+   and read, leaves the eight-word stride alone (shrinking it to six is a separate representation
+   change and §6.4 records the size honestly), and step 4 owns the deletion. The in-file proof that
+   the split is clean is the step-3 loader test: it fills word 6 of every record with a sentinel, runs
+   a real two-file traversal, and asserts the sentinel survives while word 7 is still written.
 4. **Map** (§4.3) inside `project_source_map.gld` / `project_map_artifact.gld`; kills the
    three O(n²) scans and the O(n) dedupe. T-M1…T-M6, T-G5.
 5. **Scale gates** T-G1…T-G7 + receipt: `file:line` before/after, §2.1 re-measured, exact
@@ -846,6 +1047,58 @@ the `#267` byte-identity gate keeps its authority at every step.
    arm is sound control flow (the arms are exclusive and both diverge or continue), yet it reports
    `E0201`. This is what forced the single-exit rewrite and is the reason `defer` cannot retire
    container owners.
+
+9. **Four verifier/codegen items from step 2b**, all hit while migrating the loader, none of them
+   driver design:
+   * *A `while` induction variable is not proven non-negative.*
+     `let mut at = 0` → `while at < 4 { … table[at] … }` fails `E0102` with the note "index has proven
+     range [−9223372036854775808..3]" — and putting `assert(at >= 0)` in the body immediately before
+     the index **did not refine it either** (measured, `project_bits.gld` T-B11 draft). The tests use
+     constant indices instead, which is fine for four words but not a pattern that scales; either the
+     loop entry range should survive the back edge or `assert` should refine.
+   * *`&mut` of a `&mut [int]` parameter is rejected with a misleading message.* Taking `&mut param`
+     inside a function whose parameter is already `&mut [int]` answers
+     `E0109: cannot take &mut slice of immutable array … array is not declared mut`, naming a
+     parameter the caller did declare mutable. The fix is to pass the parameter onward; the diagnostic
+     sent me looking for a `mut` keyword on the wrong declaration.
+   * *No forward references.* A helper defined below its caller is `E0012: unknown function`, so the
+     colour helpers had to be hoisted above `project_graph`. Worth a real message ("defined later in
+     this file") instead of "unknown".
+   * *`test` blocks are linked into `golda build` output for importers.* A module's test suite and its
+     helpers are emitted into every program that imports it (measured through §4.2 note 10: 88 522 vs
+     50 090 bytes), so a container that is tested in place makes every driver tool carry its tests.
+     Either exclude `test` blocks from `build`, or every core container needs the file split we just did.
+11. **Three worklist handoffs from §7 step 3**, all of them deliberate and none of them silent.
+    *`stopped_at` has no driver caller yet*: `project_worklist_stop` is a container property (T-W5) while
+    the loader's failure attribution still runs through `project_graph_context`'s four state words; the
+    step that unifies them is the diagnostic record, not this one. *`state[2]` is a tag, not an owner*:
+    §4.1's sketch assumed an `OwnedBuf`, so `-61` today means "released binding" and the `(owner,
+    revision)` handle A6 predicts is still unconstructed by any caller — `revision` does advance on
+    every structural change (pinned by `project_worklist_revision(&state) == 18` after a nine-push,
+    nine-pop walk), so a later handle has something correct to bind to. *The item lane is 2× the old
+    stack*: allocated by the same Budget owner in all three heap drivers, which makes the worklist the
+    first traversal structure whose growth is a §4.4 decision rather than a `stack[depth] = child`
+    assumption.
+12. **B0's `1u128 << …` edge-index sets have a home now.** §4.2 said the colour sets can move to
+    `Bits`; §4.1's container is the analogous destination for the resume-index sets, since an item is
+    already `(node, cursor)`. Not attempted in step 3: no B0-side caller exists in this tree.
+
+10. **Ledger freshness is a property of the merged tree, not of a pull request.** The gate exists and
+    it does fire. `r2_limits_inventory_matches_sources` (`tests/r2_scale_gates_tests.rs:71`) is
+    registered in chunk `full-c2-rest-a` (`.github/cargo-test-partition.json:101`, since `#282`), and
+    the same check runs as its own step in the `r2-scale-static-gates` job
+    (`.github/workflows/r2-scale-gates.yml`, "Limits inventory matches the sources"). Post-merge
+    `cargo-tests` on main is red at `76339e3` and `922f038` (run 53291664692, failing job
+    `full-full-c2-rest-a`); re-measured in a worktree at `76339e3`, the failure is
+    `LIMITS_LEDGER_STALE rows_committed=4604 rows_regenerated=4640`. So the lesson is **not** "the
+    ledger rots silently for lack of a gate" — it is that two PRs, each green against its own base,
+    combine into a stale ledger: a recorded `line` moves whenever any *earlier* scanned file grows,
+    including from a PR that adds no array at all. The rule for every remaining §7 step, now written
+    into §6.6 and followed in this slice (`b669189`): merge `origin/main` into the branch first,
+    regenerate with `--write` and `--write --markdown docs/GOLDA_R2_LIMITS.md`, re-run `--check` on the
+    merged tree, and only then call the step ready to merge. Main at `059ff63` answers `--check`
+    exit 0; `docs/GOLDA_R2_LIMITS.md` and `selfhost/r2/limits-inventory.json` are generator output and
+    must be resolved by regeneration, never by hand.
 
 ## 8. Open questions for D-R2 / review
 

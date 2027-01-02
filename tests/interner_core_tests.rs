@@ -126,5 +126,15 @@ mod native {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/interner_seeded.rs"]
+mod interner_seeded;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn seeded_rust_model_matches_native_interner_at_every_tier() {
+    interner_seeded::run_all();
+}
+
 #[path = "support/spawn.rs"]
 mod spawn;
