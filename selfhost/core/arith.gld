@@ -142,9 +142,10 @@ fn div_step(r: u64, q: u64, x: u64, b: u64) -> DivSt {
     return new DivSt { r: r2, q: q2, x: x2 }
 }
 
-// 64 restoring steps, most significant bit first. Requires b != 0.
-fn div_u64_core(a: u64, b: u64) -> DivSt {
-    let s0 = div_step((0x0), (0x0), a, b)
+// 8 restoring steps. Split from the 64-step chain: one function with 64 struct lets
+// exceeds the frontend memory-place budget (E0901, 127 objects, measured in PR #293).
+fn div_s8(r: u64, q: u64, x: u64, b: u64) -> DivSt {
+    let s0 = div_step(r, q, x, b)
     let s1 = div_step(s0.r, s0.q, s0.x, b)
     let s2 = div_step(s1.r, s1.q, s1.x, b)
     let s3 = div_step(s2.r, s2.q, s2.x, b)
@@ -152,63 +153,20 @@ fn div_u64_core(a: u64, b: u64) -> DivSt {
     let s5 = div_step(s4.r, s4.q, s4.x, b)
     let s6 = div_step(s5.r, s5.q, s5.x, b)
     let s7 = div_step(s6.r, s6.q, s6.x, b)
-    let s8 = div_step(s7.r, s7.q, s7.x, b)
-    let s9 = div_step(s8.r, s8.q, s8.x, b)
-    let s10 = div_step(s9.r, s9.q, s9.x, b)
-    let s11 = div_step(s10.r, s10.q, s10.x, b)
-    let s12 = div_step(s11.r, s11.q, s11.x, b)
-    let s13 = div_step(s12.r, s12.q, s12.x, b)
-    let s14 = div_step(s13.r, s13.q, s13.x, b)
-    let s15 = div_step(s14.r, s14.q, s14.x, b)
-    let s16 = div_step(s15.r, s15.q, s15.x, b)
-    let s17 = div_step(s16.r, s16.q, s16.x, b)
-    let s18 = div_step(s17.r, s17.q, s17.x, b)
-    let s19 = div_step(s18.r, s18.q, s18.x, b)
-    let s20 = div_step(s19.r, s19.q, s19.x, b)
-    let s21 = div_step(s20.r, s20.q, s20.x, b)
-    let s22 = div_step(s21.r, s21.q, s21.x, b)
-    let s23 = div_step(s22.r, s22.q, s22.x, b)
-    let s24 = div_step(s23.r, s23.q, s23.x, b)
-    let s25 = div_step(s24.r, s24.q, s24.x, b)
-    let s26 = div_step(s25.r, s25.q, s25.x, b)
-    let s27 = div_step(s26.r, s26.q, s26.x, b)
-    let s28 = div_step(s27.r, s27.q, s27.x, b)
-    let s29 = div_step(s28.r, s28.q, s28.x, b)
-    let s30 = div_step(s29.r, s29.q, s29.x, b)
-    let s31 = div_step(s30.r, s30.q, s30.x, b)
-    let s32 = div_step(s31.r, s31.q, s31.x, b)
-    let s33 = div_step(s32.r, s32.q, s32.x, b)
-    let s34 = div_step(s33.r, s33.q, s33.x, b)
-    let s35 = div_step(s34.r, s34.q, s34.x, b)
-    let s36 = div_step(s35.r, s35.q, s35.x, b)
-    let s37 = div_step(s36.r, s36.q, s36.x, b)
-    let s38 = div_step(s37.r, s37.q, s37.x, b)
-    let s39 = div_step(s38.r, s38.q, s38.x, b)
-    let s40 = div_step(s39.r, s39.q, s39.x, b)
-    let s41 = div_step(s40.r, s40.q, s40.x, b)
-    let s42 = div_step(s41.r, s41.q, s41.x, b)
-    let s43 = div_step(s42.r, s42.q, s42.x, b)
-    let s44 = div_step(s43.r, s43.q, s43.x, b)
-    let s45 = div_step(s44.r, s44.q, s44.x, b)
-    let s46 = div_step(s45.r, s45.q, s45.x, b)
-    let s47 = div_step(s46.r, s46.q, s46.x, b)
-    let s48 = div_step(s47.r, s47.q, s47.x, b)
-    let s49 = div_step(s48.r, s48.q, s48.x, b)
-    let s50 = div_step(s49.r, s49.q, s49.x, b)
-    let s51 = div_step(s50.r, s50.q, s50.x, b)
-    let s52 = div_step(s51.r, s51.q, s51.x, b)
-    let s53 = div_step(s52.r, s52.q, s52.x, b)
-    let s54 = div_step(s53.r, s53.q, s53.x, b)
-    let s55 = div_step(s54.r, s54.q, s54.x, b)
-    let s56 = div_step(s55.r, s55.q, s55.x, b)
-    let s57 = div_step(s56.r, s56.q, s56.x, b)
-    let s58 = div_step(s57.r, s57.q, s57.x, b)
-    let s59 = div_step(s58.r, s58.q, s58.x, b)
-    let s60 = div_step(s59.r, s59.q, s59.x, b)
-    let s61 = div_step(s60.r, s60.q, s60.x, b)
-    let s62 = div_step(s61.r, s61.q, s61.x, b)
-    let s63 = div_step(s62.r, s62.q, s62.x, b)
-    return s63
+    return s7
+}
+
+// 64 restoring steps, most significant bit first, as 8 chunks of 8. Requires b != 0.
+fn div_u64_core(a: u64, b: u64) -> DivSt {
+    let c0 = div_s8((0x0), (0x0), a, b)
+    let c1 = div_s8(c0.r, c0.q, c0.x, b)
+    let c2 = div_s8(c1.r, c1.q, c1.x, b)
+    let c3 = div_s8(c2.r, c2.q, c2.x, b)
+    let c4 = div_s8(c3.r, c3.q, c3.x, b)
+    let c5 = div_s8(c4.r, c4.q, c4.x, b)
+    let c6 = div_s8(c5.r, c5.q, c5.x, b)
+    let c7 = div_s8(c6.r, c6.q, c6.x, b)
+    return c7
 }
 
 // Unsigned quotient and remainder receipts. Divisor 0 -> ok = false, value = 0 (mirrors chk_div/chk_mod i64).
