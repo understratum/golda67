@@ -817,7 +817,8 @@ for f in project_budget project_heap project_publication project_driver_snapshot
          project_binding project_loader; do
   for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/driver/$f.gld | tail -1; done
 done
-# the container and its suite (the suite is a separate file: docs §4.2 note 10)
+# the container and its suite (separate files: docs §4.2 note 10). These four runs are also
+# reproduced in CI by `bits_container_suite_is_green_at_every_tier` (tests/project_loader_runtime_tests)
 for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits.gld | tail -1; done
 for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits_tests.gld | tail -1; done
 # ledger: any edit to a scanned .gld/.rs can shift a recorded line, so regenerate before committing
@@ -863,7 +864,10 @@ for f in project_driver project_bundle_new project_bundle_heap project_bundle_ti
    gained the O(1) pre-return check note 6 promised — `count(gray) == 0`, `count(black) == order
    length` — and a lane that cannot cover `len(nodes)/8` nodes answers `-22` before any file opens.
    The graph-level half of T-B3 landed as an in-file walk test (grey descent, black finish, diamond,
-   self-cycle, out-of-domain refusal), and the `#267` byte-identity gate was re-run after all of it.
+   self-cycle, out-of-domain refusal), the `#267` byte-identity gate was re-run after all of it, and
+   the container suite is now gated in CI itself (`bits_container_suite_is_green_at_every_tier`,
+   `tests/project_loader_runtime_tests.rs`) — before it, nothing in CI compiled `project_bits.gld`
+   at all, so the four-tier claim rested on hand-run §6.6 commands.
    `selfhost/r1/windows/` is untouched: it is the frozen R1 mirror and keeps its own word-7 copy.
 
    Measured at the commit that lands step 2b (re-run with §6.6 plus the timing recipe below; do not

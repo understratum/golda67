@@ -163,5 +163,28 @@ return 0}"#;
     }
 }
 
+#[test]
+fn bits_container_suite_is_green_at_every_tier(){
+    // Step 2b put the loader's colour onto `Bits`, so the container suite is now a load-bearing gate —
+    // and until this test existed, nothing in CI compiled it: the four tiers were re-measured by hand
+    // through §6.6. It runs `golda test` (the CLI, not `compile_file_*`) because the .gld suite is the
+    // artifact, and it lives in `selfhost/core/project_bits_tests.gld` rather than beside the API: a
+    // `test` block in an imported module is linked into every importer, which measured 29 522 ->
+    // 88 522 bytes on `project_bundle.gld` at -O0 (docs §4.2 note 10).
+    let root=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suite=root.join("selfhost/core/project_bits_tests.gld");
+    assert!(suite.exists(),"missing container suite: {}",suite.display());
+    for tier in ["-O0","-O1","-O2","-O3"] {
+        let out=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&suite).output().unwrap();
+        let text=format!("{}{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",suite.display(),text);
+        assert!(!text.contains("[FAIL]"),"{tier} reported a failing container test:\n{text}");
+        assert!(!text.contains("error["),"{tier} failed to verify the container:\n{text}");
+        let passed=text.matches("[PASS]").count();
+        assert!(passed>=12,"expected the whole T-B suite at {tier}, saw {passed} passing lines:\n{text}");
+    }
+}
+
 #[path = "support/spawn.rs"]
 mod spawn;
