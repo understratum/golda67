@@ -149,6 +149,28 @@ impl HeapState {
         e.live=false;
         Ok(std::mem::take(&mut e.words))
     }
+    pub fn alloc_values(&mut self, words:Vec<Value>, kind:HeapKind) -> Result<u64,EvalError> {
+        if kind == HeapKind::Reserved { return Err(EvalError::Type); }
+        if words.len() > 1_000_000 { return Err(EvalError::ResourceLimit); }
+        self.total_words=self.total_words.checked_add(words.len()).filter(|&t|t<=1_048_576).ok_or(EvalError::ResourceLimit)?;
+        let ordinal = self.entries.len() as u64;
+        self.entries.push(HeapEntry { words, kind, live:true, sret:None });
+        Ok(ordinal)
+    }
+    pub fn words_snapshot(&self, buffer:u64) -> Result<Vec<Value>,EvalError> { Ok(self.entry(buffer)?.words.clone()) }
+    pub fn heap_kind(&self, buffer:u64) -> Result<HeapKind,EvalError> { Ok(self.entry(buffer)?.kind) }
+    /// TryResizeBuf successful path: allocate the new buffer, copy the
+    /// overlapping words, retire the old owner. Allocation failure
+    /// (caps) propagates as Err and leaves the old entry live; the
+    /// caller maps it to the -12 (ENOMEM) status mirroring native.
+    pub fn resize_try(&mut self, old:u64, words:usize) -> Result<u64,EvalError> {
+        let old_words={ let e=self.entry(old)?; if e.kind!=HeapKind::Buffer { return Err(EvalError::Type); } e.words.clone() };
+        let new_id=self.alloc(words,HeapKind::Buffer)?;
+        let n=old_words.len().min(words);
+        for i in 0..n { self.entries[new_id as usize].words[i]=old_words[i].clone(); }
+        self.entries[old as usize].live=false;
+        Ok(new_id)
+    }
     pub fn word_len(&self, buffer:u64) -> Result<usize,EvalError> { Ok(self.entry(buffer)?.words.len()) }
     pub fn write_word(&mut self, buffer:u64, index:i64, word:i64) -> Result<Option<Value>,EvalError> {
         let e = self.entry_mut(buffer)?;
@@ -300,6 +322,20 @@ fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,
         _=>Err(EvalError::Unsupported)
     }
 }
+/// Copy a heap slice backing store back into a caller array slot
+/// (&mut-parameter / status-slice materialization, mirroring the SRET
+/// Call-arm pattern). The backing entry stays live: an escaped Slice
+/// value may still read it after the call (documented snapshot
+/// boundary: post-return writes through an escaped slice do not
+/// propagate back into the array slot).
+fn copy_back_array(env:&mut [Option<Value>], slot:usize, buffer:u64, heap:&HeapState)->Result<(),EvalError> {
+    let cur=read(env,slot)?;
+    let Value::Array(old)=cur else { return Err(EvalError::Type) };
+    let words=heap.words_snapshot(buffer)?;
+    let mut elems=old;
+    for i in 0..elems.len().min(words.len()) { elems[i]=words[i].clone(); }
+    write(env,slot,Value::Array(elems))
+}
 fn value_type(v:&Value,t:&Type,p:&CompiledProgram)->Result<(),EvalError> {
     match (v,t) {
         (Value::Int(_),Type::Int(_))|(Value::Int(_),Type::BitInt{bits:1..=64,..})|(Value::Bool(_),Type::Bool)|(Value::FloatBits(_),Type::Float(_))|(Value::Void,Type::Void)=>Ok(()),
@@ -397,6 +433,50 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     heap.sret_store(id,*field,value)?;
                     Value::Void
                 },
+                EmptyBuf=>{
+                    if !args.is_empty(){return Err(EvalError::Arity);}
+                    // Zero-capacity owner, no host allocation (stdlib
+                    // contract). Allocations emit no observation in any
+                    // engine, and memory_oracle rejects EmptyBuf
+                    // outright, so no cross-engine ordinal sequence
+                    // exists to match; the zero-word entry consumes its
+                    // ordinal identically in reference_eval/oracle_vm/
+                    // replay. Native "no allocation" is the host mmap,
+                    // which the engines model uniformly as heap entries
+                    // (AllocBuf likewise). NOT a silent AllocBuf alias:
+                    // buf_len/free/resize semantics below are the empty
+                    // owner's, pinned in contour tests.
+                    Value::Heap(heap.alloc(0,HeapKind::Buffer)?)
+                },
+                TryResizeBuf=>{
+                    if args.len()!=3{return Err(EvalError::Arity);}
+                    let buf=expression(&args[0],env,p,fuel,depth,obs,heap)?;
+                    let words=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    let status=expression(&args[2],env,p,fuel,depth,obs,heap)?;
+                    let Value::Heap(old)=buf else { return Err(EvalError::Type) };
+                    let Value::Slice { buffer:sbuf, offset:soff, len:slen }=status else { return Err(EvalError::Type) };
+                    if slen==0 { return Err(EvalError::Bounds); }
+                    if heap.heap_kind(old)?!=HeapKind::Buffer { return Err(EvalError::Type); }
+                    // Native __rt_owned_try_resize contract: always
+                    // returns an owner; status[0]=0 on success (new
+                    // buffer, overlapping words copied), -22 for
+                    // words<=0 and -75 for words>2^61-2 with the old
+                    // owner returned unchanged, -errno on allocation
+                    // failure (engine cap -> -12 ENOMEM), old returned.
+                    let (status_val,result_id)=if words<=0 { (-22,old) }
+                        else if words>0x0FFF_FFFF_FFFF_FFFE { (-75,old) }
+                        else { match heap.resize_try(old,words as usize) { Ok(nid)=>(0,nid), Err(_)=>(-12,old) } };
+                    let canon=heap.write_bytes(sbuf,soff,8,status_val)?;
+                    obs.push(Observation::HeapWrite { buffer:sbuf, offset:soff, value:canon });
+                    // Immediate copy-back when the status slice was a
+                    // SliceFromArray over a caller array slot.
+                    if let SirExpr::StdCall{func,args:a2}=&args[2] {
+                        if matches!(func,crate::stdlib::StdFn::SliceFromArray) && a2.len()==2 {
+                            if let SirExpr::Var(slot)=&a2[0] { copy_back_array(env,*slot,sbuf,heap)?; }
+                        }
+                    }
+                    Value::Heap(result_id)
+                },
                 AllocBuf|DmaAlloc=>{
                     if args.len()!=1{return Err(EvalError::Arity);}
                     let n=int(expression(&args[0],env,p,fuel,depth,obs,heap)?)?;
@@ -429,6 +509,18 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let Value::Heap(b)=buf else {return Err(EvalError::Type)};
                     heap.free(b,if matches!(func,FreeBuf){HeapKind::Buffer}else{HeapKind::Dma})?;
                     Value::Void
+                },
+                SliceFromArray=>{
+                    if args.len()!=2{return Err(EvalError::Arity);}
+                    let base=expression(&args[0],env,p,fuel,depth,obs,heap)?;
+                    let count=int(expression(&args[1],env,p,fuel,depth,obs,heap)?)?;
+                    let Value::Array(elems)=base else { return Err(EvalError::Type) };
+                    if count<0{return Err(EvalError::Type);}
+                    let mut words:Vec<Value>=Vec::with_capacity(count as usize);
+                    for el in elems.iter().take(count as usize) { words.push(Value::Int(scalar_word(el)?)); }
+                    while words.len()<(count as usize) { words.push(Value::Int(0)); }
+                    let id=heap.alloc_values(words,HeapKind::Buffer)?;
+                    Value::Slice { buffer:id, offset:0, len:count as usize }
                 },
                 SliceFromBuf=>{
                     if args.len()!=2{return Err(EvalError::Arity);}
@@ -563,6 +655,14 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                 SirExpr::StdCall{func,args} if matches!(func,crate::stdlib::StdFn::SretBorrow) && args.len()==1 => match &args[0] { SirExpr::Var(slot)=>Some(*slot), _=>None },
                 _=>None,
             }).collect();
+            // &mut-arraymaterializationmut-array materialization slots: direct SliceFromArray(Var(slot),_)
+            // args are copied into a fresh heap backing store by the
+            // SliceFromArray arm; after a successful return, copy the
+            // (possibly mutated) words back into the caller array slot.
+            let slice_slots: Vec<Option<usize>> = args.iter().map(|a| match a {
+                SirExpr::StdCall{func,args} if matches!(func,crate::stdlib::StdFn::SliceFromArray) && args.len()==2 => match &args[0] { SirExpr::Var(slot)=>Some(*slot), _=>None },
+                _=>None,
+            }).collect();
             let av=args.iter().map(|a| expression(a,env,p,fuel,depth,obs,heap)).collect::<Result<Vec<_>,_>>()?;
             // D2 (Agent-4): callee body base = Call node depth-1
             // (was +1, then +0): a call level must count exactly
@@ -577,6 +677,12 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                     let Value::Heap(id)=arg_val else { return Err(EvalError::Type) };
                     let words=heap.sret_take(*id)?;
                     write(env,*slot,Value::Array(words))?;
+                }
+            }
+            for (slot_opt,arg_val) in slice_slots.iter().zip(av.iter()) {
+                if let Some(slot)=slot_opt {
+                    let Value::Slice { buffer, .. }=arg_val else { return Err(EvalError::Type) };
+                    copy_back_array(env,*slot,*buffer,heap)?;
                 }
             }
             ret

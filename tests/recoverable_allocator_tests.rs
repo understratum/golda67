@@ -48,8 +48,10 @@ fn raw_sir_resize_cannot_forge_initialization_types_or_owner_reuse(){
             match bad{0=>args.clear(),1=>args[0]=SirExpr::Int(0),2=>args[1]=SirExpr::Bool(true),3=>args[2]=SirExpr::Int(0),_=>args.push(SirExpr::Int(0))}changed=true;
         }}assert!(changed);assert_eq!(golda::sir_verify::verify_program(&p).err().unwrap().code,"E0901");
     }
-    // OS allocation availability is not an oracle-agreement claim.
-    let p=golda::compile_to_sir_with_tier(GOOD,OptTier::O0).unwrap();assert!(matches!(golda::reference_eval::evaluate(&p,"main",&[],&mut 1000),Err(golda::reference_eval::EvalError::Unsupported)));let vm=golda::oracle_vm::PreparedProgram::new(&p).unwrap();assert!(matches!(vm.execute("main",&[],&mut 1000,&mut golda::oracle_vm::Scratch::default()),Err(golda::reference_eval::EvalError::Unsupported)));assert!(matches!(golda::memory_oracle::execute(&p,&[],Default::default()),Err(golda::memory_oracle::OracleError::Unsupported(_))));
+    // Buf-lifecycle slice: reference/VM model the owned-buffer
+    // heap exactly (empty -> resize(3) succeeds, status 0);
+    // memory_oracle still names the intrinsics Unsupported.
+    let p=golda::compile_to_sir_with_tier(GOOD,OptTier::O0).unwrap();assert!(matches!(golda::reference_eval::evaluate(&p,"main",&[],&mut 100000),Ok(golda::reference_eval::Value::Int(0))));let vm=golda::oracle_vm::PreparedProgram::new(&p).unwrap();assert!(matches!(vm.execute("main",&[],&mut 100000,&mut golda::oracle_vm::Scratch::default()),Ok(golda::reference_eval::Value::Int(0))));assert!(matches!(golda::memory_oracle::execute(&p,&[],Default::default()),Err(golda::memory_oracle::OracleError::Unsupported(_))));
 }
 
 #[test]

@@ -8,11 +8,18 @@ Differential runs of identical handle sequences: Rust reference model
 replay. `src/` and `selfhost/core` are untouched by this slice;
 divergences below are findings for a separate fix slice.
 
-Engine legs for storage/interner containers are **not runnable**
-(measured `Err(Unsupported)` in reference_eval and oracle_vm; replay
-bytes decode but execute Unsupported). First unsupported forms,
-bisect-pinned: OwnedBuf lifecycle StdCalls (`empty_buf`/`buf_len`/
-`free_buf`) and `&mut [int]` slice parameters. Struct values are
+Engine legs for storage/interner containers are still **not
+runnable** end-to-end (measured `Err(Unsupported)` in
+reference_eval and oracle_vm; replay bytes decode but execute
+Unsupported) -- but the first unsupported forms moved: the OwnedBuf
+lifecycle (`empty_buf`/`alloc_buf`/`try_resize_buf`/`buf_len`/
+`buf_write`/`buf_read`/`free_buf`) and `&mut [int]` slice parameters
+are exact since the buf-lifecycle slice (table below), so the
+remaining containers block later, at named forms: `r2_require_state`
+calls the `assert` StdCall (no engine arm; vec/builder/arena legs,
+first statement of `r2_init_storage`), and the interner leg blocks
+at the `FieldAssign` statement in the `unwrap_or` lowering of
+`main` (no engine arm). Struct values are
 supported since the struct-return slice (SRET backing materialization
 in both engines; replay v4 adds ops 34-36 and `Ty::Struct`/`Ty::Sret`):
 arith receipts (`chk_*`) are exact at direct engine entry over the
@@ -36,6 +43,39 @@ reference_eval / oracle_vm / replay before and after):
 
 Replay shared the oracle_vm execute path (decode ok, execute
 Unsupported); it is covered by the same ops.
+
+Buf-lifecycle bisect (probe forms; outcomes identical on
+reference_eval / oracle_vm / replay; values are the native-measured
+outcomes; memory_oracle agrees on the `&mut` forms and is itself
+`Unsupported("intrinsic EmptyBuf")` / `("intrinsic TryResizeBuf")`
+-- outside this slice):
+
+| form | before | after (x3 engines) |
+|---|---|---|
+| `alloc_buf(1)` lifecycle control | exact 1 | exact 1 |
+| `empty_buf` lifecycle | Unsupported | exact 0 |
+| `empty_buf` -> `try_resize_buf(3)` | Unsupported | exact 307 (status 0, len 3, word 7) |
+| `alloc_buf(3)` -> `try_resize_buf(8)` | Unsupported | exact 811120 (len 8, copy 11/12, zero tail) |
+| `try_resize_buf(-1)` / `(0)` | Unsupported | exact (status -22, old owner unchanged) |
+| `try_resize_buf(2^62)` | Unsupported | exact (status -75, old owner unchanged) |
+| `try_resize_buf(8->3)` shrink | Unsupported | exact (len 3, prefix copied) |
+| `&mut [int]` param read/write/nested | Unsupported | exact (write-back to caller array) |
+| container legs (vec/builder/arena/interner) | Unsupported | **still Unsupported** -- first forms now `assert` (vec/builder/arena) and `FieldAssign` (interner) |
+
+Semantics pinned by these forms (native `__rt_owned_try_resize` is
+the reference): success returns a new owner with `min(old,new)`
+words copied and zero tail, status word 0; `words < 1` -> -22,
+overflow -> -75, both returning the unchanged old owner.
+`empty_buf` is a zero-word owner (distinct from `alloc_buf(0)`,
+which does not compile): it consumes a zero-word heap ordinal in
+both engines, the same ordinal stream as `alloc_buf`, with no
+observation emitted (ordinal/observation parity on the HeapWrite
+stream is pinned in `engine_buf_lifecycle_and_mut_slice_exact`).
+`try_resize_buf`'s status slice is written back immediately (the
+caller reads `Index(status_slot)` right after the call); a failing
+resize consumes no ordinal and leaves the old owner live. Replay
+format v5 adds ops 37 (`TryResizeBuf`) and 38 (`SliceFromArray`);
+v4 bytes are rejected by the version gate (no migration).
 
 ## REQ-C1..C11 mapping
 
