@@ -5958,3 +5958,39 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (128); у A3 полный цикл бьётся именно
   о owner-fact - формы разные, обе
   зарегистрированы.
+- 2027-01-02: #308 (A5 шаг 3 Worklist)
+  СМЕРЖЕН coordinator как 64cd438.
+  Head 79d9918 (один коммит на b7da90b)
+  exact-head 23/23. Merge-tree vs
+  95a7aa5 чист (tree 3562944a, main с
+  b7da90b тронул только #306 - пересечение
+  ровно сгенерированная пара); на merged
+  tree inventory current 528 (table 376,
+  fp dbeea261ede38515), partition 170 -
+  лично. Worklist принят: caller-owned
+  items 2 слова/слот, capacity в new,
+  push-at-capacity -12 (len/revision
+  неподвижны), LIFO в драйверах (re-push
+  продолжения перед child), stopped_at/
+  stop_errno в значении; поправка §4.1
+  по трём противоречия принята (order
+  держит state[7], курсор - state[8],
+  state 11 слов; -61 = released binding).
+  Артефакты байт-идентичны (68609/
+  274366, гейт #267), wall 0.97x/1.00x.
+  СТОП-КЕЙС ПО WORD 7 ПРИНЯТ явно:
+  удаление тени НЕ сделано (чтение
+  project_source_map.gld:51 с artifact-
+  loaded таблицы без Bits lanes - ровно
+  предсказанный стоп-кейс шага), stride
+  остался 8 слов и §6.4 говорит это
+  честно; удаление тени назначено шагу 4
+  первым пунктом, не потеряно. A5 выдан
+  ШАГ 4: Map §4.3 (sorted+binary search,
+  overlap range-scan с оригинальным
+  индексом, дубль -17 по D-R2-DRV) +
+  конверсия word 7 на Bits lanes;
+  артефакт не менять (GLDMAP1; поднятие
+  капа с GLDMAP2 clean break - решение
+  шага 5, зафиксировано); T-M1..T-M6,
+  T-G5 замером.
