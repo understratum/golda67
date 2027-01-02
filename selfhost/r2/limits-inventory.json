@@ -3,29 +3,29 @@
     "budget": 89,
     "mask": 63,
     "mask_unbounded": 38,
-    "table": 342
+    "table": 357
   },
-  "fingerprint": "acbf1e01137d79e0",
+  "fingerprint": "b8cb4ba95f10ecbf",
   "headline": {
     "budget_by_zone": {
       "b0": 85,
       "tests": 4
     },
     "capacity16_by_zone": {
-      "b0": 32,
-      "tests": 31
+      "b0": 35,
+      "tests": 32
     },
     "capacity_hist": {
-      "16": 63,
-      "32": 23,
-      "64": 27,
+      "16": 67,
+      "32": 24,
+      "64": 29,
       "128": 10,
       "144": 32,
       "256": 15,
-      "512": 15,
+      "512": 16,
       "4096": 30
     },
-    "fixed_collections_at_16": 63,
+    "fixed_collections_at_16": 67,
     "mask_by_zone": {
       "b0": 59,
       "tests": 4
@@ -65,8 +65,8 @@
       "parameter-contract work budget exceeded"
     ],
     "table_by_zone": {
-      "b0": 137,
-      "tests": 205
+      "b0": 151,
+      "tests": 206
     },
     "widest_object_domain": 128,
     "zones": {
@@ -1082,6 +1082,105 @@
       "name": "input"
     },
     {
+      "capacity": 17,
+      "code": "let mut state: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1101,
+      "name": "state"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut storage: [u8; 32] = [u8(0); 32]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1144,
+      "name": "storage"
+    },
+    {
+      "capacity": 37,
+      "code": "let mut state: [int; 37] = [0; 37]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1145,
+      "name": "state"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1291,
+      "name": "storage"
+    },
+    {
+      "capacity": 27,
+      "code": "let mut state: [int; 27] = [0; 27]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1292,
+      "name": "state"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut storage: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1403,
+      "name": "storage"
+    },
+    {
+      "capacity": 52,
+      "code": "let mut state: [int; 52] = [0; 52]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1489,
+      "name": "state"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage_a: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1561,
+      "name": "storage_a"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut storage_b: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1562,
+      "name": "storage_b"
+    },
+    {
+      "capacity": 17,
+      "code": "let mut state_a: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1563,
+      "name": "state_a"
+    },
+    {
+      "capacity": 17,
+      "code": "let mut state_b: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "selfhost/core/maps_sets.gld",
+      "group": "gld",
+      "line": 1564,
+      "name": "state_b"
+    },
+    {
       "capacity": 257,
       "code": "let mut expected: [int; 257] = [0; 257]",
       "family": "table",
@@ -1098,6 +1197,33 @@
       "group": "gld",
       "line": 243,
       "name": "expected"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut colour: [int; 512] = [0; 512]",
+      "family": "table",
+      "file": "selfhost/core/project_bits.gld",
+      "group": "gld",
+      "line": 720,
+      "name": "colour"
+    },
+    {
+      "capacity": 200,
+      "code": "let mut flags: [int; 200] = [0; 200]",
+      "family": "table",
+      "file": "selfhost/core/project_bits.gld",
+      "group": "gld",
+      "line": 800,
+      "name": "flags"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut model: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/core/project_bits.gld",
+      "group": "gld",
+      "line": 879,
+      "name": "model"
     },
     {
       "capacity": 8192,
@@ -3449,6 +3575,15 @@
       "name": "GRID"
     },
     {
+      "capacity": 16,
+      "code": "let mut state: [int; 16] = [0; 16]",
+      "family": "table",
+      "file": "tests/r2_p8_real_driver_tests.rs",
+      "group": "rust",
+      "line": 347,
+      "name": "state"
+    },
+    {
       "capacity": 144,
       "code": "for expr in [\"host_seek(0,0)\",\"host_seek(0,0,true)\",\"host_seek(\\\"x\\\",0,0)\",\"host_truncate(0)\",\"host_truncate(0,true)\",\"host_fstat(0,&bytes)\",\"host_fst",
       "family": "table",
@@ -4596,9 +4731,9 @@
     22,
     24,
     26,
+    27,
     28,
     29,
-    30,
-    31
+    30
   ]
 }
