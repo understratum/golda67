@@ -282,7 +282,12 @@ fn project_bits_next_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsH
         state[5] = why
         return bits
     }
-    if from > state[7] {
+    // A negative anchor is a domain error, not a clamped start. Without this branch `from < 0`
+    // reaches the loop below, which caches `buf_read(bits, word_index(from), 0)` — a word index of
+    // -1, so the read answers the fallback — and then shifts it by `bit_index(from)`, also -1: the
+    // result depended on the semantics of a negative shift amount instead of on the checked domain
+    // (I2). Refused inertly, like the other four operations.
+    if from < 0 or from > state[7] {
         state[4] = -1
         state[5] = R2_ERR_BOUNDS
         return bits
@@ -804,6 +809,18 @@ fn bits_count_matches_scan() -> int {
     assert(state[4] == -1 and state[5] == R2_OK)
     bits = project_bits_next_set(bits, &mut state, handle, nbits + 1)
     assert(state[5] == R2_ERR_BOUNDS)
+    // Negative anchors: -22 with state[4] = -1, and inertly so — the refusal must not disturb the
+    // maintained count, and must not burn the revision either, or every held handle would go stale
+    // on a call that did nothing. A legal call straight after both refusals answers normally.
+    let count_before = project_bits_count(&state)
+    bits = project_bits_next_set(bits, &mut state, handle, -1)
+    assert(state[4] == -1 and state[5] == R2_ERR_BOUNDS)
+    bits = project_bits_next_set(bits, &mut state, handle, 0 - 64)
+    assert(state[4] == -1 and state[5] == R2_ERR_BOUNDS)
+    assert(project_bits_count(&state) == count_before)
+    assert(state[3] == 0)
+    bits = project_bits_next_set(bits, &mut state, handle, 0)
+    assert(state[4] == -1 and state[5] == R2_OK)
     let mut seed = 7
     for round in 0..120 {
         seed = bits_seed_next(seed)
