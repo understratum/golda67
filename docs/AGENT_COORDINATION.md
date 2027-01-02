@@ -5821,3 +5821,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   merged tree current. Срез 9 (реализация
   индекса) ЗАГЕЙЧЕН: сигнал coordinator
   после мержа конвергенции maps A3.
+- 2027-01-02: #297 (A5 шаг 2b) СМЕРЖЕН
+  coordinator: merge b7da90b, head
+  cdd4aef CI 23/23 exact-head. A5 сделал
+  ТРИ resync-цикла по §6.6 (main сдви-
+  гался #299/#284/#300+#301): regen
+  отдельными коммитами d9f9eba/f2a5ebc
+  (только сгенерированные файлы), resync3
+  буквально воспроизвёл stale-кейс §8.8
+  (rows 4739 vs 4748 до перегенерации).
+  Итог: rows 510, table 358, fp
+  b5a9112775ef7662. Merge-tree vs 79f81
+  81 чист; инвентарь --check (rows 510)
+  и partition (170) на merged tree
+  current - сверено coordinator лично.
+  Шаг 2b закрыт полностью. A5 выдан
+  ШАГ 3: Worklist (§4.1) - курсор уходит
+  из word 6, word 7 удаляется из записи
+  (таблица immutable-after-publish),
+  T-W1..T-W7 + T-R1 + R-B2, гейт #267
+  байт-идентичности в силе.
