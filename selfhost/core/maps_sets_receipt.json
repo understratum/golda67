@@ -1,7 +1,7 @@
 {
   "zone": "A1d/A2",
-  "base": "cba83ad0341bd4b6c9e240a056995ffbd596c891",
-  "main_base": "76339e35e5f3687a00fb9452a638002d0b4290df",
+  "base": "be98faaf3572b781eafba7ec044aec3bdad3a472",
+  "main_base": "922f03891ce9adc58d7198ca08ccf0d559ab44fd",
   "implementation": "selfhost/core/maps_sets.gld",
   "storage": "caller-owned byte slice for keys and caller-owned int slice for metadata and word values; no Vec",
   "complexity": {
@@ -32,7 +32,7 @@
   },
   "partition_check": "170 direct tests, exactly one chunk each",
   "differential_benchmark": {
-    "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-resync-bench-final2.json",
+    "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-resync-main922-bench1.json",
     "lookups_per_mode": 4000,
     "sizes": [
       250,
@@ -42,70 +42,80 @@
       4000
     ],
     "insert_total_ms": [
-      0.153601,
-      0.383669,
-      1.151872,
-      2.917658,
-      5.523018
+      0.258118,
+      0.604889,
+      1.346631,
+      2.852243,
+      5.367018
     ],
     "insert_us_per_op": [
-      0.614404,
-      0.767338,
-      1.151872,
-      1.458829,
-      1.380755
+      1.032472,
+      1.209778,
+      1.346631,
+      1.426122,
+      1.341755
     ],
     "present_us_per_op": [
-      0.995826,
-      1.141724,
-      0.773353,
-      1.308856,
-      1.128679
+      0.930355,
+      0.90938,
+      1.285416,
+      1.236568,
+      1.525714
     ],
     "absent_us_per_op": [
-      14.134271,
-      28.277584,
-      56.125893,
-      111.252737,
-      214.446512
+      13.857707,
+      27.464595,
+      46.04087,
+      85.845052,
+      225.3749
     ],
     "insert_total_doubling_ratios": [
-      2.497829,
-      3.002255,
-      2.532971,
-      1.892963
+      2.343459,
+      2.226245,
+      2.118058,
+      1.881683
     ],
     "insert_per_op_doubling_ratios": [
-      1.248914,
-      1.501127,
-      1.266485,
-      0.946481
+      1.17173,
+      1.113122,
+      1.059029,
+      0.940842
     ],
     "present_doubling_ratios": [
-      1.146509,
-      0.677356,
-      1.692444,
-      0.86234
+      0.977454,
+      1.413508,
+      0.961999,
+      1.233829
     ],
     "absent_doubling_ratios": [
-      2.00064,
-      1.984819,
-      1.9822,
-      1.927562
+      1.9819,
+      1.676372,
+      1.86454,
+      2.625369
     ],
-    "result": "all observed doubling ratios below 4x across three uncontended runs; measurements differ from ba84363 and show run-to-run variance",
+    "result": "three sequential uncontended runs on the final merged tree; primary run shown; one insert_total_ms doubling ratio (4.077692x, run 3 at n=2000) exceeded 4x, all other observed doubling ratios were below 4x; timings differ from ba84363 and show run-to-run variance",
     "run_count": 3,
     "run_artifacts": [
-      "/tmp/maps-resync-bench.json",
-      "/tmp/maps-resync-bench-final.json",
-      "/tmp/maps-resync-bench-final2.json"
+      "/tmp/maps-resync-main922-bench1.json",
+      "/tmp/maps-resync-main922-bench2.json",
+      "/tmp/maps-resync-main922-bench3.json"
     ],
     "observed_max_doubling_ratios": {
-      "insert_total_ms": 3.946824,
-      "insert_us_per_op": 1.973412,
-      "present_us_per_op": 2.197248,
-      "absent_us_per_op": 2.403992
-    }
+      "insert_total_ms": 4.077692,
+      "insert_us_per_op": 2.038846,
+      "present_us_per_op": 1.419151,
+      "absent_us_per_op": 2.625369
+    },
+    "primary_run": 1,
+    "primary_run_selection": "first of three sequential uncontended runs; not selected for the best timings",
+    "observed_over_4x": [
+      {
+        "run": 3,
+        "n": 2000,
+        "metric": "insert_total_ms",
+        "ratio": 4.077692
+      }
+    ]
   },
   "nominal_handle_compile_fail": "E0100 (a SetHandle parameter rejects a MapHandle)",
   "required_cases": [
