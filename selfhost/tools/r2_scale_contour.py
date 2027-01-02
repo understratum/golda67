@@ -782,14 +782,35 @@ def main() -> int:
                 f"probes={w['probes']} bracketed={w['bracketed']} "
                 f"codes={','.join(w.get('refusal_codes') or []) or '-'} "
                 f"said={(w.get('refusal_message') or '-')[:120]}" for w in summary["tree_walls"]]))
-        range_rows = [e for e in ladder_rows if e.get("repeats", 1) >= 2]
-        if range_rows:
-            groups.append(("R2_SCALE_REPEAT_RANGES", [
-                f"R2_SCALE_REPEAT_RANGE rung={e['rung']} shape={e['shape']} verb={e['verb']} "
-                f"profile={e['profile']} repeats={e['repeats']} outcome={e['outcome']} "
-                f"wall_ms_median={e['wall_ms']} wall_ms_min={e['wall_ms_min']} wall_ms_max={e['wall_ms_max']} "
-                f"peak_kib_median={e['peak_kib']} peak_kib_min={e['peak_kib_min']} "
-                f"peak_kib_max={e['peak_kib_max']}" for e in range_rows]))
+        # GitHub truncates an annotation message at ~4096 chars (measured on slice-2 run
+        # 53287723986, where one uncapped ranges group was cut mid-line and the spread@32000 ranges
+        # were lost). Range records are therefore chunked under a byte budget, and anything that
+        # does not fit the per-step annotation limit is reported as omitted, never dropped silently.
+        range_records = [
+            f"R2_SCALE_REPEAT_RANGE rung={e['rung']} shape={e['shape']} verb={e['verb']} "
+            f"profile={e['profile']} repeats={e['repeats']} outcome={e['outcome']} "
+            f"wall_ms_median={e['wall_ms']} wall_ms_min={e['wall_ms_min']} wall_ms_max={e['wall_ms_max']} "
+            f"peak_kib_median={e['peak_kib']} peak_kib_min={e['peak_kib_min']} "
+            f"peak_kib_max={e['peak_kib_max']}"
+            for e in ladder_rows if e.get("repeats", 1) >= 2]
+        if range_records:
+            chunks, cur, size = [], [], 0
+            for rec in range_records:
+                if size + len(rec) + 1 > 3200 and cur:
+                    chunks.append(cur)
+                    cur, size = [], 0
+                cur.append(rec)
+                size += len(rec) + 1
+            if cur:
+                chunks.append(cur)
+            slots = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
+            sent = chunks[:slots]
+            omitted = sum(len(c) for c in chunks[len(sent):])
+            for i, chunk in enumerate(sent):
+                title = "R2_SCALE_REPEAT_RANGES" if i == 0 else f"R2_SCALE_REPEAT_RANGES_{i + 1}"
+                groups.append((title, chunk))
+            if omitted and sent:
+                groups[-1][1].append(f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)")
         if failures:
             groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0
