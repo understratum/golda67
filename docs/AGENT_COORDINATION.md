@@ -5200,3 +5200,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   tombstone в metadata vs контрактный
   запрет reuse owner_id), реализация -
   по решению coordinator.
+- 2027-01-02: #293 (A2 срез 3) СМЕРЖЕН
+  coordinator: merge 922f038, head a127530
+  CI 21/21, merge-tree vs 76339e3 чист,
+  partition merged-tree идентичен main.
+  Замер A2: точного u64-деления в каталоге
+  нет (сырые /,% - E0101; @div_trunc/
+  @mod_floor знаковые, 87/105 из 256;
+  @mod_trunc отсутствует); квитанции
+  chk_div_u64/chk_mod_u64 собраны
+  restoring division из exact-примитивов
+  (чанки 8x8 из-за E0901 memory-place
+  127); wide_mul_i64 на @mul_hi64,
+  wide_add_i128 по правилу знаков.
+  Находка: native O2 E0901 __if_effect
+  на if-выражении с @div_trunc - src
+  пробел, не фикс A2. Нит doc: «после
+  A4 (#285)» - поправить формулировку в
+  срезе 4 (A4 срез - design/probe u64
+  в движках, #285 уже смержен).
