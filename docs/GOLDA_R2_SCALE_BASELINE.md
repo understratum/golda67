@@ -238,7 +238,7 @@ refused) и **slope** (рост на объект по *завершённым* 
 
 ## 4. Цифры CI
 
-Источник — job **`r2-scale-contour`**, три run'а на одном runner (`ubuntu-latest`), компилятор
+Источник — job **`r2-scale-contour`**, серия run'ов на одном runner (`ubuntu-latest`), компилятор
 `cargo build --release`, `--rungs 127,1000,16000,64000 --shapes dense,spread,tree --verbs build,check
 --budget 300`:
 
@@ -249,6 +249,7 @@ refused) и **slope** (рост на объект по *завершённым* 
 | [53191916113](https://github.com/understratum/golda67/actions/runs/53191916113) | `4a62334` | **2** | медианы, которыми следует пользоваться; сравнение стабильности |
 | [53202941001](https://github.com/understratum/golda67/actions/runs/53202941001) | `7cd012d` | **2** | после merge'а `#283`: стена воспроизвелась |
 | [53220076242](https://github.com/understratum/golda67/actions/runs/53220076242) | `671f821` | **2** | после resync'а на `752648a` (`#285…#288`): та же стена 63/64, `gate_failures=0`, `flaky=0` |
+| [53281424814](https://github.com/understratum/golda67/actions/runs/53281424814) | `fc814ae` | **2** | после resync-2 на `e3f20c4` (`#289`): стена воспроизвелась в шестой раз — `accepted=63 / refused=64`, 12 проб, `silent_beyond_domain=False`, `gate_failures=0`, `flaky=0`; fit на этом дереве: spread build 0.045 ms/объект (r2 0.26), tree build 0.423 (r2 0.999) — плато времени и линейность памяти не сдвинулись |
 
 Цифры читаются из annotations-API этих check-runs: группы `R2_SCALE_SUMMARY` (verdict + located
 walls + оценка роста) и `R2_SCALE_CELLS_dense|spread|tree`. Артефакты и логи Actions из песочницы
