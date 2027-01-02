@@ -33,9 +33,9 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/lexer.rs` | 1190 | 64 | `if idx == bytes.len() && digits > 0 && (0..=15).contains(&frac_digits) && mant <= (1u64 <<` |
 | `src/lir_x86_64.rs` | 317 | 8 | `let scale = 1u8 << (sib >> 6);` |
 | `src/memory_oracle.rs` | 327 | 64 | `SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid` |
-| `src/oracle_vm.rs` | 1071 | 64 | `let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(u` |
+| `src/oracle_vm.rs` | 1140 | 64 | `let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(u` |
 | `src/pgo_branch.rs` | 28 | 64 | `mask |= 1u64 << (v as u32);` |
-| `src/reference_eval.rs` | 183 | 64 | `let mask = if elem_size >= 8 { u64::MAX } else { (1u64 << (elem_size * 8)) - 1 };` |
+| `src/reference_eval.rs` | 205 | 64 | `let mask = if elem_size >= 8 { u64::MAX } else { (1u64 << (elem_size * 8)) - 1 };` |
 | `src/sir_byte_masks.rs` | 64 | 128 | `for (object,range) in self.ranges.iter().enumerate(){if objects&(1u128<<object)!=0{if let ` |
 | `src/sir_byte_masks.rs` | 68 | 128 | `for (object,range) in self.ranges.iter().enumerate(){if keep&(1u128<<object)==0{if let Som` |
 | `src/sir_lifetime.rs` | 368 | 128 | `}}self.write(state,1u128<<cell,value,check)?;` |
@@ -187,7 +187,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/par_threads_x86.rs` | 37 | `PAR_RECORD_STRIDE` | 16 |
 | `src/pe64.rs` | 56 | `IMPORT_COUNT` | 34 |
 | `src/process_budget.rs` | 18 | `READ_BUFFER_SIZE` | 8192 |
-| `src/reference_eval.rs` | 857 | `POOL` | 22 |
+| `src/reference_eval.rs` | 963 | `POOL` | 22 |
 | `src/sir_param_contracts.rs` | 7 | `MAX_OPS` | 512 |
 | `src/std_catalog.rs` | 2120 | `items` | 16 |
 | `src/std_catalog.rs` | 2124 | `keys` | 16 |
@@ -389,7 +389,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `tests/project_source_map_tests.rs` | 32 | `scratch` | 4096 |
 | `tests/project_source_map_tests.rs` | 84 | `nodes` | 16 |
 | `tests/r2_arith_u64_tests.rs` | 23 | `GRID` | 16 |
-| `tests/r2_p8_real_driver_tests.rs` | 352 | `state` | 17 |
+| `tests/r2_p8_real_driver_tests.rs` | 353 | `state` | 17 |
 | `tests/random_io_runtime_tests.rs` | 13 | `bytes` | 144 |
 | `tests/random_io_runtime_tests.rs` | 161 | `bytes` | 160 |
 | `tests/random_io_runtime_tests.rs` | 174 | `other` | 144 |
