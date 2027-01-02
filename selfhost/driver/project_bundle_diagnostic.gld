@@ -25,7 +25,7 @@ fn main() -> int {
     let mut sources: [u8; 262144] = [u8(0); 262144]
     let mut nodes: [int; 512] = [0; 512]
     let mut state: [int; 8] = [0; 8]
-    let mut stack: [int; 64] = [0; 64]
+    let mut stack: [int; 128] = [0; 128]   // step 3: worklist items, 2 words per node slot
     let mut order: [int; 64] = [0; 64]
     let mut grey: [int; 1] = [0; 1]
     let mut black: [int; 1] = [0; 1]

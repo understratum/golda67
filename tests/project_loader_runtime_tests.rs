@@ -111,7 +111,7 @@ let mut paths:[u8;4096]=[u8(0);4096]
 let mut sources:[u8;4096]=[u8(0);4096]
 let mut nodes:[int;64]=[0;64]
 let mut state:[int;4]=[0;4]
-let mut stack:[int;8]=[0;8]
+let mut stack:[int;16]=[0;16]
 let mut order:[int;8]=[0;8]
 let mut grey:[int;1]=[0;1]
 let mut black:[int;1]=[0;1]
@@ -183,6 +183,36 @@ fn bits_container_suite_is_green_at_every_tier(){
         assert!(!text.contains("error["),"{tier} failed to verify the container:\n{text}");
         let passed=text.matches("[PASS]").count();
         assert!(passed>=12,"expected the whole T-B suite at {tier}, saw {passed} passing lines:\n{text}");
+    }
+}
+
+#[test]
+fn worklist_container_suite_is_green_at_every_tier(){
+    // Step 3 moved the traversal's resume cursor out of node record word 6 and into `WorkItem.cursor`,
+    // so `selfhost/core/project_worklist.gld` is now load-bearing for every driver tool. Same gate
+    // shape as the Bits one above: `golda test` on the .gld suite, all four tiers, no `[FAIL]`, no
+    // `error[`, and the whole T-W list passing. The API file is also checked to hold no tests at all,
+    // because a `test` block that migrates back beside the API is silently paid for by every importer
+    // (docs §4.2 note 10: 29 522 -> 88 522 bytes on `project_bundle.gld` at -O0).
+    let root=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suite=root.join("selfhost/core/project_worklist_tests.gld");
+    let api=root.join("selfhost/core/project_worklist.gld");
+    assert!(suite.exists(),"missing container suite: {}",suite.display());
+    assert!(api.exists(),"missing container: {}",api.display());
+    for tier in ["-O0","-O1","-O2","-O3"] {
+        let out=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&suite).output().unwrap();
+        let text=format!("{}{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",suite.display(),text);
+        assert!(!text.contains("[FAIL]"),"{tier} reported a failing container test:\n{text}");
+        assert!(!text.contains("error["),"{tier} failed to verify the container:\n{text}");
+        let passed=text.matches("[PASS]").count();
+        assert!(passed>=10,"expected the whole T-W suite at {tier}, saw {passed} passing lines:\n{text}");
+        let bare=std::process::Command::new(env!("CARGO_BIN_EXE_golda")).current_dir(&root)
+            .arg("test").arg(tier).arg(&api).output().unwrap();
+        let bare_text=format!("{}{}",String::from_utf8_lossy(&bare.stdout),String::from_utf8_lossy(&bare.stderr));
+        assert_eq!(bare.status.code(),Some(0),"golda test {tier} on {} failed:\n{}",api.display(),bare_text);
+        assert!(bare_text.contains("running 0 tests"),"{tier} found tests inside the API file:\n{bare_text}");
     }
 }
 

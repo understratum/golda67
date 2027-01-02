@@ -104,7 +104,8 @@ fn project_map_artifact_decode(bytes: &[u8], paths: &mut [u8], sources: &mut [u8
         nodes[slot + 3] = path_size
         nodes[slot + 4] = source_used
         nodes[slot + 5] = source_size
-        nodes[slot + 6] = 0
+        // Word 6 is unwritten since step 3: it was the traversal's resume cursor, which now lives in
+        // the worklist item. A decoded table has no traversal, so the field is simply spare.
         nodes[slot + 7] = 2
         order[i] = node
         path_used = path_used + path_size

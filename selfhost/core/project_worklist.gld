@@ -1,0 +1,417 @@
+// R2 traversal worklist — docs/GOLDA_R2_DRIVER_CONTAINERS.md §4.1.
+//
+// Replaces two things at once, which is why step 3 is representational rather than new
+// machinery: the `stack` array of the loader DFS (`project_loader.gld`, `project_bundle.gld:11`)
+// and the destructive resume cursor that lived *inside the node record* at word 6
+// (`nodes[node * 8 + 6]`). An item is a conceptual pair — a node and the scan offset to resume
+// from — so a traversal that stops at item k can restart at item k instead of reloading (§0d), and
+// a published node table stops being written to during traversal, which is what makes
+// immutable-after-publish possible.
+//
+// Items are two words per slot, `[slot * 2] = node`, `[slot * 2 + 1] = cursor`, and the storage is
+// CALLER-OWNED (`&mut [int]`, exactly the shape §4.2 note 9 forced on the colour lanes: a traversal
+// that holds views for its whole life cannot also hand an `OwnedBuf` to a function — E0901
+// "indirect loan escapes to external memory", measured in step 2b). The `OwnedBuf` in §4.1's sketch
+// is therefore a drafting error against §4.0's normative form, and the form wins.
+//
+// State layout — words 0..7 are exactly §4.1's A6 layout; 8..10 are the amendment this file
+// documents in §4.1 ("state[7] carries `order`, so the popped cursor cannot also land there"):
+//   0 len         1 capacity      2 owner           3 revision
+//   4 last node   5 last error    6 lifecycle       7 order (LIFO/FIFO, fixed at new)
+//   8 last cursor 9 stopped_at   10 depth high-water
+//
+// Codes follow the core alphabet (§2.5): 0 ok, -22 bad shape/domain, -12 full — growth is the
+// Budget owner's call (§4.4), never this container's — -61 released binding (a retired state is a
+// stale owner+revision pair), -75 arithmetic overflow, all via the checked A2 helpers. There is no
+// node-count constant in this file: capacity is a caller argument and the 4096 ceiling stays in
+// `project_heap.gld:118-126` and `project_map_artifact.gld`, where it is policy (§4.1 property 1).
+
+import "storage.gld"
+
+const PROJECT_WORKLIST_WORDS_PER_ITEM: int = 2
+const PROJECT_WORKLIST_STATE_WORDS: int = 11
+const PROJECT_WORKLIST_ORDER_LIFO: int = 0
+const PROJECT_WORKLIST_ORDER_FIFO: int = 1
+// Caller-owned storage has no buffer owner to record. The word is kept (A6 layout compliance) and
+// reserved for the `(owner, revision)` handle binding §4.1 property 2 predicts.
+const PROJECT_WORKLIST_UNOWNED: int = -1
+const PROJECT_WORKLIST_NO_STOP: int = -1
+
+// ------------------------------------------------------------- item arithmetic
+
+// Words the items array must hold for `capacity` items, through the checked A2 helpers so a huge
+// capacity answers -75 instead of wrapping into a small positive width.
+fn project_worklist_words_for(capacity: int) -> int {
+    if capacity < 0 { return -1 }
+    return r2_checked_mul(capacity, PROJECT_WORKLIST_WORDS_PER_ITEM)
+}
+
+fn project_worklist_slot(index: int) -> int {
+    return r2_checked_mul(index, PROJECT_WORKLIST_WORDS_PER_ITEM)
+}
+
+// Words the items array must hold to cover item `index` inclusive. Both steps go through the checked
+// helpers, so `index` at `i64::MAX` answers -1 rather than wrapping through `slot + 2`.
+fn project_worklist_words_through(index: int) -> int {
+    let next = r2_checked_add(index, 1)
+    if next < 0 { return -1 }
+    return project_worklist_words_for(next)
+}
+
+// --------------------------------------------------------------------- validity
+//
+// `r2_live` is deliberately NOT used, for the reason §4.2 records for Bits: it enforces
+// `state[0] <= state[1]`, and while that relation does hold here (len vs capacity), the predicate
+// also demands `state[2] >= 0`, which caller-owned storage cannot promise. The container owns its
+// validity predicate rather than borrowing one whose assumptions it does not share.
+
+fn project_worklist_shape(state: &[int]) -> bool {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return false }
+    if state[0] < 0 or state[1] < 0 or state[3] < 0 { return false }
+    if state[0] > state[1] { return false }
+    if state[7] != PROJECT_WORKLIST_ORDER_LIFO and state[7] != PROJECT_WORKLIST_ORDER_FIFO { return false }
+    return true
+}
+
+// R2_OK when the operation may proceed. Answers -61 for a binding that was retired or never
+// installed, -22 for a state whose words contradict each other or whose items array is narrower
+// than the state claims. The items width is compared with `>=`, never for equality: `attach` in
+// §4.2 measured that an exact-width requirement makes every later call of a padded caller answer
+// -22, and here a padded array is legitimate spare capacity the caller chose not to bind.
+fn project_worklist_refuse(items: &[int], state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    if state[6] != R2_LIFE_LIVE { return R2_ERR_STALE }
+    if not project_worklist_shape(state) { return R2_ERR_BOUNDS }
+    if project_worklist_words_for(state[1]) < state[0] * PROJECT_WORKLIST_WORDS_PER_ITEM { return R2_ERR_BOUNDS }
+    if len(items) < state[0] * PROJECT_WORKLIST_WORDS_PER_ITEM { return R2_ERR_BOUNDS }
+    return R2_OK
+}
+
+// ------------------------------------------------------------------ construction
+
+// Binds `items` (caller-owned, at least `capacity * 2` words) to a fresh worklist of exactly
+// `capacity` slots and a pop order that never changes again. The state vector is filled inline —
+// including on the rejection paths — because handing `state` to a nested writer and returning from
+// this scope is the E0901 shape measured in step 2b (see `project_bits_init`, docs §8.8).
+// Answers R2_OK; -22 for a shape it will not accept, -75 when `capacity * 2` overflows.
+fn project_worklist_new(items: &mut [int], state: &mut [int], capacity: int, order: int) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    if capacity < 0 {
+        state[0] = 0
+        state[1] = 0
+        state[2] = PROJECT_WORKLIST_UNOWNED
+        state[3] = 0
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        state[6] = R2_LIFE_FREED
+        state[7] = order
+        state[8] = -1
+        state[9] = PROJECT_WORKLIST_NO_STOP
+        state[10] = 0
+        return R2_ERR_BOUNDS
+    }
+    let words = project_worklist_words_for(capacity)
+    if words < 0 {
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    if order != PROJECT_WORKLIST_ORDER_LIFO and order != PROJECT_WORKLIST_ORDER_FIFO {
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    if len(items) < words {
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let mut at = 0
+    while at < words {
+        items[at] = 0
+        at = at + 1
+    }
+    state[0] = 0
+    state[1] = capacity
+    state[2] = PROJECT_WORKLIST_UNOWNED
+    state[3] = 0
+    state[4] = -1
+    state[5] = R2_OK
+    state[6] = R2_LIFE_LIVE
+    state[7] = order
+    state[8] = -1
+    state[9] = PROJECT_WORKLIST_NO_STOP
+    state[10] = 0
+    return R2_OK
+}
+
+// The metadata half of release, for the traversal shape that owns its storage as arrays and has no
+// buffer to hand back (`project_bits_retire`'s precedent): without it the lifecycle word would dangle
+// as LIVE over storage the caller is about to reuse, and the next `new` could not be told apart.
+fn project_worklist_retire(state: &mut [int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    state[4] = -1
+    state[5] = R2_OK
+    state[6] = R2_LIFE_FREED
+    state[9] = PROJECT_WORKLIST_NO_STOP
+    return R2_OK
+}
+
+// §4.1's `free`. Void-like: answers R2_OK once the binding is released; growth or release of the
+// items storage itself is the caller's (or, for the heap driver, §4.4's budget owner's) business.
+fn project_worklist_free(items: &mut [int], state: &mut [int]) -> int {
+    let why = project_worklist_refuse(items, state)
+    if why == R2_ERR_STALE { return R2_ERR_STALE }
+    if why != R2_OK { return why }
+    let mut at = 0
+    let words = project_worklist_words_for(state[1])
+    if words < 0 { return R2_ERR_OVERFLOW }
+    let mut used = words
+    if len(items) < used { used = len(items) }
+    let mut clear = 0
+    while clear < used {
+        items[clear] = 0
+        clear = clear + 1
+    }
+    state[0] = 0
+    return project_worklist_retire(state)
+}
+
+// ------------------------------------------------------------------------ push
+//
+// Appends at the back in both orders — what differs between LIFO and FIFO is which end `pop`
+// reads, never where `push` writes, so a FIFO queue stays a queue and the internal sequence is
+// never re-sorted (§4.1 property 4). At capacity the item is refused with -12 and `len` is
+// unchanged, which is the assertion §0c's chain needs (property 3, I12): depth cannot exceed
+// capacity, and the caller that runs into it is told with a code instead of corrupting memory.
+
+fn project_worklist_push(items: &mut [int], state: &mut [int], node: int, cursor: int) -> int {
+    // A state vector shorter than the contract is reported before anything is written: the error
+    // paths below record themselves in words 4 and 5, and writing those into a short array would be
+    // the out-of-range store the caller's shape error was supposed to prevent.
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    let why = project_worklist_refuse(items, state)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if node < 0 or cursor < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let need = project_worklist_words_through(state[0])
+    if need < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    if len(items) < need {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    if state[0] >= state[1] {
+        // Exhaustion is a diagnosis, not a signal: no doubling, no allocation, len untouched.
+        state[4] = -1
+        state[5] = R2_ERR_NOMEM
+        return R2_ERR_NOMEM
+    }
+    let next = r2_checked_add(state[0], 1)
+    if next < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    let slot = project_worklist_slot(state[0])
+    if slot < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    // Both words of the item land together, at the back, in both orders (§4.1 property 4).
+    items[slot] = node
+    items[slot + 1] = cursor
+    state[0] = next
+    state[3] = state[3] + 1
+    if next > state[10] { state[10] = next }
+    state[4] = node
+    state[5] = R2_OK
+    return R2_OK
+}
+
+// ------------------------------------------------------------------- peek / pop
+
+// The slot `pop` will take next, without removing it. -1 when empty.
+fn project_worklist_head(state: &[int]) -> int {
+    if state[7] == PROJECT_WORKLIST_ORDER_FIFO { return 0 }
+    return state[0] - 1
+}
+
+// Copies of the node and cursor at slot `index`, or -1 when the index is not an item.
+fn project_worklist_node(items: &[int], index: int) -> int {
+    if index < 0 or len(items) < (index + 1) * PROJECT_WORKLIST_WORDS_PER_ITEM { return -1 }
+    let slot = project_worklist_slot(index)
+    if slot < 0 { return -1 }
+    return items[slot]
+}
+
+fn project_worklist_cursor(items: &[int], index: int) -> int {
+    if index < 0 or len(items) < (index + 1) * PROJECT_WORKLIST_WORDS_PER_ITEM { return -1 }
+    let slot = project_worklist_slot(index)
+    if slot < 0 { return -1 }
+    return items[slot + 1]
+}
+
+// The next item without removing it: node in `state[4]`, cursor in `state[8]`. Answers the node
+// (>= 0) or a negative code. Revision does not move — a peek is not a change.
+fn project_worklist_peek(items: &[int], state: &mut [int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    let why = project_worklist_refuse(items, state)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if state[0] == 0 {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let slot = project_worklist_slot(project_worklist_head(state))
+    if slot < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    let width = project_worklist_words_through(project_worklist_head(state))
+    if width < 0 or len(items) < width {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    state[4] = items[slot]
+    state[8] = items[slot + 1]
+    state[5] = R2_OK
+    return items[slot]
+}
+
+// Removes the next item under the binding's fixed order and returns COPIES (§4.1 property 6): node
+// in `state[4]`, cursor in `state[8]` — not §4.1's `state[7]`, which holds `order` and must survive
+// every pop for the container to keep reading its own order. The vacated slot is zeroed so an
+// observer cannot read a stale node id at an index past `len`. Answers the node (>= 0), -12-class
+// codes, or -22 for the empty pop, which §4.1 wants diagnosed rather than signalled by sentinel.
+fn project_worklist_pop(items: &mut [int], state: &mut [int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    let why = project_worklist_refuse(items, state)
+    if why != R2_OK {
+        state[4] = -1
+        state[5] = why
+        return why
+    }
+    if state[0] == 0 {
+        state[4] = -1
+        state[8] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let head = project_worklist_head(state)
+    let slot = project_worklist_slot(head)
+    if slot < 0 {
+        state[4] = -1
+        state[5] = R2_ERR_OVERFLOW
+        return R2_ERR_OVERFLOW
+    }
+    let width = project_worklist_words_through(head)
+    if width < 0 or len(items) < width {
+        state[4] = -1
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    let node = items[slot]
+    let cursor = items[slot + 1]
+    // LIFO drops the top; FIFO drops slot 0 and compacts the survivors toward the front. The
+    // survivors keep their relative order in both cases — nothing is ever re-sorted.
+    if state[7] == PROJECT_WORKLIST_ORDER_FIFO {
+        let mut at = slot
+        let used = state[0] * PROJECT_WORKLIST_WORDS_PER_ITEM
+        while at + PROJECT_WORKLIST_WORDS_PER_ITEM < used {
+            items[at] = items[at + PROJECT_WORKLIST_WORDS_PER_ITEM]
+            at = at + 1
+        }
+        items[used - 2] = 0
+        items[used - 1] = 0
+    } else {
+        items[slot] = 0
+        items[slot + 1] = 0
+    }
+    state[0] = state[0] - 1
+    state[3] = state[3] + 1
+    state[4] = node
+    state[8] = cursor
+    state[5] = R2_OK
+    return node
+}
+
+// ------------------------------------------------------------------- attribution
+
+// Records "this traversal stopped at element k with errno e" as part of the value (§4.1 property 5,
+// I7). Void like the rest of the mutation surface, answering the code it applied. `index` is an
+// item index, so it must be a live one; `errno` must be a diagnosis, never a success.
+fn project_worklist_stop(items: &mut [int], state: &mut [int], index: int, errno: int) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return R2_ERR_BOUNDS }
+    let why = project_worklist_refuse(items, state)
+    if why != R2_OK { return why }
+    if errno >= 0 or errno == R2_ERR_STALE {
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    if index < 0 or index >= state[0] {
+        state[5] = R2_ERR_BOUNDS
+        return R2_ERR_BOUNDS
+    }
+    state[9] = index
+    state[5] = errno
+    state[3] = state[3] + 1
+    return R2_OK
+}
+
+// ------------------------------------------------------------------- observation
+
+fn project_worklist_len(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[0]
+}
+
+fn project_worklist_is_empty(state: &[int]) -> bool {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return false }
+    return state[0] == 0
+}
+
+fn project_worklist_capacity(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[1]
+}
+
+fn project_worklist_order(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[7]
+}
+
+fn project_worklist_stopped_at(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[9]
+}
+
+// The high-water mark of items ever held. §0c's invariant ("depth <= stack capacity") is a property
+// of the whole traversal, not of one call, so the container tracks it instead of leaving every
+// caller to reconstruct it from `len` samples.
+fn project_worklist_depth(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[10]
+}
+
+// §4.1 property 2's promise to step 4: an A6 handle binds `(owner, revision)` so a caller can tell
+// a current view from one taken before a structural change.
+fn project_worklist_revision(state: &[int]) -> int {
+    if len(state) < PROJECT_WORKLIST_STATE_WORDS { return -1 }
+    return state[3]
+}
