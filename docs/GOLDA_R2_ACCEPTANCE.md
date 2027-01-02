@@ -36,7 +36,7 @@
 |---|---|---|---|
 | X-1 | property/random/negative тесты на коллекции и revisions | Нет тестов на коллекции (их нет). Negative/property-тесты P8 существуют только для буферов и слайсов (`tests/slice_call_alias_tests.rs`, `tests/lifetime_tests.rs`) | ❌ |
 | X-2 | большие IR/object sets за текущими малыми порогами | Нет. Пороги на месте: 127/128 объектов (`src/sir_lifetime.rs:1382`, `:1388`, `:1409`), 262_144 полей (`src/sir_lifetime.rs:1421`, `src/sir_regions.rs:143`, `:218`), 64 в `sir_param_contracts.rs:126` (предел 63 параметров), `DENSE_MAX_VALUES` 256 (`src/superopt.rs:3269`) | ❌ |
-| X-3 | overflow и invalidation не дают silent wrap/alias | ◐. Для буферов P8 merged (#258–#262). Открытый риск: `src/sir_regions.rs:271` кодирует параметры битами `1u128<<(2*i+1)` и `1u128<<(2*i+2)` без guard на число параметров (в `sir_regions::verify` guard нет). При i ≥ 63 сдвиг выходит за 128 бит: в debug — panic, в release — переполнение сдвига, то есть возможен alias между параметрами. **Не проверено запуском**; нужен тест до закрытия X-3 | ◐ |
+| X-3 | overflow и invalidation не дают silent wrap/alias | ✅. Доказательство: guard `f.params.len()>63` → E0901 «origin parameter budget exceeded (63)» в `sir_regions::verify` (`src/sir_regions.rs:260`, внутри цикла `for f in &p.funcs` из `:258`) доминирует все битовые сдвиги параметров: `1u128<<(2*i+1)`/`(2*i+2)` на `:271` и `:192–193`. Эти сдвиги достижимы только после `:260` (раньше — ранний `return Ok` на `:255` без анализа, сдвигов нет). Измерение (CI run 53203125505, head b55cb09): N=1,2,31,62,63 → `ok`; N=64,65,70,127,128 → `compile_err` `E0901`. Пин: `tests/r2_regions_param_width_tests.rs` (PR #288). Для буферов P8 merged (#258–#262). |
 | X-4 | выход за явно выделенные ресурсы диагностируется, не proof | ◐. Бюджеты компилятора → E0905 (#273, `src/input_budgets.rs` `resource_diagnostic`). Для новых R2-контейнеров диагностики нет (их нет) | ◐ |
 
 ## 3. Инвентаризация фиксированных лимитов B0
@@ -56,7 +56,7 @@
 | `src/sir_byte_masks.rs:21` | `initialized-byte fact budget` 1_000_000 байт — порог объёма байт | X-2/X-4: бюджет с диагностикой (не маска) |
 | `src/sir_memory_contracts.rs:14`, `:187`, `:195`, `:322`, `:330`, `:898` | `Argument.loans`/`shared` `u128`; `reachable & (1u128<<i)` по `memory.cells`; sentinel `u128::MAX`; `retire_*(objects:u128)`; `owner_argument(object:u128)` | A3 |
 | `src/sir_loan_memory.rs:26`, `:66` | `after_free(may_live:u128, targets:u128)`, `retire(objects:u128)` | A3 |
-| `src/sir_regions.rs:7`, `:9`, `:189–193`, `:271` | `FRAME:u128=1`; `Fact{value,memory:u128}`; параметры кодируются битами `2*i+1`, `2*i+2`. **Предел ≈62 параметров без guard** (см. X-3) | A3 + X-3: битсет на параметр и явный guard/диагностика |
+| `src/sir_regions.rs:7`, `:9`, `:189–193`, `:271` | `FRAME:u128=1`; `Fact{value,memory:u128}`; параметры кодируются битами `2*i+1`, `2*i+2`. **Предел 63 параметров = guard в `verify` (`:260`) + измерение (X-3 ✅)**; «битсет на параметр» — будущая работа A3/X-2, не блокер X-3 | A3 + X-3: битсет на параметр и явный guard/диагностика |
 | `src/sir_regions.rs:218`, `:143` | `origin storage-fact budget` 262_144 qwords (E0901) и SIMD origin-transfer 262_144 | X-2: бюджет с E0905 (ресурс), не E0901 |
 | `src/sir_lifetime.rs:1421` | `aggregate field fact budget` 262_144 | X-2 |
 | `src/sir_param_contracts.rs:126` | `f.params.len()>63` → контракт не строится (`Ok(None)`) | A3: снять предел 63 через битсет |
@@ -98,7 +98,7 @@
 ## 5. Итоги
 
 - Всего строк: 22 (действия 13, критерии выхода 4, решения D-R2 5).
-- ✅: 1 (D5). ◐: 9. ❌: 12.
+- ✅: 2 (D5, X-3). ◐: 8. ❌: 12.
 - R2 **не done** и даже не в работе по инкрементам: ни одна R2-строка действия не закрыта полностью.
 - Первые кандидаты на R2-инкременты по ❌ с наибольшим охватом: A3 (127-маски, 12+ файлов) и A1g (typed arenas вместо фиксированных `word_arena`/`ticket_arena`). Для A3 сначала нужен тест на X-3 (`sir_regions.rs:271`, ≥63 параметров).
 

@@ -816,7 +816,7 @@ fn bundle_local_imports_inner(
                 && mod_spec != "std"
                 && mod_spec
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'/')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'/')
             {
                 let rel_file = if mod_spec.contains('/') {
                     format!("{mod_spec}.gld")
@@ -862,6 +862,21 @@ fn bundle_local_imports_inner(
         state.append(out, "\n")?;
     }
     Ok(())
+}
+
+/// Read a Golda file and inline its local imports using the standard import
+/// budget.  File compilation APIs use this same source preparation; keeping it
+/// available to the CLI also makes `golda check` validate the complete module
+/// rather than parsing an unresolved `import` statement as a syntax error.
+pub fn read_bundled_gld_source(input_path: &Path) -> Result<String, String> {
+    let raw_src = read_gld_source(input_path)?;
+    let budget = InvocationBudget::new_for_imports();
+    let mut visited = std::collections::HashSet::new();
+    let src = bundle_local_imports_with_budget(input_path, &raw_src, &mut visited, &budget)?;
+    preflight_file_source_budget_with_budget(input_path, &budget)?;
+    charge_source_file_clone(&budget, &src, input_path)
+        .map_err(|error| import_budget_error(&budget, error))?;
+    Ok(src)
 }
 
 pub fn compile_file_with_options(
@@ -1328,7 +1343,7 @@ mod import_budget_tests {
                     && mod_spec != "std"
                     && mod_spec
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'/')
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'/')
                 {
                     let rel_file = if mod_spec.contains('/') {
                         format!("{mod_spec}.gld")

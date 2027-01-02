@@ -96,6 +96,7 @@
       "r2_overflow_wrap_engine_tests",
       "r2_p8_model_tests",
       "r2_p8_real_driver_tests",
+      "r2_regions_param_width_tests",
       "return_crossing_trap_tests",
       "verifier_budget_tests"
     ],
