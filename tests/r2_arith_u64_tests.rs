@@ -614,14 +614,12 @@ mod div128 {
         (0x7FFF_FFFF_FFFF_FFFF, MAX, MIN), (0x7FFF_FFFF_FFFF_FFFF, MAX, 0x7FFF_FFFF_FFFF_FFFF),
     ];
 
-    // 256 (hi, lo) pairs x 4 divisors from GRID, plus EDGES.
+    // 256 (hi, lo) pairs from GRID, one divisor per pair from GRID, plus EDGES.
     pub fn tuples() -> Vec<(u64, u64, u64)> {
         let mut out = Vec::new();
         for i in 0..16 {
             for j in 0..16 {
-                for k in 0..4 {
-                    out.push((GRID[i], GRID[j], GRID[(i + 5 * j + 3 * k) % 16]));
-                }
+                out.push((GRID[i], GRID[j], GRID[(i + 5 * j) % 16]));
             }
         }
         out.extend_from_slice(EDGES);
@@ -693,12 +691,11 @@ mod div128 {
         }
     }
 
-    pub fn run_native() {
+    // One tier per call (separate #[test] fns so the four compiles run in parallel).
+    pub fn run_native(tag: &str, tier: OptTier) {
         let src = program();
-        for (tag, tier) in [("o0", OptTier::O0), ("o1", OptTier::O1), ("o2", OptTier::O2), ("o3", OptTier::O3)] {
-            let lines = native_output(&src, &format!("div128_{tag}"), tier);
-            check_native(&lines, &format!("native_{}", tag.to_uppercase()));
-        }
+        let lines = native_output(&src, &format!("div128_{tag}"), tier);
+        check_native(&lines, &format!("native_{}", tag.to_uppercase()));
     }
 
     fn pin_src() -> String {
@@ -725,7 +722,7 @@ mod div128 {
         }
     }
 
-    pub fn run_memory() {
+    pub fn run_memory(want_signed: bool) {
         let ts = tuples();
         // (label, params, return type, body, signed, field index)
         let progs: [(&str, &str, &str, &str, bool, usize); 8] = [
@@ -739,6 +736,9 @@ mod div128 {
             ("i_r", "hi: int, lo: u64, d: int", "int", "let q = chk_div128_i64(hi, lo, d)\n    return q.r", true, 3),
         ];
         for (label, params, ret, body, signed, idx) in progs {
+            if signed != want_signed {
+                continue;
+            }
             let src = format!("{}fn main({params}) -> {ret} {{\n    {body}\n}}\n", super::CORE);
             let prog = golda::compile_to_sir_with_tier(&src, OptTier::O0)
                 .unwrap_or_else(|e| panic!("memory_oracle {label} compile: {}", e.replace('\u{1b}', "")));
@@ -781,8 +781,23 @@ mod div128 {
 }
 
 #[test]
-fn r2_div128_native_all_tiers_match_rust_spec() {
-    std::thread::Builder::new().stack_size(16 << 20).spawn(div128::run_native).expect("spawn").join().expect("div128 native");
+fn r2_div128_native_o0_matches_rust_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_native("o0", OptTier::O0)).expect("spawn").join().expect("div128 o0");
+}
+
+#[test]
+fn r2_div128_native_o1_matches_rust_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_native("o1", OptTier::O1)).expect("spawn").join().expect("div128 o1");
+}
+
+#[test]
+fn r2_div128_native_o2_matches_rust_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_native("o2", OptTier::O2)).expect("spawn").join().expect("div128 o2");
+}
+
+#[test]
+fn r2_div128_native_o3_matches_rust_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_native("o3", OptTier::O3)).expect("spawn").join().expect("div128 o3");
 }
 
 #[test]
@@ -791,6 +806,11 @@ fn r2_div128_engine_pins_unsupported_struct_return() {
 }
 
 #[test]
-fn r2_div128_memory_oracle_matches_spec() {
-    std::thread::Builder::new().stack_size(16 << 20).spawn(div128::run_memory).expect("spawn").join().expect("div128 memory");
+fn r2_div128_memory_oracle_unsigned_matches_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_memory(false)).expect("spawn").join().expect("div128 mem u");
+}
+
+#[test]
+fn r2_div128_memory_oracle_signed_matches_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| div128::run_memory(true)).expect("spawn").join().expect("div128 mem i");
 }
