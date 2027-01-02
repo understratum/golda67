@@ -40,8 +40,8 @@ not bare IDs and contain no host pointer.
 
 ### API overview
 
-- `vector.gld`: `r2_vec_init`, `r2_vec_push`, `r2_vec_get`, `r2_vec_set`,
-  `r2_vec_len`, `r2_vec_capacity`, `r2_vec_handle`, `r2_vec_free`.
+- `vector.gld`: `r2_vec_init`, `r2_vec_push`, `r2_vec_reserve`, `r2_vec_get`,
+  `r2_vec_set`, `r2_vec_len`, `r2_vec_capacity`, `r2_vec_handle`, `r2_vec_free`.
 - `byte_builder.gld`: `r2_builder_init`, `r2_builder_push`,
   `r2_builder_pack`, `r2_builder_unpack`, `r2_builder_handle`,
   `r2_builder_len`, `r2_builder_capacity`, `r2_builder_reserve`,
@@ -59,11 +59,14 @@ not bare IDs and contain no host pointer.
 Storage-taking operations consume the input owner and return the owner to use
 next, including on error.  Always rebind to that returned value.  `free`
 functions consume the owner and return only a status.  A failed resize preserves
-the old contents and permits a retry; a failed growth also advances the
+the old contents and permits a retry; a failed ordinary growth also advances the
 revision conservatively, so old handles fail closed rather than risking an
-alias.  If revision arithmetic itself overflows during growth or clear, the
-metadata is retired but the returned storage owner is still live: always rebind
-it and free it.  Initialization failures return an empty, freeable owner.
+alias.  Capacity-only reserves are the exception: a failed reserve preserves the
+revision.  If revision arithmetic itself overflows during ordinary growth or
+clear, the metadata is retired but the returned storage owner is still live;
+reserve overflow instead returns `-75` with LIVE metadata intact.  Always rebind
+the returned owner and free it.  Initialization failures return an empty,
+freeable owner.
 
 Errors are returned in `state[5]`: `-22` invalid bounds/metadata, `-61` stale
 owner/revision, `-12` resource exhaustion, and `-75` checked arithmetic
@@ -80,13 +83,14 @@ policy choice, not an allocation guarantee or a proof of success.  Arena is
 fixed-capacity and reports `-12` instead of silently returning an unchanged
 length when full.
 
-Growth (including a conservatively rejected growth attempt) and clear advance
-revision; free retires the lifecycle, and reinitialization after free advances
-revision.  Old handles are rejected.  `r2_builder_reserve` is capacity-only:
-a no-op reserve preserves the revision, a successful reserve advances it, and
-a failed reserve preserves capacity, revision, contents, and the usable owner.
-Arena allocation alone does not reallocate and thus does not invalidate
-existing handles.
+Growth (including a conservatively rejected ordinary growth attempt) and clear
+advance revision; free retires the lifecycle, and reinitialization after free
+advances revision.  Old handles are rejected.  `r2_vec_reserve` and
+`r2_builder_reserve` are capacity-only: `required` is the complete capacity in
+the container's unit, a no-op reserve preserves the revision, a successful
+reserve advances it once, and a failed reserve preserves capacity, revision,
+contents, and the usable owner.  Arena allocation alone does not reallocate and
+thus does not invalidate existing handles.
 
 ### Tests and receipt
 
