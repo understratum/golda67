@@ -5869,3 +5869,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пуш с поименными checks. Файл тестов
   общий с А2 срезом 6: правки локализо-
   ваны в пинах (resync при его мерже).
+- 2027-01-02: A3 РЕШЕНИЕ по probe-раунду.
+  Полный two-owner transit-цикл: O0/O1
+  compile-зелёный (capsules inconclusive -
+  НЕ runtime-доказательство), O2/O3 E0901
+  owner-fact budget (128) в main. Fallback
+  АКТИВИРОВАН в decomposed single-owner
+  форме: каждая maps-операция = последо-
+  вательность foundation-вызовов, каждый
+  возвращает ОДИН OwnedBuf (идиома
+  interner/foundation), скаляры - через
+  caller scratch внутри view-scope,
+  чтение после rebind; двух-owner
+  MapResult для maps ops ОТМЕНЁН,
+  MapMetadata shape-only (как было).
+  Основание: buf_read/buf_write round-
+  trips обоих owners у A3 прошли O0-O3 в
+  loop-probe, flat two-owner transit -
+  нет. Компиляторный фикс owner-fact
+  бюджета в этот срез НЕ входит (зона
+  компилятора; данные даст A7 этап 4 M3).
+  Условие: сначала compact validation-
+  probe decomposed форм (lookup+scratch,
+  grow через buf_read/write, failed-grow
+  транзакционность) O0-O3; красное ->
+  стоп+кейс. Временная инструментация
+  checker'а (src/sir_lifetime.rs) у A3
+  восстановлена байт-в-байт: PR обязан
+  показать НОЛЬ изменений src/ - прове-
+  рит coordinator по diff'у. Конвенции
+  конвергенции 2027-01-01 без изменений.
