@@ -5180,3 +5180,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   regen с учётом #290/#291/#292), шаг 2b
   A5 (миграция caller-owned), срез A4
   (design/probe поддержки u64 в движках).
+- 2027-01-02: отчёт A7 по resync-2 получен
+  после мержа (уже учтён: head 4863749
+  влит в 76339e3). Methodology-находка
+  A7: счётчик capacity-16 мешал B0-модель
+  и тестовые фикстуры (31 из 63 в tests/) -
+  инвентарь теперь делит зоны генератором
+  (b0 = src/+runtime/+selfhost/ против
+  tests/): capacity-16 = 32 b0 + 31 tests,
+  mask 59+4, budget 85+4. Промпт этапа 2
+  A7 владельцем ещё не отправлен.
