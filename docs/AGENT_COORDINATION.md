@@ -5153,3 +5153,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   иначе ledger A7 снова устареет от
   vector.gld; в этап 2 A7 включён шаг 0 -
   регенерация inventory с учётом #292.
+- 2027-01-02: #291 фикс A5 верифицирован
+  coordinator (head 8cb3c9f): guard
+  from<0 в next_set + пин T-B4 (-1/-64 ->
+  -22 инертно, next_set(0) после отказов
+  жив) + перенумерация notes §4.2; CI
+  21/21 exact-head; merge-tree vs e3f20c49
+  чист. Очередь мержей: #282 (resync-2 A7)
+  -> #292 -> #291 -> сигнал A3 (#284),
+  этап 2 A7 (шаг 0 regen inventory), шаг
+  2b A5 (caller-owned миграция).
