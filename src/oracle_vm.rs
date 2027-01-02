@@ -41,7 +41,7 @@ impl Default for Limits {
 enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize), Heap, Slice }
 impl Ty {
     fn from_sir(t: &Type) -> Self {
-        match t { Type::Int(_) => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void,
+        match t { Type::Int(_) => Self::Int, Type::BitInt { bits: 1..=64, .. } => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void,
             Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem)), *len),
             Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight => Self::Heap,
             Type::Slice { .. } => Self::Slice, _ => Self::Unsupported }

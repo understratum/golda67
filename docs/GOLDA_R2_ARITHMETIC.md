@@ -48,36 +48,40 @@ Status: срез 1 (checked i64 div/mod + receipts). Остальное — см
 
 Методика: для каждой формы — SIR-компиляция; native O0/O2 (печать f(a, b) по сетке
 16×16 граничных значений u64); `reference_eval`, `oracle_vm`, `memory_oracle` (`main(a, b)`
-по той же сетке). Эталон — Rust-спецификация. Класс: spec-exact / Unsupported / расхождение.
+по той же сетке). `@overflow_*`/`@wrap_*` — сетка 11×11=121 граничных пар
+(замер #285, `native_black_box_runtime_o0_o2_spec`, все четыре движка exact).
+Эталон — Rust-спецификация. Класс: spec-exact / Unsupported / расхождение.
 
 | форма | native O0/O2 | reference_eval | oracle_vm | memory_oracle | класс |
 |---|---|---|---|---|---|
 | `@mul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
 | `@umul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
 | `mul_hi64(a, b)` без `@` | E0012 unknown function | — | — | — | пробел вызова (каталог `@`) |
-| `@overflow_add(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
-| `@overflow_sub(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
-| `@overflow_mul(a, b)` (int) | 256/256 exact | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | частично Unsupported (движки) |
-| `@wrap_add`, `@wrap_mul` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
-| `u64` identity `a` | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 exact | Unsupported (тип u64 в движках) |
-| `u64` `a + b`, `a * b` (wrap) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (wrap, тихий) |
-| `u64` `a & b`, `a \| b`, `a ^ b`, `~a`, `a == b` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `u64` `a < b` (сырой) | 110/256 расхождение | Unsupported | Unsupported | 110/256 расхождение | **расхождение: знаковое сравнение** |
-| `u64` `a >> 63` (сырой) | 80/256 расхождение | Unsupported | Unsupported | 80/256 расхождение | **расхождение: арифметический сдвиг** |
-| `u64` `(a >> 63) == 1` | 80/256 расхождение | Unsupported | Unsupported | 80/256 расхождение | следствие сдвига |
-| `u64` `(a >> 63) & 1` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `u64` флип знака + signed `<` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (используется как `u64_lt`) |
-| `u64` перенос `a + b` (флип) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `u64` заём `a < b` (флип) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `u64` переполнение `a * b` (`@umul_hi64 != 0`) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `u64` `a * b` через int (`@int_cast`) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
-| `@int_cast(u64, @umul_hi64(...))` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (Unsupported в движках) |
+| `@overflow_add(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@overflow_sub(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@overflow_mul(a, b)` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `@wrap_add`, `@wrap_mul` (int) | 256/256 exact | 121/121 exact | 121/121 exact | 121 exact | spec-exact (замер #285, сетка 11×11) |
+| `u64` identity `a` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact (скалярная BitInt-граница; struct-квитанции — struct-return gap) |
+| `u64` `a + b`, `a * b` (wrap) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact (wrap, тихий) |
+| `u64` `a & b`, `a \| b`, `a ^ b`, `~a`, `a == b` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `u64` `a < b` (сырой) | 110/256 расхождение | 110/256 расхождение | 110/256 расхождение | 110/256 расхождение | **расхождение: знаковое сравнение** (движки согласованы с native/memory) |
+| `u64` `a >> 63` (сырой) | 80/256 расхождение | 80/256 расхождение | 80/256 расхождение | 80/256 расхождение | **расхождение: арифметический сдвиг** (движки согласованы с native/memory) |
+| `u64` `(a >> 63) == 1` | 80/256 расхождение | 80/256 расхождение | 80/256 расхождение | 80/256 расхождение | следствие сдвига |
+| `u64` `(a >> 63) & 1` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `u64` флип знака + signed `<` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact (используется как `u64_lt`) |
+| `u64` перенос `a + b` (флип) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `u64` заём `a < b` (флип) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `u64` переполнение `a * b` (`@umul_hi64 != 0`) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `u64` `a * b` через int (`@int_cast`) | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
+| `@int_cast(u64, @umul_hi64(...))` | 256/256 exact | 256/256 exact | 256/256 exact | 256 exact | spec-exact |
 | `u128`, `i128` (тип) | E0012 unsupported bit-width `128` | — | — | — | **нет типа** |
 | `u64` деление `/`, `%` | не замерено | — | — | — | пробел: intrinsics только для int |
 
-Причины `Unsupported` (измерено): тип `u64` (BitInt) не поддержан в `reference_eval` и
-`oracle_vm` (`u64 identity`); функции, возвращающие struct, тоже `Unsupported`
-(`struct_new_return_field`, PR #289); `@overflow_*`/`@wrap_*` — в движках не поддержаны (A4).
+Причины оставшегося `Unsupported` (измерено): функции, возвращающие struct, в
+`reference_eval`/`oracle_vm` не поддержаны (struct-return gap, `struct_new_return_field`,
+PR #289), поэтому struct-квитанции `chk_*_u64`/`wide_*` на движках недоступны, хотя их
+скалярные внутренности (u64 `+ - *`, флип-сравнение, `@umul_hi64`) теперь spec-exact на
+границах (validate-only BitInt-check, срез Agent 4).
 
 ### Расхождения (не исправляются в R2: определение языка / src вне среза)
 
@@ -96,7 +100,8 @@ Status: срез 1 (checked i64 div/mod + receipts). Остальное — см
 - `wide_add_u128(ah, al, bh, bl)` → `ChkWide { ok, hi, lo }` (перенос из lo в hi;
   `ok = false` при переполнении 128 бит).
 - Пины (`tests/r2_arith_u64_tests.rs`): native O0/O2 по сетке 16×16 (для `wide_add` —
-  256 кортежей); reference_eval и oracle_vm — `Unsupported` с измеренной причиной.
+  256 кортежей); скалярные u64-кернелы — ref/vm/replay по сетке 256 пар против Rust-spec
+  и memory-кросс-чек; struct-квитанции на движках — `Unsupported` (struct-return gap).
 
 ## Срез 3: деление u64 и signed wide-128 (PR #293)
 

@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 //! R2 / A2 slice 2 pins for selfhost/core/arith.gld (u64 receipts, wide-128).
 //! Native O0/O2 must match the Rust spec over a boundary grid.
-//! reference_eval and oracle_vm return Unsupported for u64 (BitInt) values and for
-//! struct-returning functions; measured in PR #289 (u64_identity, *_add_u64 forms).
+//! Scalar u64 (BitInt) boundaries are supported by reference_eval and
+//! oracle_vm since the Agent-4 scalar slice (validate-only boundary
+//! check; measured grid below). Struct-returning receipt entries remain
+//! Unsupported (struct-return gap, measured in PR #289).
 //! Gaps and divergences are tabled in docs/GOLDA_R2_ARITHMETIC.md.
 
 use golda::ast::{OptTier, TargetOs};
 use golda::cpu::CpuFeatures;
 use golda::oracle_vm::{PreparedProgram, Scratch};
-use golda::reference_eval::{evaluate, EvalError};
+use golda::memory_oracle::{execute as mem_execute, Limits};
+use golda::reference_eval::{evaluate, EvalError, Value};
 
 const CORE: &str = include_str!("../selfhost/core/arith.gld");
 
@@ -250,6 +253,222 @@ fn pin_program() -> String {
     src
 }
 
+// ---------------------------------------------------------------------
+// Scalar BitInt slice (Agent 4): u64 boundary support in
+// reference_eval / oracle_vm (+replay), validate-only. Grid: the same
+// 16x16 boundary pairs as the native receipts. Expected values are an
+// independent Rust u64 spec (wrapping ops; raw `<` is the documented
+// signed compare, flip-`<` is unsigned). memory_oracle is the etalon
+// cross-check via per-kernel main wrappers (scalar args, no literals).
+// ---------------------------------------------------------------------
+
+const SCALAR_KERNELS: &str = r#"
+fn k_id(a: u64) -> u64 { return a }
+fn k_add(a: u64, b: u64) -> u64 { return a + b }
+fn k_sub(a: u64, b: u64) -> u64 { return a - b }
+fn k_mul(a: u64, b: u64) -> u64 { return a * b }
+fn k_and(a: u64, b: u64) -> u64 { return a & b }
+fn k_or(a: u64, b: u64) -> u64 { return a | b }
+fn k_xor(a: u64, b: u64) -> u64 { return a ^ b }
+fn k_not(a: u64) -> u64 { return ~a }
+fn k_eq(a: u64, b: u64) -> bool { return a == b }
+fn k_lt_raw(a: u64, b: u64) -> bool { return a < b }
+fn k_flip_lt(a: u64, b: u64) -> bool { return (@int_cast(int, a) ^ (-9223372036854775807 - 1)) < (@int_cast(int, b) ^ (-9223372036854775807 - 1)) }
+fn k_cast_to_int(a: u64) -> int { return @int_cast(int, a) }
+fn k_cfi(a: int, b: int) -> u64 { return @int_cast(u64, a) + @int_cast(u64, b) }
+fn k_umulhi(a: u64, b: u64) -> int { return @umul_hi64(@int_cast(int, a), @int_cast(int, b)) }
+fn k_widehi(a: u64, b: u64) -> u64 { return @int_cast(u64, @umul_hi64(@int_cast(int, a), @int_cast(int, b))) }
+fn k_shr63(a: u64) -> u64 { return a >> 63 }
+fn k_shr63_eq1(a: u64) -> bool { return (a >> 63) == (0x1) }
+fn k_shr63_and1(a: u64) -> u64 { return (a >> 63) & (0x1) }
+fn k_add_carry(a: u64, b: u64) -> bool { let s = a + b
+    return (@int_cast(int, s) ^ (-9223372036854775807 - 1)) < (@int_cast(int, a) ^ (-9223372036854775807 - 1)) }
+fn k_mul_ovf(a: u64, b: u64) -> bool { return @umul_hi64(@int_cast(int, a), @int_cast(int, b)) != 0 }
+fn k_mul_via_int(a: u64, b: u64) -> u64 { return @int_cast(u64, @int_cast(int, a) * @int_cast(int, b)) }
+fn k_id_u8(a: u8) -> u8 { return a }
+fn k_add_u8(a: u8, b: u8) -> u8 { return @int_cast(u8, @int_cast(int, a) + @int_cast(int, b)) }
+fn k_arr_sum(a: [u64; 2]) -> u64 { return a[0] + a[1] }
+fn k_internal(a: int) -> int { let x: u64 = @int_cast(u64, a)
+    let y: u64 = x + 1
+    return @int_cast(int, y) }
+fn k_internal_u8(a: int) -> int { let x: u8 = @int_cast(u8, a)
+    return @int_cast(int, x) }
+"#;
+
+const SCALAR_MAIN: &str = r#"
+fn main() {
+    println(k_id((0x0)))
+    println(k_add((0x0), (0x0)))
+    println(k_sub((0x0), (0x0)))
+    println(k_mul((0x0), (0x0)))
+    println(k_and((0x0), (0x0)))
+    println(k_or((0x0), (0x0)))
+    println(k_xor((0x0), (0x0)))
+    println(k_not((0x0)))
+    println(k_eq((0x0), (0x0)))
+    println(k_lt_raw((0x0), (0x0)))
+    println(k_flip_lt((0x0), (0x0)))
+    println(k_cast_to_int((0x0)))
+    println(k_cfi((0), (0)))
+    println(k_umulhi((0x0), (0x0)))
+    println(k_widehi((0x0), (0x0)))
+    println(k_shr63((0x0)))
+    println(k_shr63_eq1((0x0)))
+    println(k_shr63_and1((0x0)))
+    println(k_add_carry((0x0), (0x0)))
+    println(k_mul_ovf((0x0), (0x0)))
+    println(k_mul_via_int((0x0), (0x0)))
+    println(k_id_u8((0x0)))
+    println(k_add_u8((0x0), (0x0)))
+    println(k_arr_sum([(0x0), (0x0)]))
+    println(k_internal((0)))
+    println(k_internal_u8((0)))
+}
+"#;
+
+fn mem_program(kernel_src: &str, wrapper_main: &str, label: &str) -> golda::ast::CompiledProgram {
+    let src = format!("{kernel_src}\nfn main{wrapper_main}\n");
+    golda::compile_to_sir_with_tier(&src, OptTier::O0)
+        .unwrap_or_else(|e| panic!("{label} memory compile: {}", e.replace('\u{1b}', "")))
+}
+
+fn mem_check(p: &golda::ast::CompiledProgram, args: &[i64], want_code: i64, label: &str) {
+    let got = mem_execute(p, args, Limits::default())
+        .unwrap_or_else(|e| panic!("{label} memory execute: {e:?}"));
+    assert_eq!(got.return_code, want_code, "{label} memory_oracle");
+}
+
+fn run_scalar_engines() {
+    let scalar_src = format!("{SCALAR_KERNELS}{SCALAR_MAIN}");
+    let p = golda::compile_to_sir_with_tier(&scalar_src, OptTier::O0)
+        .unwrap_or_else(|e| panic!("scalar program compile failed: {}", e.replace('\u{1b}', "")));
+    let vm = PreparedProgram::new(&p).expect("prepare scalar vm");
+    let replay_vm = PreparedProgram::from_bytes(&vm.to_bytes()).expect("replay scalar vm");
+    let mut sc_vm = Scratch::default();
+    let mut sc_replay = Scratch::default();
+    let mut check = |name: &str, args: &[Value], want: Value, ctx: &str| {
+        let mut fuel = 2_000_000usize;
+        assert_eq!(evaluate(&p, name, args, &mut fuel), Ok(want.clone()), "reference {name} {ctx}");
+        let mut f2 = 2_000_000usize;
+        assert_eq!(vm.execute(name, args, &mut f2, &mut sc_vm), Ok(want.clone()), "vm {name} {ctx}");
+        let mut f3 = 2_000_000usize;
+        assert_eq!(replay_vm.execute(name, args, &mut f3, &mut sc_replay), Ok(want), "replay {name} {ctx}");
+    };
+    let pairs: Vec<(u64, u64)> = GRID.iter().flat_map(|&a| GRID.iter().map(move |&b| (a, b))).collect();
+    let iv = |v: u64| Value::Int(v as i64);
+
+    // Binary u64 kernels over the 256-pair grid (ref/vm/replay == spec).
+    let bin: Vec<(&str, fn(u64, u64) -> u64)> = vec![
+        ("k_add", u64::wrapping_add),
+        ("k_sub", u64::wrapping_sub),
+        ("k_mul", u64::wrapping_mul),
+        ("k_and", |a, b| a & b),
+        ("k_or", |a, b| a | b),
+        ("k_xor", |a, b| a ^ b),
+    ];
+    for (name, op) in &bin {
+        for &(a, b) in &pairs {
+            check(name, &[iv(a), iv(b)], iv(op(a, b)), &format!("a={a:#x} b={b:#x}"));
+        }
+        // memory etalon cross-check via main(a,b) wrapper.
+        let wrap = format!("(a: u64, b: u64) -> int {{ return @int_cast(int, {name}(a, b)) }}");
+        let mp = mem_program(SCALAR_KERNELS, &wrap, name);
+        for &(a, b) in &pairs {
+            mem_check(&mp, &[a as i64, b as i64], op(a, b) as i64, name);
+        }
+    }
+    // Unary u64 kernels over the grid values.
+    for &a in &GRID {
+        check("k_id", &[iv(a)], iv(a), &format!("a={a:#x}"));
+        check("k_not", &[iv(a)], iv(!a), &format!("a={a:#x}"));
+        check("k_cast_to_int", &[iv(a)], Value::Int(a as i64), &format!("a={a:#x}"));
+    }
+    // Bool kernels: eq (bits), lt_raw (documented signed), flip_lt (unsigned).
+    let boolk: Vec<(&str, fn(u64, u64) -> bool)> = vec![
+        ("k_eq", |a, b| a == b),
+        ("k_lt_raw", |a, b| (a as i64) < (b as i64)),
+        ("k_flip_lt", |a, b| a < b),
+    ];
+    for (name, op) in &boolk {
+        for &(a, b) in &pairs {
+            check(name, &[iv(a), iv(b)], Value::Bool(op(a, b)), &format!("a={a:#x} b={b:#x}"));
+        }
+        let wrap = format!("(a: u64, b: u64) -> int {{ if {name}(a, b) {{ return 1 }} return 0 }}");
+        let mp = mem_program(SCALAR_KERNELS, &wrap, name);
+        for &(a, b) in &pairs {
+            mem_check(&mp, &[a as i64, b as i64], op(a, b) as i64, name);
+        }
+    }
+    // int_cast / umul_hi64 carriers over the grid.
+    for &(a, b) in &pairs {
+        let hi = (((a as u128) * (b as u128)) >> 64) as u64;
+        check("k_umulhi", &[iv(a), iv(b)], Value::Int(hi as i64), &format!("a={a:#x} b={b:#x}"));
+        check("k_widehi", &[iv(a), iv(b)], iv(hi), &format!("a={a:#x} b={b:#x}"));
+        check("k_cfi", &[Value::Int(a as i64), Value::Int(b as i64)], iv(a.wrapping_add(b)), &format!("a={a:#x} b={b:#x}"));
+    }
+    // shr63 family + carry/borrow/overflow compositions (doc rows).
+    for &a in &GRID {
+        let shr = ((a as i64) >> 63) as u64;
+        check("k_shr63", &[iv(a)], iv(shr), &format!("a={a:#x}"));
+        check("k_shr63_eq1", &[iv(a)], Value::Bool(shr == 1), &format!("a={a:#x}"));
+        check("k_shr63_and1", &[iv(a)], iv(shr & 1), &format!("a={a:#x}"));
+    }
+    for &(a, b) in &pairs {
+        let s = a.wrapping_add(b);
+        let carry = s < a;
+        check("k_add_carry", &[iv(a), iv(b)], Value::Bool(carry), &format!("a={a:#x} b={b:#x}"));
+        let hi = (((a as u128) * (b as u128)) >> 64) as u64;
+        check("k_mul_ovf", &[iv(a), iv(b)], Value::Bool(hi != 0), &format!("a={a:#x} b={b:#x}"));
+        check("k_mul_via_int", &[iv(a), iv(b)], iv(a.wrapping_mul(b)), &format!("a={a:#x} b={b:#x}"));
+    }
+    // Narrow u8 kernels, in-range arguments only (compilable forms).
+    let small: [u64; 5] = [0, 1, 127, 200, 255];
+    for &a in &small {
+        check("k_id_u8", &[iv(a)], iv(a), &format!("a={a}"));
+        for &b in &small {
+            check("k_add_u8", &[iv(a), iv(b)], iv((a + b) & 0xFF), &format!("a={a} b={b}"));
+        }
+    }
+    let mp_u8 = mem_program(SCALAR_KERNELS, "(a: u8, b: u8) -> int { return @int_cast(int, k_add_u8(a, b)) }", "k_add_u8");
+    mem_check(&mp_u8, &[200, 100], 44, "k_add_u8");
+    // Array param/return boundaries.
+    for &(a, b) in &pairs {
+        check("k_arr_sum", &[Value::Array(vec![iv(a), iv(b)])], iv(a.wrapping_add(b)), &format!("a={a:#x} b={b:#x}"));
+    }
+    // Array RETURN of BitInt is compile-blocked by the SIR storage-layout
+    // contract (measured E0901), before any engine sees it; pin the
+    // diagnostic instead of an engine outcome.
+    let arr_ret_src = "fn k_arr_mk(a: u64) -> [u64; 2] { return [a, a] }\nfn main() { println(k_arr_mk((0x0))[0]) }\n";
+    let arr_err = golda::compile_to_sir_with_tier(arr_ret_src, OptTier::O0)
+        .err()
+        .expect("array-of-u64 return must be compile-blocked (measured E0901)");
+    assert!(arr_err.replace('\u{1b}', "").contains("E0901"), "array return diagnostic: {arr_err}");
+    // Passing an array literal into a [u64; 2] parameter hits the same
+    // SIR storage-layout contract in a main wrapper (measured E0901), so
+    // the memory cross-check for k_arr_sum is compile-blocked; ref/vm/
+    // replay above cover the spec on the full grid.
+    let arr_call_src = format!("{SCALAR_KERNELS}\nfn main(a: u64, b: u64) -> int {{ return @int_cast(int, k_arr_sum([a, b])) }}\n");
+    let arr_call_err = golda::compile_to_sir_with_tier(&arr_call_src, OptTier::O0)
+        .err()
+        .expect("array-literal arg into [u64; 2] param must be compile-blocked (measured E0901)");
+    assert!(arr_call_err.replace('\u{1b}', "").contains("E0901"), "array param diagnostic: {arr_call_err}");
+    // Internal-only BitInt regression pins (worked before this slice;
+    // boundary unchanged, values must stay spec).
+    for &a in &[0i64, 1, -1, 200, i64::MIN, i64::MAX] {
+        check("k_internal", &[Value::Int(a)], Value::Int((a as u64).wrapping_add(1) as i64), &format!("a={a}"));
+        check("k_internal_u8", &[Value::Int(a)], Value::Int(((a as u64) & 0xFF) as i64), &format!("a={a}"));
+    }
+    // Boundary edge pins (validate-only): non-Int into BitInt -> Type; arity.
+    let mut fuel = 2_000_000usize;
+    assert_eq!(evaluate(&p, "k_add", &[Value::Bool(true), iv(1)], &mut fuel), Err(EvalError::Type), "reference BitInt param Bool -> Type");
+    let mut f2 = 2_000_000usize;
+    assert_eq!(vm.execute("k_add", &[Value::Bool(true), iv(1)], &mut f2, &mut Scratch::default()), Err(EvalError::Type), "vm BitInt param Bool -> Type");
+    let mut fuel3 = 2_000_000usize;
+    assert_eq!(evaluate(&p, "k_add", &[iv(1)], &mut fuel3), Err(EvalError::Arity), "reference BitInt arity");
+    let mut f4 = 2_000_000usize;
+    assert_eq!(vm.execute("k_add", &[iv(1)], &mut f4, &mut Scratch::default()), Err(EvalError::Arity), "vm BitInt arity");
+}
+
 fn run_engines() {
     let src = grid_program();
     check_native(&native_output(&src, "o0", OptTier::O0), "native_O0");
@@ -259,14 +478,18 @@ fn run_engines() {
         .unwrap_or_else(|e| panic!("pin program compile failed: {}", e.replace('\u{1b}', "")));
     let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
     for name in ["pin_add", "pin_sub", "pin_mul", "pin_wide_hi", "pin_wide_add", "pin_div_u64", "pin_mod_u64", "pin_wide_mul_i64", "pin_wide_add_i128"] {
-        // Pinned Unsupported: u64 (BitInt) values and struct-returning receipts are not
-        // supported by reference_eval / oracle_vm (measured, PR #289).
+        // Pinned Unsupported: BLOCKED BY THE STRUCT-RETURN GAP, not by u64
+        // BitInt values. These entries read fields of struct-returning
+        // receipts; scalar BitInt boundaries are supported (see the scalar
+        // grid in run_scalar_engines). Struct-return support is a separate
+        // slice (measured gap since PR #289).
         let mut fuel = 2_000_000usize;
         assert_eq!(evaluate(&pin, name, &[], &mut fuel), Err(EvalError::Unsupported), "reference_eval {name}");
         let mut fuel2 = 2_000_000usize;
         let mut sc = Scratch::default();
         assert_eq!(vm.execute(name, &[], &mut fuel2, &mut sc), Err(EvalError::Unsupported), "oracle_vm {name}");
     }
+    run_scalar_engines();
 }
 
 #[test]
@@ -281,7 +504,7 @@ fn r2_u64_and_wide128_receipts_match_native_and_pin_engine_gaps() {
 
 // R2 slice 4: memory_oracle on u64 and struct-returning receipts of arith.gld.
 // Each receipt field is its own main(); results compared with the Rust spec over the
-// 16x16 grid. Measured exact (ok=256 for all 22 fields) in probe run 10dab40.
+// 16x16 grid. Measured exact (ok=256 for all 20 fields) in probe run 10dab40.
 mod memory_pins {
     use super::GRID;
     use golda::memory_oracle::{self, Limits};
