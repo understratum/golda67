@@ -5219,3 +5219,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   A4 (#285)» - поправить формулировку в
   срезе 4 (A4 срез - design/probe u64
   в движках, #285 уже смержен).
+- 2027-01-02: MAIN КРАСНЫЙ по дрейфу
+  инвентаря (проверено coordinator
+  независимо на дереве 922f038):
+  LIMITS_LEDGER_STALE rows 4604->4640,
+  table 342->346, tests 31->32,
+  fingerprint acbf1e01137d79e0 ->
+  3767f7b01fadeb05; падают
+  r2-scale-static-gates, full-full-c2-
+  rest-a, rc-chunks (на 76339e3 -
+  completed/failure из API). Причина:
+  инвентарь #282 сгенерирован до
+  посадки #290/#291/#292/#293;
+  partition union'ится при мерже,
+  сгенерированные счётчики - нет.
+  Контрмера coordinator: перед мержем
+  PR с generated-ledger'ами на уехавший
+  main гонять генератор --check на
+  merged tree. #294 (A1, head 51d9072)
+  прочитан ЦЕЛИКОМ coordinator: статус-
+  изменения приняты (D1 -> ✅; A1a/A1b/
+  A1c/A1f/A1g/X-1 -> ◐; tally
+  пересчитан: ✅3/◐14/❌5=22), мерж
+  удержан до зелёного main. Выдан
+  срочный срез A7 (regen инвентаря
+  отдельным PR), следом этап 2; A1 -
+  resync #294 после фикса (шапка на
+  новый tip main + фраза §5).
