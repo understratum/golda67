@@ -504,7 +504,7 @@ fn r2_u64_and_wide128_receipts_match_native_and_pin_engine_gaps() {
 
 // R2 slice 4: memory_oracle on u64 and struct-returning receipts of arith.gld.
 // Each receipt field is its own main(); results compared with the Rust spec over the
-// 16x16 grid. Measured exact (ok=256 for all 22 fields) in probe run 10dab40.
+// 16x16 grid. Measured exact (ok=256 for all 20 fields) in probe run 10dab40.
 mod memory_pins {
     use super::GRID;
     use golda::memory_oracle::{self, Limits};
