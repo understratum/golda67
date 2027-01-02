@@ -220,7 +220,8 @@ refused) и **slope** (рост на объект по *завершённым* 
 | [53189548754](https://github.com/understratum/golda67/actions/runs/53189548754) | `3eb70fe` | 1 | dense-стена (spread/tree тогда ещё E0012, §7) |
 | [53190849919](https://github.com/understratum/golda67/actions/runs/53190849919) | `cf2f3ba` | 1 | первый прогон spread/tree после исправления генератора |
 | [53191916113](https://github.com/understratum/golda67/actions/runs/53191916113) | `4a62334` | **2** | медианы, которыми следует пользоваться; сравнение стабильности |
-| [53202941001](https://github.com/understratum/golda67/actions/runs/53202941001) | `7cd012d` | **2** | финальный head, уже после merge'а `#283`: стена воспроизвелась |
+| [53202941001](https://github.com/understratum/golda67/actions/runs/53202941001) | `7cd012d` | **2** | после merge'а `#283`: стена воспроизвелась |
+| [53220076242](https://github.com/understratum/golda67/actions/runs/53220076242) | `671f821` | **2** | после resync'а на `752648a` (`#285…#288`): та же стена 63/64, `gate_failures=0`, `flaky=0` |
 
 Цифры читаются из annotations-API этих check-runs: группы `R2_SCALE_SUMMARY` (verdict + located
 walls + оценка роста) и `R2_SCALE_CELLS_dense|spread|tree`. Артефакты и логи Actions из песочницы
