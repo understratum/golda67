@@ -590,3 +590,207 @@ pub const PROGS: &[Prog] = &[
 fn r2_memory_oracle_receipts_match_spec() {
     std::thread::Builder::new().stack_size(16 << 20).spawn(memory_pins::run_memory).expect("spawn").join().expect("memory pins");
 }
+
+// R2 slice 6: 128/64 division receipts (chk_div128_u64, chk_div128_i64), native on
+// every tier O0..O3, engine pins (struct return: Unsupported), memory_oracle exact.
+// Expected: Rust u128/i128 reference. Not ok (divisor 0, signed -2^127 / -1): all fields 0.
+mod div128 {
+    use super::{lit, lit_i64, native_output, norm, GRID};
+    use golda::ast::OptTier;
+    use golda::memory_oracle::{self, Limits};
+    use golda::oracle_vm::{PreparedProgram, Scratch};
+    use golda::reference_eval::{evaluate, EvalError};
+
+    const MIN: u64 = 0x8000_0000_0000_0000;
+    const MAX: u64 = u64::MAX;
+
+    // Edge tuples (hi, lo, d): zero dividend/divisor, d = 1, d = MAX (-1 signed), d = MIN,
+    // hi-only dividends, -2^127 / -1 (overflow), -2^127 / MIN, and the largest positive dividend.
+    const EDGES: &[(u64, u64, u64)] = &[
+        (0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (0, 5, 1), (0, MAX, 1), (0, MAX, MAX), (0, 0, MAX),
+        (0, MAX, 2), (0, MAX, MIN), (0, 1, MIN), (1, 0, MAX), (1, 0, MIN), (1, 0, 1),
+        (MIN, 0, MAX), (MIN, 0, 1), (MIN, 0, MIN), (MIN, 0, 0), (MIN, 1, MAX), (MIN, MAX, MAX),
+        (MAX, MAX, MAX), (MAX, MAX, 2), (MAX, MAX, MIN), (MAX, 0, 1), (MAX, 0, MAX),
+        (0x7FFF_FFFF_FFFF_FFFF, MAX, MIN), (0x7FFF_FFFF_FFFF_FFFF, MAX, 0x7FFF_FFFF_FFFF_FFFF),
+    ];
+
+    // 256 (hi, lo) pairs x 4 divisors from GRID, plus EDGES.
+    pub fn tuples() -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        for i in 0..16 {
+            for j in 0..16 {
+                for k in 0..4 {
+                    out.push((GRID[i], GRID[j], GRID[(i + 5 * j + 3 * k) % 16]));
+                }
+            }
+        }
+        out.extend_from_slice(EDGES);
+        out
+    }
+
+    // Word k: 0 = ok, 1 = qhi, 2 = qlo, 3 = r. Values are u64 bit patterns (signed fields as bits).
+    pub fn exp_u(hi: u64, lo: u64, d: u64) -> [u64; 4] {
+        if d == 0 {
+            return [0, 0, 0, 0];
+        }
+        let a = ((hi as u128) << 64) | (lo as u128);
+        let q = a / (d as u128);
+        let r = a % (d as u128);
+        [1, (q >> 64) as u64, q as u64, r as u64]
+    }
+
+    pub fn exp_i(hi: u64, lo: u64, d: u64) -> [u64; 4] {
+        let a: i128 = (((hi as i64) as i128) << 64) + (lo as i128);
+        let dd = (d as i64) as i128;
+        if dd == 0 || (a == i128::MIN && dd == -1) {
+            return [0, 0, 0, 0];
+        }
+        let q = a / dd;
+        let r = a % dd;
+        [1, ((q >> 64) as i64) as u64, q as u64, (r as i64) as u64]
+    }
+
+    fn word(k: usize, w: u64) -> String {
+        if k == 0 {
+            if w == 1 { "true".into() } else { "false".into() }
+        } else {
+            w.to_string()
+        }
+    }
+
+    fn program() -> String {
+        let mut src = String::from(super::CORE);
+        let ts = tuples();
+        for (n, (h, l, d)) in ts.iter().enumerate() {
+            let mut f = format!("fn q_{n}() {{\n");
+            f.push_str(&format!("    let u = chk_div128_u64({}, {}, {})\n", lit(*h), lit(*l), lit(*d)));
+            f.push_str("    println(u.ok)\n    println(u.qhi)\n    println(u.qlo)\n    println(u.r)\n");
+            f.push_str(&format!("    let s = chk_div128_i64({}, {}, {})\n", lit_i64(*h), lit(*l), lit_i64(*d)));
+            f.push_str("    println(s.ok)\n    println(s.qhi)\n    println(s.qlo)\n    println(s.r)\n");
+            f.push_str("}\n");
+            src.push_str(&f);
+        }
+        src.push_str("fn main() {\n");
+        for n in 0..ts.len() {
+            src.push_str(&format!("    q_{n}()\n"));
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    fn check_native(lines: &[String], tag: &str) {
+        let ts = tuples();
+        assert_eq!(lines.len(), ts.len() * 8, "{tag}: line count");
+        for (n, (h, l, d)) in ts.iter().enumerate() {
+            let u = exp_u(*h, *l, *d);
+            let s = exp_i(*h, *l, *d);
+            for k in 0..4 {
+                let got = norm(&lines[n * 8 + k]);
+                assert_eq!(got, word(k, u[k]), "{tag}: unsigned tuple {n} (hi={h:#x}, lo={l:#x}, d={d:#x}) field {k}");
+                let got = norm(&lines[n * 8 + 4 + k]);
+                assert_eq!(got, word(k, s[k]), "{tag}: signed tuple {n} (hi={h:#x}, lo={l:#x}, d={d:#x}) field {k}");
+            }
+        }
+    }
+
+    pub fn run_native() {
+        let src = program();
+        for (tag, tier) in [("o0", OptTier::O0), ("o1", OptTier::O1), ("o2", OptTier::O2), ("o3", OptTier::O3)] {
+            let lines = native_output(&src, &format!("div128_{tag}"), tier);
+            check_native(&lines, &format!("native_{}", tag.to_uppercase()));
+        }
+    }
+
+    fn pin_src() -> String {
+        let mut src = String::from(super::CORE);
+        src.push_str("fn pin_u_ok() -> bool {\n    let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.ok\n}\n");
+        src.push_str("fn pin_u_r() -> u64 {\n    let q = chk_div128_u64((0x1), (0x0), (0x3))\n    return q.r\n}\n");
+        src.push_str("fn pin_i_r() -> int {\n    let q = chk_div128_i64((-1), (0x0), (0x7))\n    return q.r\n}\n");
+        src.push_str("fn main() {\n    println(pin_u_ok())\n}\n");
+        src
+    }
+
+    // Pinned Unsupported: struct-returning receipts (the measured engine gap, PR #289 and
+    // slice 4). Support is owned by A4 and is not lifted here.
+    pub fn run_engine_pins() {
+        let pin = golda::compile_to_sir_with_tier(&pin_src(), OptTier::O0)
+            .unwrap_or_else(|e| panic!("div128 pin compile failed: {}", e.replace('\u{1b}', "")));
+        let vm = PreparedProgram::new(&pin).expect("prepare oracle_vm");
+        for name in ["pin_u_ok", "pin_u_r", "pin_i_r"] {
+            let mut fuel = 2_000_000usize;
+            assert_eq!(evaluate(&pin, name, &[], &mut fuel), Err(EvalError::Unsupported), "reference_eval {name}");
+            let mut fuel2 = 2_000_000usize;
+            let mut sc = Scratch::default();
+            assert_eq!(vm.execute(name, &[], &mut fuel2, &mut sc), Err(EvalError::Unsupported), "oracle_vm {name}");
+        }
+    }
+
+    pub fn run_memory() {
+        let ts = tuples();
+        // (label, params, return type, body, signed, field index)
+        let progs: [(&str, &str, &str, &str, bool, usize); 8] = [
+            ("u_ok", "hi: u64, lo: u64, d: u64", "bool", "let q = chk_div128_u64(hi, lo, d)\n    return q.ok", false, 0),
+            ("u_qhi", "hi: u64, lo: u64, d: u64", "u64", "let q = chk_div128_u64(hi, lo, d)\n    return q.qhi", false, 1),
+            ("u_qlo", "hi: u64, lo: u64, d: u64", "u64", "let q = chk_div128_u64(hi, lo, d)\n    return q.qlo", false, 2),
+            ("u_r", "hi: u64, lo: u64, d: u64", "u64", "let q = chk_div128_u64(hi, lo, d)\n    return q.r", false, 3),
+            ("i_ok", "hi: int, lo: u64, d: int", "bool", "let q = chk_div128_i64(hi, lo, d)\n    return q.ok", true, 0),
+            ("i_qhi", "hi: int, lo: u64, d: int", "int", "let q = chk_div128_i64(hi, lo, d)\n    return q.qhi", true, 1),
+            ("i_qlo", "hi: int, lo: u64, d: int", "u64", "let q = chk_div128_i64(hi, lo, d)\n    return q.qlo", true, 2),
+            ("i_r", "hi: int, lo: u64, d: int", "int", "let q = chk_div128_i64(hi, lo, d)\n    return q.r", true, 3),
+        ];
+        for (label, params, ret, body, signed, idx) in progs {
+            let src = format!("{}fn main({params}) -> {ret} {{\n    {body}\n}}\n", super::CORE);
+            let prog = golda::compile_to_sir_with_tier(&src, OptTier::O0)
+                .unwrap_or_else(|e| panic!("memory_oracle {label} compile: {}", e.replace('\u{1b}', "")));
+            let (mut ok, mut mism, mut unsup, mut other) = (0usize, 0usize, 0usize, 0usize);
+            let mut first: Option<String> = None;
+            for (h, l, d) in &ts {
+                let w = if signed { exp_i(*h, *l, *d)[idx] } else { exp_u(*h, *l, *d)[idx] };
+                let args = vec![*h as i64, *l as i64, *d as i64];
+                match memory_oracle::execute(&prog, &args, Limits::default()) {
+                    Ok(e) => {
+                        if (e.return_code as u64) == w {
+                            ok += 1;
+                        } else {
+                            mism += 1;
+                            if first.is_none() {
+                                first = Some(format!("hi={h:#x} lo={l:#x} d={d:#x} got={:#x} want={w:#x}", e.return_code as u64));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:?}");
+                        if msg.contains("Unsupported") {
+                            unsup += 1;
+                        } else {
+                            other += 1;
+                        }
+                        if first.is_none() {
+                            first = Some(format!("hi={h:#x} lo={l:#x} d={d:#x} err={}", msg.chars().take(120).collect::<String>()));
+                        }
+                    }
+                }
+            }
+            assert!(
+                ok == ts.len() && mism == 0 && unsup == 0 && other == 0,
+                "memory_oracle {label}: ok={ok} mismatch={mism} unsupported={unsup} other={other} first={}",
+                first.unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+}
+
+#[test]
+fn r2_div128_native_all_tiers_match_rust_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(div128::run_native).expect("spawn").join().expect("div128 native");
+}
+
+#[test]
+fn r2_div128_engine_pins_unsupported_struct_return() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(div128::run_engine_pins).expect("spawn").join().expect("div128 pins");
+}
+
+#[test]
+fn r2_div128_memory_oracle_matches_spec() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(div128::run_memory).expect("spawn").join().expect("div128 memory");
+}

@@ -207,3 +207,120 @@ fn wide_add_i128(ah: int, al: u64, bh: int, bl: u64) -> ChkWideI {
     let ov = ((ah >> 63) == (bh >> 63)) and ((hi_res >> 63) != (ah >> 63))
     return new ChkWideI { ok: not ov, hi: hi_res, lo: lo }
 }
+
+// ---- Slice 6: 128/64 division (unsigned and trunc-signed) ----
+// Restoring division over a 128-bit dividend (xh:xl), one bit per step, MSB first.
+// Quotient (qh:ql) and remainder r (< divisor, < 2^64). Same measured primitives as slice 3:
+// u64 `+ - & | ^ ~ ==`, u64_lt, and `(x >> 63) & 1` as the top bit.
+// Split into 8-step leaves and 4-call levels: one function with many struct lets hits the
+// memory-place budget (E0901, measured in PR #293).
+
+struct D128 { r: u64, qh: u64, ql: u64, xh: u64, xl: u64 }
+
+// One restoring step over the 128-bit dividend and 128-bit quotient.
+// r < b holds on entry, so 2r + bit < 2^65. A remainder top bit (r >> 63) means
+// 2r + bit >= 2^64 > b: subtract; the wrapped difference is exact (the true result is < b).
+fn div128_step(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
+    let bit = (xh >> 63) & 1
+    let xh2 = xh + xh + ((xl >> 63) & 1)
+    let xl2 = xl + xl
+    let qh2 = qh + qh + ((ql >> 63) & 1)
+    let ql2 = ql + ql
+    let over = (r >> 63) & 1
+    let r2 = r + r + bit
+    if over == 1 {
+        return new D128 { r: r2 - b, qh: qh2, ql: ql2 + 1, xh: xh2, xl: xl2 }
+    }
+    if not u64_lt(r2, b) {
+        return new D128 { r: r2 - b, qh: qh2, ql: ql2 + 1, xh: xh2, xl: xl2 }
+    }
+    return new D128 { r: r2, qh: qh2, ql: ql2, xh: xh2, xl: xl2 }
+}
+
+// 8 steps (leaf).
+fn div128_s8(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
+    let s0 = div128_step(r, qh, ql, xh, xl, b)
+    let s1 = div128_step(s0.r, s0.qh, s0.ql, s0.xh, s0.xl, b)
+    let s2 = div128_step(s1.r, s1.qh, s1.ql, s1.xh, s1.xl, b)
+    let s3 = div128_step(s2.r, s2.qh, s2.ql, s2.xh, s2.xl, b)
+    let s4 = div128_step(s3.r, s3.qh, s3.ql, s3.xh, s3.xl, b)
+    let s5 = div128_step(s4.r, s4.qh, s4.ql, s4.xh, s4.xl, b)
+    let s6 = div128_step(s5.r, s5.qh, s5.ql, s5.xh, s5.xl, b)
+    let s7 = div128_step(s6.r, s6.qh, s6.ql, s6.xh, s6.xl, b)
+    return s7
+}
+
+// 32 steps: four leaves.
+fn div128_s32(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
+    let c0 = div128_s8(r, qh, ql, xh, xl, b)
+    let c1 = div128_s8(c0.r, c0.qh, c0.ql, c0.xh, c0.xl, b)
+    let c2 = div128_s8(c1.r, c1.qh, c1.ql, c1.xh, c1.xl, b)
+    let c3 = div128_s8(c2.r, c2.qh, c2.ql, c2.xh, c2.xl, b)
+    return c3
+}
+
+// 128 steps: four 32-step blocks. Requires b != 0.
+fn div128_core(hi: u64, lo: u64, b: u64) -> D128 {
+    let d0 = div128_s32((0x0), (0x0), (0x0), hi, lo, b)
+    let d1 = div128_s32(d0.r, d0.qh, d0.ql, d0.xh, d0.xl, b)
+    let d2 = div128_s32(d1.r, d1.qh, d1.ql, d1.xh, d1.xl, b)
+    let d3 = div128_s32(d2.r, d2.qh, d2.ql, d2.xh, d2.xl, b)
+    return d3
+}
+
+// Unsigned 128/64 receipts: ok = (d != 0); zeros when not ok.
+struct ChkDiv128U { ok: bool, qhi: u64, qlo: u64, r: u64 }
+
+fn chk_div128_u64(hi: u64, lo: u64, d: u64) -> ChkDiv128U {
+    if d == 0 {
+        return new ChkDiv128U { ok: false, qhi: (0x0), qlo: (0x0), r: (0x0) }
+    }
+    let st = div128_core(hi, lo, d)
+    return new ChkDiv128U { ok: true, qhi: st.qh, qlo: st.ql, r: st.r }
+}
+
+// nz64(v) = 1 iff v != 0 (the top bit of v | -v is set exactly when v != 0).
+fn nz64(v: u64) -> u64 {
+    return ((v | ((0x0) - v)) >> 63) & 1
+}
+
+// Conditional two's-complement negation for n in {0, 1}: (x ^ m) + n, m = all-ones when n = 1.
+fn cneg_lo(l: u64, n: u64) -> u64 {
+    let m = (0x0) - n
+    return (l ^ m) + n
+}
+
+// High word of the conditional negation of (h:l): carry out of the low word is n & (low == 0).
+fn cneg_hi(h: u64, l: u64, n: u64) -> u64 {
+    let m = (0x0) - n
+    let lo1 = (l ^ m) + n
+    let c = n & ((0x1) - nz64(lo1))
+    return (h ^ m) + c
+}
+
+// Signed 128/64 trunc receipts (value = hi * 2^64 + lo, hi signed; divisor int).
+// Quotient magnitude by unsigned restoring division on |dividend| and |divisor|;
+// quotient sign = sign(a) xor sign(d); remainder sign = sign(a) (trunc).
+// ok = false iff d == 0 or (a == -2^127 and d == -1); then all fields are 0.
+struct ChkDiv128I { ok: bool, qhi: int, qlo: u64, r: int }
+
+fn chk_div128_i64(hi: int, lo: u64, d: int) -> ChkDiv128I {
+    if d == 0 {
+        return new ChkDiv128I { ok: false, qhi: 0, qlo: (0x0), r: 0 }
+    }
+    let ov = (hi == (-9223372036854775807 - 1)) and (lo == (0x0)) and (d == (-1))
+    if ov {
+        return new ChkDiv128I { ok: false, qhi: 0, qlo: (0x0), r: 0 }
+    }
+    let na = @int_cast(u64, (hi >> 63) & 1)
+    let nd = @int_cast(u64, (d >> 63) & 1)
+    let mh = cneg_hi(@int_cast(u64, hi), lo, na)
+    let ml = cneg_lo(lo, na)
+    let dm = cneg_lo(@int_cast(u64, d), nd)
+    let st = div128_core(mh, ml, dm)
+    let nq = na ^ nd
+    let qh = cneg_hi(st.qh, st.ql, nq)
+    let ql = cneg_lo(st.ql, nq)
+    let rr = cneg_lo(st.r, na)
+    return new ChkDiv128I { ok: true, qhi: @int_cast(int, qh), qlo: ql, r: @int_cast(int, rr) }
+}
