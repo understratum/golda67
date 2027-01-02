@@ -713,10 +713,9 @@ mod div128 {
         src
     }
 
-    // Struct-return receipts in reference_eval / oracle_vm: measured result per pin (see the
-    // R2S6PIN lines in the slice 6 measurement). Support is owned by A4 and is not lifted here.
+    // Struct-return receipts (and their u64/int projections) in reference_eval / oracle_vm:
+    // measured Unsupported for every pin. Support is owned by A4 and is not lifted here.
     pub fn run_engine_pins() {
-        let mut report = Vec::new();
         for (name, ret, body) in PINS {
             let pin = golda::compile_to_sir_with_tier(&pin_src(name, ret, body), OptTier::O0)
                 .unwrap_or_else(|e| panic!("div128 pin {name} compile failed: {}", e.replace('\u{1b}', "")));
@@ -726,12 +725,10 @@ mod div128 {
             let mut fuel2 = 2_000_000usize;
             let mut sc = Scratch::default();
             let v = vm.execute(name, &[], &mut fuel2, &mut sc);
-            eprintln!("R2S6PIN {name} reference_eval={r:?} oracle_vm={v:?}");
-            report.push((name, r, v));
+            // Measured (slice 6 diag, PR #305): all three are Unsupported in both engines.
+            assert_eq!(r, Err(EvalError::Unsupported), "reference_eval {name}");
+            assert_eq!(v, Err(EvalError::Unsupported), "oracle_vm {name}");
         }
-        // Measurement pass: results are printed above; the pinned assertion is added after
-        // the measured values are known.
-        let _ = report;
     }
 
     pub fn run_memory(want_signed: bool) {
