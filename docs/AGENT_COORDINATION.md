@@ -5794,3 +5794,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   ось owner-fact бюджета (стена из кейса
   A3: trip-точки one/two-owner threading
   по тирам).
+- 2027-01-02: #304 (A6 срез 8: замер+
+  дизайн интернера) СМЕРЖЕН coordinator:
+  merge 79f8181, head fad3d06 CI 22/22.
+  Diff - только benchmarks/interner_scan
+  _bench.py + аддендум в INTERNER_ID_ABA
+  .md; interner.gld/receipt не тронуты.
+  Замер честный (public-replay фикстуры,
+  timed = один intern-вызов, counted
+  build отдельной маркерной копией
+  byte_builder, caveat преаллокации
+  записан): скан линеен ИЗМЕРЕННО
+  (x4.0 на x4 N), O2 hit 0.69мс@1k ->
+  44.4мс@64k; hit 0 packed writes,
+  miss 16 вызовов/128B/16 logical B.
+  Дизайн: вспомогательный epoch-qualified
+  maps-индекс - только после конверген-
+  ции A3 + transaction/ABA proof;
+  internal table требует layout-
+  одобрения 17->21 слов (НЕ выдано).
+  Рекомендация A6 (явная политика 1с
+  replay-бюджета): скан до N=1000,
+  оценка индекса с N>=4000; долг
+  зарегистрирован, НЕ закрыт. Merge-tree
+  vs fbe4531 чист, инвентарь --check на
+  merged tree current. Срез 9 (реализация
+  индекса) ЗАГЕЙЧЕН: сигнал coordinator
+  после мержа конвергенции maps A3.
