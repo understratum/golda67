@@ -166,14 +166,15 @@ u64 дают расхождение со spec (B0-класс), в core не ис
 
 ## Срез 5: покрытие native по тирам (PR #300)
 
-`tests/r2_arith_u64_tests.rs`: сетка 16×16 всех квитанций срезов 2–3 (`chk_add/sub/mul/div/mod_u64`,
-`wide_mul_u64`, `wide_add_u128`; `wide_mul_i64`/`wide_add_i128` — в `pin`/сетке среза 3) сравнивается
-с тем же Rust-эталоном на **всех тирах native**: O0, O1, O2, O3. Ожидания не менялись.
+`tests/r2_arith_u64_tests.rs`: сетка 16×16 receipts срезов 2–3 сравнивается с тем же Rust-эталоном на
+**всех тирах native**: O0, O1, O2, O3 (`run_engines` → `check_native` по каждому тиру). Ожидания не менялись.
+Покрытие сетки: `c_n` — `chk_add/sub/mul_u64`, `wide_mul_u64`, `wide_add_u128`; `d_n` — `chk_div/mod_u64`,
+`wide_mul_i64`, `wide_add_i128` (знаковые, включая ok-рецепт). Все 256 кортежей утверждаются assert'ом.
 
 | поверхность | O0 | O1 | O2 | O3 |
 |---|---|---|---|---|
-| chk add/sub/mul/div/mod u64 (ok, value) | exact 256/256 | exact | exact | exact |
-| wide_mul_u64, wide_add_u128 (ok, hi, lo) | exact | exact | exact | exact |
+| `c_n`: chk add/sub/mul u64, wide_mul_u64, wide_add_u128 | exact (256 кортежей) | exact | exact | exact |
+| `d_n`: chk div/mod u64, wide_mul_i64, wide_add_i128 | exact (256 кортежей) | exact | exact | exact |
 
 Расхождений на O1/O3 не обнаружено, пинов тиров не добавлено. Измерение — CI `8c1ff8b` (22/22 pass).
 Пробелы не изменились; новых находок тиров нет.
