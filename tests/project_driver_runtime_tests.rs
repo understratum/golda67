@@ -453,6 +453,36 @@ return 0}
         }
     }
 
+    // §6.5 R-B1. Colour is word 7 of an 8-word record, so nodes 32, 63 and 64 sit exactly where a
+    // colour write could land in a neighbour's `device` field (§0c), and 64/65 are where the first
+    // bitmap word boundary will fall once colour leaves the record (§1.1). Agreement is asserted as
+    // byte identity: every module carries unique content, so one aliased byte anywhere in the bundle
+    // or the map changes a compared byte. Must be diagnosed, never corrupt.
+    #[test]
+    fn colour_and_node_capacity_agree_at_the_record_boundaries() {
+        for count in [33usize, 64, 65] {
+            let t=Temp::new();let entry=t.0.join("entry.gld");let mut root=String::new();let mut expected=Vec::new();let mut originals=Vec::new();
+            for i in 0..count {let p=t.0.join(format!("leaf{i}.gld"));let s=format!("// {} module{i}\n", "x".repeat(37));fs::write(&p,&s).unwrap();root+=&format!("import \"leaf{i}.gld\"\n");expected.extend(s.as_bytes());expected.push(10);originals.push((p,s));}
+            root+="// root\n";expected.extend("\n\n".repeat(count).as_bytes());expected.extend(b"// root\n\n");fs::write(&entry,&root).unwrap();
+            for (i,bytes) in tools().iter().enumerate() {
+                let tool=t.0.join(format!("driver{i}"));exe(bytes,&tool);let p=paths(&t,&format!("r1-{count}-{i}"));
+                let r=snapshot(&tool,&entry,&p);
+                status(&r,0,"driver status 0 phase 9 completed 3 cleanup 0 diagnostic 0 wait -1\n");
+                assert_eq!(fs::read(&p[1]).unwrap(),expected,"{count} nodes, artifact {i}: bundle bytes");
+                let (size,records)=read_map(&p[3]);
+                assert_eq!(size,expected.len());
+                assert_eq!(records.len(),count+1,"{count} nodes: map must carry every node once");
+                for (j,(id,path,src)) in records[..count].iter().enumerate() {
+                    assert_eq!(*id,j+1,"{count} nodes: id order at slot {j}");
+                    assert_eq!(path,originals[j].0.as_os_str().as_encoded_bytes());
+                    assert_eq!(src,originals[j].1.as_bytes(),"{count} nodes: source of node {} corrupted",j+1);
+                }
+                assert_eq!(records[count],(0,entry.as_os_str().as_encoded_bytes().to_vec(),root.as_bytes().to_vec()));
+                assert!(!p[0].exists()&&!p[2].exists());
+            }
+        }
+    }
+
 }
 
 #[path = "support/spawn.rs"]
