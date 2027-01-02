@@ -5390,3 +5390,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   движкового среза. A6 выдан срез 7:
   seeded random differential для
   интернера (нога X-1 на реальном core).
+- 2027-01-02: #284 resync A3 верифицирован
+  coordinator: head 66804dd CI 23/23;
+  maps_sets.gld/tests/benchmark байт-в-
+  байт как принятый фикс ba84363 (diff
+  пуст), README - чистый union (main +
+  maps-раздел), receipt base be98faaf/
+  main 922f038, partition 170; бенчмарк
+  честно: 3 run'а, outlier insert-total
+  4.077692x на n=2000 записан явно, все
+  остальные <4x. Merge-tree vs текущий
+  main e8f45ba (#295 epoch): ОДИН конфликт
+  - limits-inventory.json (README/receipt
+  автомерджатся). Нужен финальный resync
+  A3 на e8f45ba: merge-only, инвентарь
+  перегенерацией на merged tree, focused
+  перепрогоны, receipt base обновить;
+  бенчмарк-цифры переносятся по hash-
+  идентичности кода. После мержа #284 -
+  конвергенция отдельным срезом.
