@@ -5508,3 +5508,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   ваются из объёма. Инкременты допустимы
   только как путь к паритету - с честно
   измеренными остатками в ledger'е.
+- 2027-01-02: #299 (A4 scalar BitInt) СМЕРЖЕН
+  coordinator: merge 0ff67c9, head ed3512c
+  CI 23/23 exact-head. Merge-tree vs
+  8e55268 чист; merged vs main - ровно
+  6 файлов среза; инвентарь --check на
+  merged tree current. Follow-up A4
+  отдельными коммитами: resync на 059ff63
+  (автомерж тест-файла с #298, секции
+  memory_pins и scalar без задвоений),
+  комментарий 22->20 (c802b90), doc-флип
+  @overflow/@wrap (5913134), regen
+  инвентаря GRID 15->18, rows 498 (ed3512c).
+  Отклонение от задания ПРИНЯТО: сетка
+  #285 - 11x11=121 пара (VALS [i64;11]
+  сверен coordinator лично); в doc честно
+  121/121 для движков + пометка о сетке;
+  native-колонка 256/256 - замер среза 1.
+  A4 выдан: флип C1 в P8-контуре.
