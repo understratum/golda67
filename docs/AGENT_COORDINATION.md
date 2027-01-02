@@ -5337,3 +5337,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   дыра slots==0 в маркере чанкинга.
   Сигналы: A1 resync #294 на 988c69b;
   A6 финальный resync #295 после slice 6.
+- 2027-01-02: slice 6 (A6, в PR #295,
+  head 5478f29) прочитан ЦЕЛИКОМ
+  coordinator: реализация принята -
+  Id{owner_id,epoch,index}, 17 слов
+  (epoch - слово 16, builder [8,16)),
+  порядок owner->bounds->epoch, B2A
+  теперь -116 на ВСЕХ тирах (был O0-only
+  пин DIVERGE), B1 сохранён -22,
+  epoch-overflow -75 запинен транзакционно,
+  тесты не удалены (11/11, деление программ),
+  caveat про forgeability на месте.
+  Merge-tree vs 988c69b чист. ЕДИНСТВЕННЫЙ
+  блокер мержа: инвентарь (миграция
+  [int;16]->[int;17] сдвинула счётчики;
+  coordinator на head-дереве: fp ->
+  d4c61c501cc5839a, ёмкость-16 tests
+  32->31, красная r2-scale-static-gates;
+  остальной CI чист). A6 выдан regen
+  отдельным коммитом в тот же PR;
+  SCALE_BASELINE - территория A7 (этап 3).
