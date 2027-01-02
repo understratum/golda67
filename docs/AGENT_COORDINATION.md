@@ -5190,3 +5190,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   tests/): capacity-16 = 32 b0 + 31 tests,
   mask 59+4, budget 85+4. Промпт этапа 2
   A7 владельцем ещё не отправлен.
+- 2027-01-02: по указанию владельца A1 и
+  A6 получают работу немедленно (все 7
+  агентов в полёте): A1 - ledger audit
+  перебазирован на main 76339e35 одним
+  проходом (включая #289/#290/#291/#292/
+  #282); A6 срез 5 - закрытие interner
+  Id-ABA (design/probe: epoch в Id vs
+  tombstone в metadata vs контрактный
+  запрет reuse owner_id), реализация -
+  по решению coordinator.
