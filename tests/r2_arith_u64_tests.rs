@@ -471,8 +471,10 @@ fn run_scalar_engines() {
 
 fn run_engines() {
     let src = grid_program();
-    check_native(&native_output(&src, "o0", OptTier::O0), "native_O0");
-    check_native(&native_output(&src, "o2", OptTier::O2), "native_O2");
+    // Slice 5: every native tier (O0..O3) must match the same Rust spec; no per-tier expectations.
+    for (tag, tier) in [("o0", OptTier::O0), ("o1", OptTier::O1), ("o2", OptTier::O2), ("o3", OptTier::O3)] {
+        check_native(&native_output(&src, tag, tier), &format!("native_{}", tag.to_uppercase()));
+    }
 
     let pin = golda::compile_to_sir_with_tier(&pin_program(), OptTier::O0)
         .unwrap_or_else(|e| panic!("pin program compile failed: {}", e.replace('\u{1b}', "")));
