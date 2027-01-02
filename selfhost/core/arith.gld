@@ -113,3 +113,97 @@ fn wide_add_u128(ah: u64, al: u64, bh: u64, bl: u64) -> ChkWide {
     }
     return new ChkWide { ok: not ov1, hi: hi1, lo: lo }
 }
+
+// ---- Slice 3: u64 division and signed wide (composed from measured-exact primitives) ----
+// Measured in PR #293 (probe): raw `/` and `%` on u64 are rejected (E0101), and the
+// intrinsics @div_trunc / @mod_floor on u64 are signed (divergent). No exact u64
+// division intrinsic exists, so the quotient and remainder below are a restoring
+// division built only from u64 `+ - & |`, `==`, the sign-flip compare `u64_lt`, and
+// `(x >> 63) & 1` (measured exact in slice 2).
+
+struct DivSt { r: u64, q: u64, x: u64 }
+
+// One restoring step: shift the remainder left by one bit (pulling in the top bit of x),
+// subtract the divisor when the shifted remainder is >= b. A remainder overflow bit
+// (r >> 63) means the shifted remainder is >= 2^64 > b, so it always subtracts;
+// the wrapped subtraction is still exact because the true result is < b.
+fn div_step(r: u64, q: u64, x: u64, b: u64) -> DivSt {
+    let top = (x >> 63) & 1
+    let over = (r >> 63) & 1
+    let r2 = r + r + top
+    let q2 = q + q
+    let x2 = x + x
+    if over == 1 {
+        return new DivSt { r: r2 - b, q: q2 + 1, x: x2 }
+    }
+    if not u64_lt(r2, b) {
+        return new DivSt { r: r2 - b, q: q2 + 1, x: x2 }
+    }
+    return new DivSt { r: r2, q: q2, x: x2 }
+}
+
+// 8 restoring steps. Split from the 64-step chain: one function with 64 struct lets
+// exceeds the frontend memory-place budget (E0901, 127 objects, measured in PR #293).
+fn div_s8(r: u64, q: u64, x: u64, b: u64) -> DivSt {
+    let s0 = div_step(r, q, x, b)
+    let s1 = div_step(s0.r, s0.q, s0.x, b)
+    let s2 = div_step(s1.r, s1.q, s1.x, b)
+    let s3 = div_step(s2.r, s2.q, s2.x, b)
+    let s4 = div_step(s3.r, s3.q, s3.x, b)
+    let s5 = div_step(s4.r, s4.q, s4.x, b)
+    let s6 = div_step(s5.r, s5.q, s5.x, b)
+    let s7 = div_step(s6.r, s6.q, s6.x, b)
+    return s7
+}
+
+// 64 restoring steps, most significant bit first, as 8 chunks of 8. Requires b != 0.
+fn div_u64_core(a: u64, b: u64) -> DivSt {
+    let c0 = div_s8((0x0), (0x0), a, b)
+    let c1 = div_s8(c0.r, c0.q, c0.x, b)
+    let c2 = div_s8(c1.r, c1.q, c1.x, b)
+    let c3 = div_s8(c2.r, c2.q, c2.x, b)
+    let c4 = div_s8(c3.r, c3.q, c3.x, b)
+    let c5 = div_s8(c4.r, c4.q, c4.x, b)
+    let c6 = div_s8(c5.r, c5.q, c5.x, b)
+    let c7 = div_s8(c6.r, c6.q, c6.x, b)
+    return c7
+}
+
+// Unsigned quotient and remainder receipts. Divisor 0 -> ok = false, value = 0 (mirrors chk_div/chk_mod i64).
+fn chk_div_u64(a: u64, b: u64) -> ChkU64 {
+    if b == 0 {
+        return new ChkU64 { ok: false, value: (0x0) }
+    }
+    let st = div_u64_core(a, b)
+    return new ChkU64 { ok: true, value: st.q }
+}
+
+fn chk_mod_u64(a: u64, b: u64) -> ChkU64 {
+    if b == 0 {
+        return new ChkU64 { ok: false, value: (0x0) }
+    }
+    let st = div_u64_core(a, b)
+    return new ChkU64 { ok: true, value: st.r }
+}
+
+// ---- Signed wide (value = hi * 2^64 + lo, hi signed, lo unsigned bits) ----
+struct WideI64 { hi: int, lo: u64 }
+struct ChkWideI { ok: bool, hi: int, lo: u64 }
+
+// Exact 128-bit signed product of two int values. hi is the signed high half (@mul_hi64),
+// lo is the low 64 bits of the product (wrapping int multiply, same bits).
+fn wide_mul_i64(a: int, b: int) -> WideI64 {
+    return new WideI64 { hi: @mul_hi64(a, b), lo: @int_cast(u64, a * b) }
+}
+
+// Signed 128-bit addition of (ah:al) + (bh:bl), al/bl unsigned low halves.
+// Carry out of the low half is the unsigned carry bit; the 128-bit signed overflow
+// rule for two's complement with carry-in: operands share a sign and the result's sign differs.
+fn wide_add_i128(ah: int, al: u64, bh: int, bl: u64) -> ChkWideI {
+    let lo = al + bl
+    let cu = (((al & bl) | ((al | bl) & ~lo)) >> 63) & 1
+    let ci = @int_cast(int, cu)
+    let hi_res = ah + bh + ci
+    let ov = ((ah >> 63) == (bh >> 63)) and ((hi_res >> 63) != (ah >> 63))
+    return new ChkWideI { ok: not ov, hi: hi_res, lo: lo }
+}
