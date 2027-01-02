@@ -5128,3 +5128,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   после проверки spec (в core сырые не
   использовать); u64 деление - срез 3 A2
   (замер + квитанции), туда же signed wide.
+- 2027-01-02: #282 этап-1 resync доставлен
+  (head 346a1c2, 23/23 CI; coordinator
+  сверил: дельта только 16 contour-файлов,
+  partition union корректен, fingerprint
+  совпал с отчётом). Merge-tree vs main
+  чист, НО main ушёл на e3f20c49 (#289):
+  ledger'ы считались по дереву 752648a -
+  fingerprint/rows устарели (arith.gld +
+  GRID [u64;16] в новом тесте). Требуется
+  быстрый resync-2 на актуальный main +
+  регенерация; прочие мержи заморожены до
+  посадки #282. После мержа #282 - сигнал
+  A3 (#284) и этап 2 A7.
