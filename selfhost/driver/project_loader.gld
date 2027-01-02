@@ -1,4 +1,5 @@
 import "project_scan.gld"
+import "../core/project_bits.gld"
 import "../../runtime/host/linux_source_io.gld"
 import "../../runtime/host/linux_metadata.gld"
 import "../../runtime/host/linux_bulk_io.gld"
@@ -84,11 +85,87 @@ fn project_graph_context(state: &mut [int], phase: int, node: int, anchor: int, 
         state[7] = candidate
     }
 }
-fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8]) -> Result[int, int] {
+// --- step 2b: colour as two dense bitmaps in caller-owned lanes (§4.2 note 2, note 9) -----------
+//
+// `project_graph` used to keep colour in node record word 7. Colour is now carried by two `Bits`
+// containers bound by `project_bits_attach` to the `grey` and `black` word slices the caller owns —
+// the same shape as `stack` and `order`, which is the only shape that measures green at all four
+// tiers for a traversal (§4.2 note 9). Word 7 stays a **synced shadow**: it is written from the
+// derived colour on every mutation, so `project_source_map.gld:51` and `project_map_artifact.gld:108`
+// keep their exact old behaviour (the artifact path has no traversal, hence no bitmaps) and the
+// `#267` byte-identity gate keeps its authority. §7 step 3 removes the field.
+//
+// The domain is `len(lane) * 64` bits, derived from the lane itself, so `attach` always gets its
+// exact width (§4.2 note 9) and an over-wide lane is simply a larger domain. A lane too short to
+// cover `len(nodes) / 8` nodes is a caller error: `-22`, before any file is opened.
+const PROJECT_GREY_OWNER: int = 1
+const PROJECT_BLACK_OWNER: int = 2
+
+// Paint one node, then answer its colour as the bitmaps derived it (0 | 1 | 2), or -1 if either
+// lane refused. The other lane is cleared first because `color(i) = black(i) ? 2 : gray(i) ? 1 : 0`
+// is defined with black taking precedence (§4.2 note 2): painting grey over black must be able to
+// produce 1, which is exactly what the old record field did when the root was re-seen.
+fn project_graph_paint(grey: &mut [int], gstate: &mut [int], ghandle: ProjectBitsHandle,
+        black: &mut [int], bstate: &mut [int], bhandle: ProjectBitsHandle,
+        nodes: &mut [int], node: int, want: int) -> int {
+    if want == 1 {
+        project_bits_clear_view(black, bstate, bhandle, node)
+        project_bits_set_view(grey, gstate, ghandle, node)
+    } else if want == 2 {
+        project_bits_clear_view(grey, gstate, ghandle, node)
+        project_bits_set_view(black, bstate, bhandle, node)
+    } else if want == 0 {
+        project_bits_clear_view(grey, gstate, ghandle, node)
+        project_bits_clear_view(black, bstate, bhandle, node)
+    } else {
+        return -1
+    }
+    project_bits_read_view(grey, gstate, ghandle, node)
+    let is_grey = gstate[4]
+    project_bits_read_view(black, bstate, bhandle, node)
+    let is_black = bstate[4]
+    if is_grey < 0 or is_black < 0 { return -1 }
+    let mut derived = 0
+    if is_black == 1 { derived = 2 } else if is_grey == 1 { derived = 1 }
+    // White is the absence of both bits, so `want == 0` is representable even though the traversal
+    // never needs it: `attach` zeroed the lane and node indices are never recycled, so a new record
+    // starts white with no write at all. Writing the shadow on every branch is what keeps
+    // "shadow == derived colour" true by construction rather than by convention.
+    nodes[node * 8 + 7] = derived
+    return derived
+}
+
+// The traversal's only colour *test*: "has this node never been seen?". White is the absence of both
+// bits (§4.2 note 2). A refusal answers -1, never "uncoloured", so a mis-sized lane cannot silently
+// re-push a node.
+fn project_graph_is_white(grey: &mut [int], gstate: &mut [int], ghandle: ProjectBitsHandle,
+        black: &mut [int], bstate: &mut [int], bhandle: ProjectBitsHandle, node: int) -> int {
+    project_bits_read_view(grey, gstate, ghandle, node)
+    let is_grey = gstate[4]
+    project_bits_read_view(black, bstate, bhandle, node)
+    let is_black = bstate[4]
+    if is_grey < 0 or is_black < 0 { return -1 }
+    if is_grey == 0 and is_black == 0 { return 1 }
+    return 0
+}
+
+fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], grey: &mut [int], black: &mut [int], scratch: &mut [u8]) -> Result[int, int] {
     project_graph_context(state, 0, -1, 0, 0)
     let capacity = len(nodes) / 8
     if capacity == 0 or len(nodes) % 8 != 0 or len(state) < 4 { return Err(-22) }
     if len(stack) < capacity or len(order) < capacity { return Err(-22) }
+    // Colour lanes must cover the node table, and both must be the same width so one node index
+    // means the same bit in each. The domain is derived from the lane, which is what makes the
+    // exact-width requirement of `project_bits_attach` automatic.
+    if len(grey) != len(black) or len(grey) == 0 { return Err(-22) }
+    let colour_bits = len(grey) * 64
+    if colour_bits < capacity { return Err(-22) }
+    let mut gstate: [int; 8] = [0; 8]
+    let mut bstate: [int; 8] = [0; 8]
+    if project_bits_attach(PROJECT_GREY_OWNER, colour_bits, grey, &mut gstate) != R2_OK { return Err(-22) }
+    if project_bits_attach(PROJECT_BLACK_OWNER, colour_bits, black, &mut bstate) != R2_OK { return Err(-22) }
+    let ghandle = project_bits_handle(&gstate)
+    let bhandle = project_bits_handle(&bstate)
     for i in 0..4 { state[i] = 0 }
     project_graph_context(state, 1, -1, 0, 0)
     if len(entry) > len(scratch) { return Err(-36) }
@@ -97,7 +174,8 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
     match project_load_candidate(scratch, len(entry), paths, sources, nodes, state) {
         Err(error) => { return Err(error) },
         Ok(root) => { stack[0] = root
-            nodes[root * 8 + 7] = 1 },
+            if project_graph_paint(grey, &mut gstate, ghandle, black, &mut bstate, bhandle,
+                    nodes, root, 1) < 0 { return Err(-22) } },
     }
     let mut depth = 1
     while depth > 0 {
@@ -109,7 +187,8 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
             Ok(item) => { edge = item },
         }
         if edge.found == 0 {
-            nodes[node * 8 + 7] = 2
+            if project_graph_paint(grey, &mut gstate, ghandle, black, &mut bstate, bhandle,
+                    nodes, node, 2) < 0 { return Err(-22) }
             order[state[3]] = node
             state[3] = state[3] + 1
             depth = depth - 1
@@ -128,13 +207,26 @@ fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [
                 Ok(loaded) => { child = loaded },
             }
             // Gray cycle edges and black diamond/alias edges do not push again.
-            if nodes[child * 8 + 7] == 0 {
-                nodes[child * 8 + 7] = 1
+            let seen = project_graph_is_white(grey, &mut gstate, ghandle, black, &mut bstate,
+                    bhandle, child)
+            if seen < 0 { return Err(-22) }
+            if seen == 1 {
                 stack[depth] = child
+                if project_graph_paint(grey, &mut gstate, ghandle, black, &mut bstate, bhandle,
+                        nodes, child, 1) < 0 { return Err(-22) }
                 depth = depth + 1
             }
         }
     }
+    // Every node the traversal finished is black, and no node stayed grey: the two bitmaps' counts
+    // are the check, so the O(n) scan `project_source_map.gld:40-58` still runs stays unnecessary
+    // here (§4.2 note 6). `project_bits_count` reads only metadata, so no lane loan is held.
+    if project_bits_count(&gstate) != 0 { return Err(-22) }
+    if project_bits_count(&bstate) != state[3] { return Err(-22) }
+    // `state[0]` is the node count and `state[3]` the finished count; a graph that ran to completion
+    // has painted every record black, so the two must agree. Kept as an assertion of the old
+    // contract rather than a new one: the return value below is still `state[0]`.
+    if state[3] != state[0] { return Err(-22) }
     project_graph_context(state, 0, -1, 0, 0)
     return Ok(state[0])
 }
@@ -186,6 +278,85 @@ test "R1 project graph rejects malformed caller storage before touching files" {
     let mut state: [int; 4] = [0; 4]
     let mut stack: [int; 1] = [0; 1]
     let mut order: [int; 1] = [0; 1]
+    let mut grey: [int; 1] = [0; 1]
+    let mut black: [int; 1] = [0; 1]
     let mut scratch: [u8; 1] = [u8(0); 1]
-    assert(project_graph("missing", &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut scratch).is_err())
+    assert(project_graph("missing", &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut grey, &mut black, &mut scratch).is_err())
+}
+
+// The graph-level half of T-B3 (§4.2 note 2, §7 step 2b): the exact colour sequence `project_graph`
+// performs — grey on push, black on finish, white never re-pushed — run through the same two helpers
+// the traversal calls, over a node table with a diamond, a re-entry and a self cycle. Every step
+// compares the derived colour against the record shadow, so the representation cannot drift from the
+// bytes the artifact gate still reads. The real-graph half is the Rust side: the `#267` byte-identity
+// gate (`identity_gate_reforges_stale_records_without_leaving_descriptors`) and the eight
+// `project_loader_runtime_tests` loads, both re-run after this migration.
+test "step 2b colour lanes derive the shadow through a graph-shaped walk" {
+    let mut nodes: [int; 80] = [0; 80]
+    let mut grey: [int; 1] = [0; 1]
+    let mut black: [int; 1] = [0; 1]
+    let mut gstate: [int; 8] = [0; 8]
+    let mut bstate: [int; 8] = [0; 8]
+    assert(project_bits_attach(PROJECT_GREY_OWNER, 64, &mut grey, &mut gstate) == R2_OK)
+    assert(project_bits_attach(PROJECT_BLACK_OWNER, 64, &mut black, &mut bstate) == R2_OK)
+    let ghandle = project_bits_handle(&gstate)
+    let bhandle = project_bits_handle(&bstate)
+    // Nothing painted: the whole domain is white, and a domain the walk never touches stays white.
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 0) == 1)
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 9) == 1)
+    // Descend 0 -> 1 -> 2, finish 2 then 1: the grey lane holds the ancestor chain, which is exactly
+    // what the old record field encoded as 1.
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 0, 1) == 1)
+    assert(nodes[7] == 1)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 1, 1) == 1)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 2, 1) == 1)
+    assert(project_bits_count(&gstate) == 3 and project_bits_count(&bstate) == 0)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 2, 2) == 2)
+    assert(nodes[23] == 2 and nodes[15] == 1 and nodes[7] == 1)
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 2) == 0)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 1, 2) == 2)
+    assert(nodes[15] == 2)
+    // Diamond: 3 reaches the already-black 2, so the graph must not push it again.
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 3, 1) == 1)
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 2) == 0)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 3, 2) == 2)
+    // Self cycle: 0 is grey while it is on the stack, so a child edge back to 0 is not white either.
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 0) == 0)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 0, 2) == 2)
+    assert(nodes[7] == 2)
+    // The finish state the graph asserts before returning Ok: no grey left, black == finished count.
+    // The revision advances only on `reset` (§4.2 note 7), never on a set or a clear — measured here:
+    // after twelve mutations `bstate[3]` is still 0. That is what lets the traversal take one handle at
+    // `attach` and keep it to the return, and it is pinned so the container cannot silently start
+    // invalidating on mutation.
+    assert(project_bits_count(&gstate) == 0 and gstate[3] == 0)
+    assert(project_bits_count(&bstate) == 4 and bstate[3] == 0)
+    assert(grey[0] == 0 and black[0] == 15)
+    // 9 was never seen: white in both representations, and the shadow was never written.
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 9) == 1)
+    assert(nodes[79] == 0)
+    // Painting white is the inverse, and it re-syncs the shadow rather than leaving it stale.
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 2, 0) == 0)
+    assert(nodes[23] == 0 and project_bits_count(&bstate) == 3)
+    // A node index outside the lane's domain refuses; it never reads as white.
+    assert(project_graph_is_white(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate,
+            bhandle, 64) == -1)
+    assert(project_graph_paint(&mut grey, &mut gstate, ghandle, &mut black, &mut bstate, bhandle,
+            &mut nodes, 64, 1) == -1)
+    assert(gstate[5] == R2_ERR_BOUNDS and bstate[5] == R2_ERR_BOUNDS)
 }
