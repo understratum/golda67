@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Native harness for the transitional Golda R2/A3 string interner.
+//! Native harness for the byte-builder-backed Golda R2/A3 string interner.
 
 use golda::{
     ast::{OptTier, TargetOs},
@@ -89,9 +89,39 @@ mod native {
                 "tier {tier:?}\nstdout={stdout}\nstderr={stderr}"
             );
             assert!(
-                stdout.contains("7 passed; 0 failed"),
+                stdout.contains("10 passed; 0 failed"),
                 "tier {tier:?}\nstdout={stdout}\nstderr={stderr}"
             );
+        }
+    }
+
+    #[test]
+    fn import_aware_translation_validation_at_every_tier() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let input = root.join("selfhost/core/interner.gld");
+        let baseline = golda::compile_file_with_options(
+            &input,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::baseline(),
+            OptTier::O0,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("import-aware O0 compile: {error}"));
+        for tier in TIERS {
+            let artifact = golda::compile_file_with_options(
+                &input,
+                TargetOs::LinuxX86_64,
+                CpuFeatures::baseline(),
+                tier,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("import-aware compile at {tier:?}: {error}"));
+            let validated = golda::trust::validate_translation_equivalence(
+                &baseline.program,
+                &artifact.program,
+            )
+            .unwrap_or_else(|error| panic!("translation validation at {tier:?}: {error}"));
+            assert!(validated <= 1, "unexpected validated case count at {tier:?}: {validated}");
         }
     }
 }
