@@ -76,6 +76,22 @@ on:
         description: "Bisection probes per verb/profile for the located walls"
         required: false
         default: "14"
+      owner_fact:
+        description: "Also bisect owner round-trips to the E0901 owner-fact budget (per tier/form)"
+        required: false
+        default: "false"
+      owner_fact_tiers:
+        description: "Golda -O tiers for the owner-fact bisection (comma separated)"
+        required: false
+        default: "0,1,2,3"
+      owner_fact_forms:
+        description: "Owner-trip forms to bisect (one,two)"
+        required: false
+        default: "one,two"
+      owner_fact_hi:
+        description: "Owner-fact bracket, refused round-trips (probed)"
+        required: false
+        default: "200"
 
 permissions:
   contents: read
@@ -96,6 +112,10 @@ jobs:
       TREE_WALL_LO: ${{ inputs.tree_wall_lo || '8001' }}
       TREE_WALL_HI: ${{ inputs.tree_wall_hi || '32001' }}
       PROBES: ${{ inputs.probes || '14' }}
+      OWNER_FACT: ${{ inputs.owner_fact || 'false' }}
+      OWNER_FACT_TIERS: ${{ inputs.owner_fact_tiers || '0,1,2,3' }}
+      OWNER_FACT_FORMS: ${{ inputs.owner_fact_forms || 'one,two' }}
+      OWNER_FACT_HI: ${{ inputs.owner_fact_hi || '200' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -120,6 +140,9 @@ jobs:
           EXTRA=""
           if [ "$TREE_WALL" = "true" ]; then
             EXTRA="--tree-wall --tree-wall-lo $TREE_WALL_LO --tree-wall-hi $TREE_WALL_HI"
+          fi
+          if [ "$OWNER_FACT" = "true" ]; then
+            EXTRA="$EXTRA --owner-fact --owner-fact-tiers $OWNER_FACT_TIERS --owner-fact-forms $OWNER_FACT_FORMS --owner-fact-hi $OWNER_FACT_HI"
           fi
           python3 selfhost/tools/r2_scale_contour.py \
             --no-build \
@@ -150,7 +173,7 @@ jobs:
             fi
             echo "### Key lines"
             echo '```'
-            grep -E '^(R2_SCALE_VERDICT|R2_SCALE_SPARSE_DENSE_INPUTS|R2_SCALE_RECEIPTS|R2_SCALE_CONTOUR|R2_SCALE_GATE_FAIL|R2_TREE_WALLS)' \
+            grep -E '^(R2_SCALE_VERDICT|R2_SCALE_SPARSE_DENSE_INPUTS|R2_SCALE_RECEIPTS|R2_SCALE_CONTOUR|R2_SCALE_GATE_FAIL|R2_TREE_WALLS|R2_OWNER_FACT_WALLS)' \
               gate-logs/r2-scale-contour.txt 2>/dev/null | head -40 || echo "(none)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
