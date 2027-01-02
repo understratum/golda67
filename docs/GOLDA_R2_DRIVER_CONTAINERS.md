@@ -243,10 +243,38 @@ not know. §4.4 makes the code→capacity mapping single-sourced with the limits
 
 ### 2.5 Error taxonomy (current, complete)
 
-`-5` contract/retry-exhausted · `-7` node count · `-12` ENOMEM · `-17` EEXIST · `-22` invalid
-shape or index domain · `-27` source bytes · `-36` path **or** scratch. Any new code introduced
-by a container must be added to all four ladder copies in the same change, or better: replaced
-by §4.4's single mapping.
+Two disjoint classes. **Retryable** means the budget can act on it; everything else is
+terminal and must surface unchanged. The classification is data in one place
+(`selfhost/driver/project_budget.gld`, `project_budget_growth`), not a property of four ladders.
+
+| code | meaning | class | lane acted on |
+| --- | --- | --- | --- |
+| `-5` | contract violated / retry exhausted | terminal | — |
+| `-7` | node table full | **retryable** | nodes (lane 0) |
+| `-27` | source bytes exhausted | **retryable** | sources (lane 2) |
+| `-36` | path cache **or** scratch exhausted | **retryable** | paths + scratch (lanes 1, 3) |
+| `-12` | ENOMEM (`owned_try_alloc` refused) | terminal | — |
+| `-17` | EEXIST / duplicate identity | terminal | — |
+| `-22` | invalid shape or index domain | terminal | — |
+| `-61` | stale handle: owner+revision no longer current | terminal | — |
+| `-75` | checked arithmetic overflow (A2) | terminal | — |
+
+* **`-36` stays overloaded** (D-R2-DRV 3b). The bounded graph reports one code for two caches;
+  splitting it would change what a caller observes, so it is grown as a pair and the compromise
+  is written down once instead of being folklore in four comments.
+* **`-61` is new with the A6 core and is explicitly NOT a capacity signal.** A stale
+  owner+revision pair means the caller reused an invalidated view; no amount of extra capacity
+  fixes it. It must be terminal by contract, and is pinned by a test rather than left to a
+  default branch.
+* **`-75` was already in use before this slice** — 12 occurrences in the audited zone
+  (`project_source_map.gld:22,25,63`, `project_map_artifact.gld:76`, `binary_wire.gld:6`,
+  `clock_decode.gld:5-6`, Windows host windows) and it coincides with A6's `R2_ERR_OVERFLOW`.
+  The previous list in this section omitted it, which was wrong, not merely incomplete.
+* The container code the A6 core returns is `0 / -22 / -61 / -12 / -75`; the driver adds
+  `-5 / -7 / -17 / -27 / -36`. Nothing else may be introduced without a §8 entry.
+* **Historical:** "added to all four ladder copies" was the old rule. Step 1 of §7 replaced the
+  copies with the single owner; `grep` for `1..4096` outside `project_budget.gld` returns
+  nothing (§6.4).
 
 ## 3. Requirements derived from the live consumers
 
@@ -310,24 +338,68 @@ storage primitives. Prefix follows the driver (`project_*`); `int` is the 64-bit
 throughout; all width changes go through A2's checked helpers (no `u16`/`u48` literals exist in
 Golda, and none are proposed).
 
+### 4.0 Ownership form (normative for §4.1–§4.3)
+
+The signatures below were originally written as `struct Worklist { items: ^WorkItem, … }` with
+methods taking `^Worklist`. That form is **not expressible in this language** — established by
+probe, not by preference (each shape was compiled with `golda build` and rejected):
+
+| attempted shape | result |
+| --- | --- |
+| owning buffer stored in a struct field, resized in place | `E0201` |
+| read-only accessor over a linear (owned) field | `E0202` |
+| `fn f(&mut Boxed)` — mutable reference to a boxed owner | `E0114` |
+| returning `(owner, value)` as a tuple | `E0009` |
+| `free_buf(...)` used as an expression value | `E0111` (it is void) |
+| keeping a `buf_slice` view alive across a mutating call | `E0901` invalidated borrow |
+| `get_or` over a non-`Array` storage | `E0113` |
+| slice taken from an `OwnedBuf` directly (`(&mut buf).slice(…)`) | `E0100` — use `buf_slice` |
+| helper takes `state: &mut [int]`, writes it, then returns `empty_buf()`; called twice in one scope | `E0901` in the **caller** |
+| fixed array indexed by a loop variable with no bound proof | `E0102` — needs `assert(i < N)` in scope |
+| owner consumed in one `match` arm, rebound in the sibling arm | `E0201` — arms are not treated as exclusive |
+| `defer { free(owner) }` plus a later `buf_slice(owner, …)`, or a later rebind in a loop | `E0901` indirect loan escapes / `E0201` use of moved |
+| nine owner round-trips in one function (`project_graph` shape) | `E0901: borrow solver work limit` at `-O2`/`-O3`; `-O0`/`-O1` pass |
+| `buf_slice` loan of an owner returned by a container function, passed on with its state array | `E0901` (both wordings); the same shape over an owner from `r2_alloc_words` and a fixed array compiles |
+
+So every container in §4.1–§4.3 uses the **split-owner form**, which is also what the merged A6
+core (`selfhost/core/*.gld`) already does:
+
+* the **owner** (`OwnedBuf`) is passed **by value** and **returned by value**; a mutation that
+  can retire or re-establish the buffer must hand it back so the caller rebinds it;
+* the **shape** (`len`, `capacity`, `owner`, `revision`, `last-result`, `last-error`,
+  `lifecycle`, `aux`) lives in a caller-owned `&mut [int]` state vector — A6's 8-word layout;
+* **read-only** operations take a `&[int]`/`&[u8]` view that the caller re-acquires per call from
+  the owner, never a stored view;
+* a **result** crosses as a scalar in `state[4]`/`state[5]`, never as a reference into the table;
+* freeing is a statement, not a value (`free_buf` is void).
+
+Anything in §4.1–§4.3 that contradicts this form is a drafting error; the form wins.
+
 ### 4.1 Worklist (`selfhost/core/project_worklist.gld`)
 
 Replaces `stack` (`project_loader.gld:91`, `project_bundle.gld:11`) and the in-record cursor
 `nodes[at+6]`.
 
 ```
-struct WorkItem { node: int, cursor: int }
-struct Worklist { items: ^WorkItem, capacity: int, len: int, order: int,
-                  stopped_at: int, stop_errno: int }
-fn worklist_new(capacity: int, order: int, status: ^int) -> Result<Worklist>
-fn worklist_push(w: ^Worklist, item: WorkItem) -> Result<int>
-fn worklist_pop(w: ^Worklist) -> Result<WorkItem>
-fn worklist_peek(w: ^Worklist) -> Result<WorkItem>
-fn worklist_len(w: ^Worklist) -> int
-fn worklist_is_empty(w: ^Worklist) -> bool
-fn worklist_stop(w: ^Worklist, index: int, errno: int) -> int
-fn worklist_free(w: Worklist) -> int
+// items: 2 words per slot — [0]=node, [1]=cursor, at slot*2
+// state (caller-owned, 8 words): [0]len [1]capacity [2]owner [3]revision
+//                                [4]last-result [5]last-error [6]lifecycle [7]order
+fn project_worklist_new(items: OwnedBuf, state: &mut [int], capacity: int, order: int) -> OwnedBuf
+fn project_worklist_push(items: OwnedBuf, state: &mut [int], node: int, cursor: int) -> OwnedBuf
+fn project_worklist_pop(items: OwnedBuf, state: &mut [int]) -> OwnedBuf    // item in state[4], state[7]
+fn project_worklist_peek(items: OwnedBuf, state: &mut [int]) -> OwnedBuf
+fn project_worklist_stop(items: OwnedBuf, state: &mut [int], index: int, errno: int) -> OwnedBuf
+fn project_worklist_len(items: OwnedBuf, state: &mut [int]) -> OwnedBuf    // counts in state[0]
+fn project_worklist_free(items: OwnedBuf, state: &mut [int]) -> ()         // void: free_buf is void
+// pure observers, taking a re-acquired view, no owner move:
+fn project_worklist_is_empty(state: &[int]) -> bool
+fn project_worklist_node(items: OwnedBuf, index: int) -> int
 ```
+
+Outcome is in `state[4]`: `0` ok, `-22` bad shape/domain, `-12` full (no room; growth is the
+budget owner's call, §4.4), `-61` stale owner+revision, `-75` arithmetic overflow. The popped
+item comes back as two scalars (`state[4]` = node, `state[7]` = cursor) because there are no
+tuple returns; `WorkItem` stays a conceptual pair, not a struct in a table.
 
 1. **Bounded by construction.** `capacity` is fixed at `worklist_new`; a push at capacity
    returns a diagnosed exhaustion code and leaves `len` unchanged. No silent doubling — growth
@@ -356,16 +428,35 @@ Replaces the word-per-node colour at `nodes[node*8+7]`, and is the representatio
 `1u128 << …` sets can move to.
 
 ```
-struct Bits { words: ^int, nwords: int, nbits: int, count: int, mode: int }
-fn bits_new(nbits: int, status: ^int) -> Result<Bits>   // dense: ceil(nbits/64) words
-fn bits_reset(b: ^Bits) -> int
-fn bits_test(b: ^Bits, index: int) -> Result<bool>      // out of domain -> Err(-22)
-fn bits_set(b: ^Bits, index: int) -> Result<bool>       // "changed"
-fn bits_clear(b: ^Bits, index: int) -> Result<bool>
-fn bits_count(b: ^Bits) -> int
-fn bits_next_set(b: ^Bits, from: int) -> Result<int>    // ascending, -1 at end
-fn bits_free(b: Bits) -> int
+// words: ceil(nbits/64) int words, in an OwnedBuf (A6 storage), passed and returned by value
+// state: [0]count [1]nwords [2]owner [3]revision [4]last-result [5]last-error [6]lifecycle [7]nbits
+// handle: ProjectBitsHandle { owner, revision } — captured once, stale after reset/free (-61)
+fn project_bits_init(owner_id: int, nbits: int, state: &mut [int]) -> OwnedBuf
+fn project_bits_ensure(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, nbits: int) -> OwnedBuf
+fn project_bits_reset(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle) -> OwnedBuf   // count -> 0
+fn project_bits_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, index: int) -> OwnedBuf
+fn project_bits_clear(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, index: int) -> OwnedBuf
+fn project_bits_next_set(bits: OwnedBuf, state: &mut [int], handle: ProjectBitsHandle, from: int) -> OwnedBuf
+fn project_bits_free(bits: OwnedBuf, state: &mut [int]) -> int      // status; `free_buf` is void
+// pure observers, over a view the caller re-acquires per call from the owner:
+fn project_bits_test(bits: &[int], nbits: int, index: int) -> int   // 0 | 1 | -22 out of domain
+fn project_bits_is_black(bits: &[int], nbits: int, index: int) -> int
+fn project_bits_color(gray: &[int], black: &[int], nbits: int, index: int) -> int   // 2 | 1 | 0
+// metadata, no borrow of the owner:
+fn project_bits_count(state: &[int]) -> int
+fn project_bits_words_for(nbits: int) -> int
+fn project_bits_shape(state: &[int]) -> bool
 ```
+
+`set`/`clear` answer *did this change the table* in `state[4]` (1 | 0 | -1 refused), so a
+re-set of an already-lit bit is a no-op that leaves `count` alone; `next_set` answers the index or
+`-1`. Both are why the result cannot be a bare status code.
+
+`project_bits_init` returns the owner and reports failure through `state[4]`/`state[5]` — there is no
+`Result<Bits>`: a constructor that must release a partially built owner on every error path
+cannot return one (`E0201` on the in-place form, and linear-owner discipline `#275` B1c
+otherwise forces six `free_buf` ladders). Dense form only: `mode`/small-set promotion is
+dropped, see §4.2 note 8 and §8.1.
 
 | | dense words | small sorted set |
 | --- | --- | --- |
@@ -378,6 +469,11 @@ fn bits_free(b: Bits) -> int
    `nodes[node*8+7]` for `node ≥ capacity` writes **into the next record's `device` field**
    rather than faulting — the only thing preventing it is `:26`'s node cap. `bits_*` return
    `-22` for `index < 0`, `index >= nbits`. This closes §R2 exit 3's "no silent alias". (I2)
+   `project_bits_next_set` carries the same rule for its **anchor**: `from < 0` is `-22` with
+   `state[4] = -1`, refused inertly (count and revision untouched). It originally had only the upper
+   bound, so a negative anchor reached `buf_read(bits, -1, 0)` followed by a shift of -1 — the answer
+   depended on negative-shift semantics. Ratified in review; pinned in T-B4 with `from = -1` and
+   `from = -64`.
 2. **Three colours as two bitmaps** (`gray`, `black`), never a 2-bit-packed word: packing
    invites `1u128 << 2*i` shift idioms that A2's pins guard (`#270`/`#271` must not regress).
    `color(i) = black(i) ? 2 : gray(i) ? 1 : 0` is a **pure function**, so
@@ -394,22 +490,57 @@ fn bits_free(b: Bits) -> int
    instead of the O(n) loop `project_source_map.gld:40-58` runs today.
 7. `bits_reset` exists because the retry ladder reloads from entry
    (`project_heap.gld:102`): a reused bitmap must be cheaply restorable to white.
+7. **`reset` is the cheap white-all path, and it invalidates.** It keeps the allocation, zeroes the
+   words, sets `count = 0` and advances the revision, so every handle the caller still holds answers
+   `-61` instead of silently reading a cleared table. The retry ladder uses it rather than
+   free-and-re-init, which is what keeps a retry from costing a reallocation.
+
+8. **Dense only at B0; no small-set promotion mode.** `mode` was dropped from the struct above
+   because a two-representation container needs its own equivalence test suite before it is
+   worth the risk, and the measured win is already at hand: word-per-node colour is 781 KiB at
+   n=100 000, dense `ceil(n/64)×8 B` is 13 KiB (§6.4). Promotion would add a representation
+   without adding memory we currently need. Revisit in §8 if a sparse workload appears.
+
+9. **Two caller shapes, both shipped, pinned against each other (step 2).** `project_bits_read`
+   answers a point query through the owner (`state[4]` = 0 | 1 | −1, reason in `state[5]`), and
+   `project_bits_set_view` / `clear_view` / `read_view` answer the same operations through a
+   caller-owned `&mut [int]` of exactly `state[1]` words. The view forms exist because a traversal
+   cannot use the owner forms at all four tiers: nine owner round-trips in `project_graph` clear
+   `-O0`/`-O1` and fail `-O2`/`-O3` with `E0901: borrow solver work limit`, while a `buf_slice` loan
+   of an owner that a container function returned cannot escape into a call alongside its own state
+   array (`E0901`, both wordings, measured in `selfhost/core` probes). `project_bits_retire` is the
+   metadata half of `project_bits_free`, for callers that retire with the `free_buf` builtin the way
+   `project_heap.gld:87-92` does. **T-B10** runs one operation sequence through both forms and
+   compares `state[0]`, `state[3]`, `state[4]`, `state[5]` and every bit, so the forms cannot drift.
+   Consequence for the migration: the graph bitmaps must be **caller-owned word arrays passed in as
+   lane slices** (the `stack`/`order` pattern), not `OwnedBuf`s created inside `project_graph`.
+   That is the shape step 2's loader patch will take; the patch as written first (owners inside
+   `project_graph`) was reverted rather than shipped at two tiers out of four.
 
 ### 4.3 Key → record map (`selfhost/core/project_map.gld`)
 
 Replaces the O(n²) scans (§2.1) and makes the identity explicit.
 
 ```
-struct Key { device: int, inode: int, path_off: int, path_len: int }
-struct Entry { key: Key, node: int, source_off: int, source_len: int }
-fn map_new(capacity: int, status: ^int) -> Result[GraphMap]
-fn map_insert(m: ^GraphMap, key: Key, node: int) -> Result<int>   // Err(-17) if present
-fn map_lookup(m: ^GraphMap, key: Key) -> Result<int>
-fn map_len(m: ^GraphMap) -> int
-fn map_at(m: ^GraphMap, i: int) -> Result<Entry>                  // ascending key order
-fn map_first_overlap(m: ^GraphMap, off: int, len: int) -> Result<int>
-fn map_free(m: GraphMap) -> int
+// Entry: 8 words/slot (7 used, 1 pad) — [0]device [1]inode [2]path_off [3]path_len
+//        [4]node [5]source_off [6]source_len [7]_pad
+// state: [0]len [1]capacity [2]owner [3]revision [4]last-result [5]last-error [6]lifecycle [7]scratch
+struct Key { device: int, inode: int, path_off: int, path_len: int }   // plain ints: by value is fine
+fn project_map_new(entries: OwnedBuf, state: &mut [int], capacity: int) -> OwnedBuf
+fn project_map_insert(entries: OwnedBuf, state: &mut [int], key: Key, node: int) -> OwnedBuf
+fn project_map_lookup(entries: OwnedBuf, state: &mut [int], key: Key) -> OwnedBuf  // node -> state[4]
+fn project_map_remove_at(entries: OwnedBuf, state: &mut [int], index: int) -> OwnedBuf
+fn project_map_first_overlap(entries: OwnedBuf, state: &mut [int]) -> OwnedBuf     // record index -> state[4]
+fn project_map_free(entries: OwnedBuf, state: &mut [int]) -> ()
+// pure observers over a re-acquired view
+fn project_map_at(entries: &[int], index: int) -> int        // field read, ascending key order
+fn project_map_len(state: &[int]) -> int
 ```
+
+`map_lookup` **must stay before the read**, so a duplicate costs no I/O (§4.3 note 1). The 8-word
+stride matches the existing `node*8` layout in the artifact, so padding the 7-field entry costs
+no artifact bytes (§4.3 note 7). The sorted-array insert shift stays hand-written: A6's `arena`
+offers no range-remove/free, so there is nothing to delegate it to.
 
 1. **Key = `(device, inode)` + path tiebreak.** This is literally the existing dedupe
    predicate (`project_loader.gld:24-26`) and the `#266` binding identity, so the map is a
@@ -430,18 +561,50 @@ fn map_free(m: GraphMap) -> int
 5. **Duplicate identity = duplicate node**, one diagnosed code: `-17` (matching the existing
    `EEXIST` meaning) rather than `-22` as the scans use now. §8.3 asks A1 to ratify the change
    before code; artifact bytes are unaffected because no code is stored in the artifact.
-6. **`map_at` returns a copy** (no `^Entry` into the table), per D-R2 view invalidation. (I6)
+6. **`map_at` reads fields out of a view** rather than returning an `Entry` by reference, per
+   D-R2 view invalidation: there are no tuple returns (`E0009`), so a "copy of a record" is
+   either a struct value (fine: `Key` is plain ints) or scalar reads through `state`. (I6)
+7. **8 words/slot, deliberately.** The A6 `arena` requires `element_words` to be a positive
+   power of two, so a 7-field entry pads to 8 — which happens to equal the existing `node*8`
+   stride in the published artifact, so the container costs no artifact bytes (§2.3 fail-closed
+   invariant, `#267` byte-identity gate).
 
 ### 4.4 Budget (cross-cutting)
 
+**Shipped form** (`selfhost/driver/project_budget.gld`, §7 step 1). `Budget` is a 4-lane
+`[int; 4]` vector — nodes, path bytes, source bytes, scratch bytes — not a struct, because
+vectors are what every consumer already passes as `&[int]` and a struct would need eight more
+accessors to do the same arithmetic:
+
 ```
-struct Budget { nodes: int, path_bytes: int, source_bytes: int, scratch_bytes: int }
-fn budget_check(b: ^Budget, nodes: int, path_bytes: int, source_bytes: int) -> Result<int>
-fn budget_grow(b: ^Budget, errno: int, limits: ^Budget) -> Result<bool>  // the code→growth map
-fn lane_cost(bytes: int) -> int        // bytes * 8, A2-checked, named instead of commented
+const PROJECT_BUDGET_LEN / PROJECT_BUDGET_ERRNO_MAX                       // 4 / 4096
+const PROJECT_LANE_NODES / _PATHS / _SOURCES / _SCRATCH                   // 0..3
+const PROJECT_GROW_NONE / _NODES / _PATHS / _SOURCES / _SCRATCH / _BYTES  // 0,1,2,4,8,10
+fn project_budget_limit(lane: int) -> int        // the ceiling set, one place
+fn project_budget_initial(lane: int) -> int
+fn project_budget_fill_limits(view: &mut [int]) -> int
+fn project_budget_fill_initial(view: &mut [int]) -> int
+fn project_budget_within_limits(limits: &[int]) -> bool
+fn project_budget_policy(initial: &[int], limits: &[int]) -> bool
+fn project_budget_capacity_ok(capacity: &[int]) -> bool
+fn project_budget_lane_ok(lane: int, capacity: int) -> bool
+fn project_budget_growth(status: int, capacity: &[int], limits: &[int]) -> int   // mask, §2.5
+fn project_budget_apply(mask: int, capacity: &mut [int], limits: &[int]) -> int  // lanes moved
+fn project_budget_status(code: int) -> int          // heap/publication reification
+fn project_budget_negative_status(code: int) -> int // driver reification
+fn project_budget_cleanup(code: int) -> int
+fn project_budget_report(code: int) -> int
+fn project_budget_word_lane_cost(bytes: int) -> Result[int, int]   // ×8, -75 on overflow
+fn project_budget_packed_words(bytes: int) -> Result[int, int]     // ÷8, -75 on overflow
 ```
 
-* **One declaration** of `4096 / 1 MiB / 16 MiB / 64 KiB`, replacing seven copies (§1.2).
+Growth is a **mask, not a boolean**: the four ladders needed to know *which* lanes move, and
+`project_budget_apply` returns the number of lanes that actually changed, so `0` ends the retry
+loop. Termination is therefore derived from the mutation instead of being a second condition
+that can drift from the first.
+
+* **One declaration** of `4096 / 1 MiB / 16 MiB / 64 KiB`, replacing seven copies (§1.2) —
+  measured after step 1: one carrier file, zero inline quadruple literals (§6.4).
 * **One mapping** of errno → which capacity grows, replacing four ladder copies and making the
   `-36`-overloading of §2.4 an explicit, visible compromise until per-capacity codes exist.
 * Costs stated in **residents and lanes separately** (`lane_cost`), because §2.2 measured that
@@ -449,8 +612,13 @@ fn lane_cost(bytes: int) -> int        // bytes * 8, A2-checked, named instead o
 * **Floor awareness**: refuse a total VA demand below the measured ~20 MiB image floor unless
   the caller opts out, and document that an over-tight budget must produce `-12`, never a
   signal (§2.2, §8.4).
-* **No new errno taxonomy**: `-5/-7/-12/-17/-22/-27/-36` only, so no test or artifact changes
-  meaning. (I8)
+* **No new errno taxonomy beyond §2.5.** `-61` and `-75` arrive with the A6 core and are
+  terminal here, so no ladder, test, or artifact changes meaning: the driver refuses them rather
+  than treating an unknown code as "grow and try again". (I8)
+* `lane_cost` ships as two named helpers, because the ×8 is a **VA** cost of `buf_slice`
+  word-per-lane allocation while the ÷8 is the packed-word cost of a bitmap — the same number
+  means opposite things depending on the substrate, and one function would have invited exactly
+  the double-counting §2.2 warns about.
 
 ## 5. Invariants (normative)
 
@@ -560,25 +728,99 @@ const-folded `0 == (2 % 2)`).
 6. All four ladders reduced to one `budget_grow` call site, and the seven limit copies reduced
    to one `Budget` declaration (grep-countable).
 
+**Measured after §7 step 1** (counts over `selfhost/driver/*.gld`, at the commit that lands
+step 1; re-run these with the commands in §6.6 rather than trusting this table):
+
+| criterion | before | after |
+| --- | --- | --- |
+| files carrying `1048576` or `16777216` | 4 | **1** (`project_budget.gld`) |
+| files with the inline `4096, 1048576, 16777216, 65536` literal | 4 | **0** outside the owner |
+| `for errno in 1..4096` reification scans | 4 sites in 3 files | **0** outside the owner |
+| hand-written growth ladders (`min(x*2, limits[i])`) | 4 | **0**; 3 `project_budget_apply` call sites |
+| inline ceiling comparisons (`> 4096` etc.) in consumers | 5 | **0** |
+| files importing the Budget owner | 0 | **7** |
+| driver runtime tests | 13 passed | **15 passed** (+R-B3, +R-B4) |
+| publication / loader runtime tests | 8 / 8 passed | **8 / 8 passed**, unchanged |
+| `project_binding.gld` | 6/6 at -O0, -O3 | **6/6** at -O0, -O3 |
+| `project_loader.gld` | 11/11 at -O0, -O3 | **11/11** at -O0, -O3 |
+| `project_heap/publication/driver_snapshot` | (not run standalone) | **28 / 30 / 37 passed** at -O0 and -O3 |
+
 ### 6.5 Rust-side acceptance
 
 Extend `tests/project_driver_runtime_tests.rs` (13 tests at head) with at least:
 
 * **R-B1** colour/node capacity agreement for projects of 33, 64, 65 nodes (the §0c/§1.1
-  boundaries) — must be diagnosed, never corrupt.
+  boundaries) — must be diagnosed, never corrupt. **Landed** as
+  `colour_and_node_capacity_agree_at_the_record_boundaries`: 33/64/65-node projects × all eight
+  artifacts, asserting bundle byte identity, one map record per node in id order, and per-node
+  source integrity (31 s).
 * **R-B2** the §0c chain after colour moves: a mis-painted node cannot overflow `stack`.
 * **R-B3** single declaration: limits read from one place, asserted to agree across loader,
   publication, and driver paths (kills the seven copies).
-* **R-B4** wait-status decode without the `1..4096` scan — same answers for all pinned codes;
-  a pure swap, do it with step 1 so four copies go to one.
+* **R-B4** wait-status decode: **amended after measurement.** The intended "pure swap" — a
+  bounded range test returning `code` instead of scanning `1..4096` — was implemented in step 1
+  and **rejected by the verifier**, not by review: it compiles at `-O0` and fails at `-O3` with
+  `E0901: resource lifetime` in `project_heap_attempt`, `project_publish_attempt`, and
+  `project_driver_snapshot_io`. B0 attaches observer loans to scalar `Result` payloads, so a
+  value the verifier still tracks as loan-derived cannot cross back into caller memory even
+  after a range check; only a fresh constant may. The scan therefore stays, in one owner instead
+  of four copies. R-B4 is satisfied in the form that is achievable here:
+  `tests/project_driver_runtime_tests.rs::wait_status_decode_answers_match_the_pinned_errno_table`
+  drives the single owner over 21 pinned codes × 4 reification shapes + retryability through the
+  compiled binary at `-O0` and `-O3`, against a Rust oracle that restates what the four original
+  inline scans produced. Deleting the scan entirely is a verifier-side change (§8.8).
 * **R-B5** §2.4 source-exhaustion boundary table as executable expectations.
+
+### 6.6 Re-measuring the step-1 counts
+
+Everything in the table above is reproducible from the repo root; there is no hidden state.
+
+```sh
+export PATH=$HOME/.local/bin:$PATH
+export RUST_MIN_STACK=16777216
+export RUSTFLAGS='-C linker=cc -C link-self-contained=no -C link-arg=-fuse-ld=bfd'
+cargo build -q
+# ceilings, scans, ladders
+grep -rl '1048576\|16777216' selfhost/driver/*.gld
+grep -rln '4096, 1048576, 16777216, 65536' selfhost/driver/*.gld | grep -v project_budget
+grep -rn '1\.\.4096\|1\.\.PROJECT_BUDGET_ERRNO_MAX' selfhost/driver/*.gld | grep -vc project_budget.gld
+grep -rc 'project_budget_apply' selfhost/driver/*.gld | grep -v ':0'
+# behaviour
+cargo test -q --test project_driver_runtime_tests --test publication_runtime_tests \
+           --test project_loader_runtime_tests
+for f in project_budget project_heap project_publication project_driver_snapshot \
+         project_binding project_loader; do
+  for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/driver/$f.gld | tail -1; done
+done
+for f in project_driver project_bundle_new project_bundle_heap project_bundle_timed; do
+  ./target/debug/golda build -O0 selfhost/driver/$f.gld -o /tmp/$f; done
+```
 
 ## 7. Migration order (next slice, gated on A6)
 
 1. **Budget + `budget_grow`** (§4.4) — no behaviour change; kills 7 limit copies + 4 ladders
    first so every later step measures against one number. Tests R-B3, R-B4.
+   **Done** — `selfhost/driver/project_budget.gld` (8 tests green at -O0…-O3) wired into all
+   seven owners; behavior-preserving per §6.4; R-B3/R-B4 landed in
+   `tests/project_driver_runtime_tests.rs`. Two findings came out of doing it, both recorded in
+   the file that owns them: R-B4's scan-free decode is verifier-blocked (§5), and a loop whose
+   body makes two calls into functions containing the two-sided errno scan fails codegen at
+   `-O3` with `E0901: invalid SIR … scalar ABI class mismatch: Int vs Bool` — the tests are
+   written one call per iteration to dodge it, which is a compiler defect to file against B0,
+   not a driver constraint to keep forever.
 2. **Bits** (§4.2) in `project_loader.gld` / `project_bundle*.gld`; colour leaves `word 7`.
    Fixes §0c/§1.1. T-B1…T-B6, T-B3 equivalence, R-B1.
+   *Container landed, migration did not.* `selfhost/core/project_bits.gld` — dense form, both
+   caller shapes of §4.2 note 9, T-B1…T-B10 (incl. the representation half of T-B3 and the sign-bit
+   word): **10/10 green at -O0, -O1, -O2, -O3**. R-B1 landed above (31 s, all eight artifacts).
+   The loader patch was written — all four colour sites at
+   `project_loader.gld:100,112,131,132` moved to Bits, word 7 kept as a shadow because
+   `project_source_map.gld:51` still reads it — and it reached 28 passed at -O0 and -O1, but
+   `E0901: borrow solver work limit` at -O2 and -O3 in `project_graph`, and every alternative
+   receiver shape measured in §4.0's last four rows. It was **reverted** rather than ship a loader
+   that is green on two tiers instead of four; `project_loader.gld` is byte-identical to main again.
+   Still open in step 2: the migration itself in caller-owned-array form, the graph-level half of
+   T-B3, and the `#267` byte-identity re-run after them.
 3. **Worklist** (§4.1); cursor leaves `word 6`, `word 7` removed from the record ⇒
    record table becomes immutable-after-publish. Fixes §0d. T-W1…T-W7, T-R1, R-B2.
 4. **Map** (§4.3) inside `project_source_map.gld` / `project_map_artifact.gld`; kills the
@@ -588,6 +830,22 @@ Extend `tests/project_driver_runtime_tests.rs` (13 tests at head) with at least:
 
 Steps 2 and 3 each land alone so a reviewer sees one representation change at a time, and so
 the `#267` byte-identity gate keeps its authority at every step.
+
+### 8.8 Step-2 follow-ups for B0 (measured, not stylistic)
+
+1. **`borrow solver work limit` is reachable from ordinary driver code.** A single function with two
+   linear owners and nine owner round-trips compiles at -O0/-O1 and fails at -O2/-O3. Every §4
+   container will hit this in a traversal, so either the limit rises or the containers must ship the
+   view forms as primary — which in turn needs (2).
+2. **Loan provenance is inconsistent.** A `buf_slice` view of an owner produced by `r2_alloc_words`
+   can be passed to a function; the same view of an owner produced by `project_bits_init` (which
+   calls `r2_init_storage`, which calls the same allocator) cannot. That makes "the owner came from a
+   container" a semantic difference in the verifier, which no amount of driver-side restructuring
+   should have to respect.
+3. **Match arms merge linear state.** Consuming an owner in one arm and rebinding it in the sibling
+   arm is sound control flow (the arms are exclusive and both diverge or continue), yet it reports
+   `E0201`. This is what forced the single-exit rewrite and is the reason `defer` cannot retire
+   container owners.
 
 ## 8. Open questions for D-R2 / review
 
@@ -614,3 +872,16 @@ the `#267` byte-identity gate keeps its authority at every step.
    chunk, C2 re-measures. Nothing here changes them; noting the seam.
 7. **B0 handoff.** §3.3 asks A1 to confirm that `project_bits` is the migration target for
    `src/sir_lifetime.rs`'s 128-bit sets, so exit 3 is closed once, in one place.
+8. **Two verifier/codegen items found by §7 step 1**, both blocked upstream rather than in the
+   driver, so they are handed to B0 instead of being designed around permanently:
+   * *Scan-free errno decode is rejected.* Replacing `for errno in 1..4096` with a bounded range
+     test that returns the value fails `-O3` verification with `E0901: resource lifetime`
+     (`project_heap_attempt`, `project_publish_attempt`, `project_driver_snapshot_io`). The
+     scalar-observer-loan rule means the four reification scans survive in one owner. If B0 can
+     prove a range check reifies as well as a scan, §5 R-B4 upgrades to its original form and the
+     scans delete in one place.
+   * *`-O3` codegen defect.* A loop whose body makes two calls into functions that each contain a
+     two-sided errno scan aborts with `E0901: invalid SIR … scalar ABI class mismatch: Int vs
+     Bool`. Same shape in a `test` block or with a single call per iteration compiles. The
+     differential tests in `project_budget.gld` are written around it (one call per iteration,
+     comparison hoisted into an `*_agrees` helper), which is a workaround, not a fix.

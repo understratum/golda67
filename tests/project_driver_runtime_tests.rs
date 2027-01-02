@@ -308,6 +308,181 @@ return 0}
         for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("signal{i}"));exe(bytes,&tool);let p=paths(&t,&format!("signal{i}"));let r=crate::spawn::output_command(crate::spawn::executable_command(std::path::Path::new(&(&tool))).current_dir(&t.0).arg("run-ready").arg(&entry).arg(&input).args(&p), std::path::Path::new(&(&tool)));assert_eq!(r.status.code(),Some(132));assert!(r.stdout.is_empty());let s=String::from_utf8(r.stderr).unwrap();assert!(s.starts_with("driver status 0 phase 9 completed 31 cleanup 0 diagnostic 0 wait "));let raw:i32=s.split_whitespace().last().unwrap().parse().unwrap();assert_eq!(raw&127,4);}
     }
 
+    // R-B3 (docs §6.5): the budget ceiling set must live in exactly one place, and the
+    // three paths that consume it must reach the same boundary decisions. Textual census
+    // first (cheap, grep-proof), then two compiled probes so the agreement is measured
+    // through the publication/heap chain and the driver/snapshot chain independently.
+    #[test]
+    fn budget_limits_are_declared_once_and_agree_across_paths() {
+        const LIMITS: [i64; 4] = [4096, 1048576, 16777216, 65536];
+        const INITIAL: [i64; 4] = [64, 65536, 262144, 4096];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("selfhost/driver");
+        let mut carriers = Vec::new();
+        let mut scanners = Vec::new();
+        let mut quadruples = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("gld") { continue; }
+            let text = fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if text.contains("1048576") || text.contains("16777216") { carriers.push(name.clone()); }
+            if text.contains("1..4096") || text.contains("1..PROJECT_BUDGET_ERRNO_MAX") { scanners.push(name.clone()); }
+            if text.replace(' ', "").contains("4096,1048576,16777216,65536") { quadruples.push(name); }
+        }
+        assert_eq!(carriers, vec!["project_budget.gld".to_string()], "ceiling set escaped the Budget owner");
+        assert_eq!(scanners, vec!["project_budget.gld".to_string()], "errno scan survived outside the Budget owner");
+        // The owner may restate the set in its own fixtures; no consumer may.
+        quadruples.retain(|f| f != "project_budget.gld");
+        assert!(quadruples.is_empty(), "the four-lane literal was re-inlined into {quadruples:?}");
+        // Census: no consumer keeps its own ceiling comparison any more.
+        for file in ["project_heap.gld", "project_publication.gld", "project_driver_snapshot.gld"] {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!text.contains("> 4096") && !text.contains("<= 4096"), "{file} still compares against a limit");
+        }
+        let publication = source("selfhost/driver/project_publication.gld", r#"
+fn main()->int{
+let mut limits:[int;4]=[0;4]
+let mut initial:[int;4]=[0;4]
+assert(project_budget_fill_limits(&mut limits)==0)
+assert(project_budget_fill_initial(&mut initial)==0)
+for lane in 0..4{println(limits[lane])}
+for lane in 0..4{println(initial[lane])}
+println(if project_budget_within_limits(&limits){1}else{0})
+println(if project_budget_policy(&initial,&limits){1}else{0})
+let mut bad:[int;4]=[0;4]
+for lane in 0..4{
+for lane2 in 0..4{bad[lane2]=limits[lane2]}
+bad[lane]=limits[lane]+1
+println(if project_budget_policy(&bad,&bad){1}else{0})
+println(if project_budget_lane_ok(lane,limits[lane]){1}else{0})
+println(if project_budget_lane_ok(lane,bad[lane]){1}else{0})
+}
+println(if project_heap_attempt("",-1,0,1,1,1)==-22{1}else{0})
+println(if project_heap_attempt("",-1,4097,1,1,1)==-22{1}else{0})
+println(if project_publish_attempt("","","",1,1,16777217,1).status==-22{1}else{0})
+println(if project_publish_attempt("","","",1,1048577,1,1).status==-22{1}else{0})
+return 0}
+"#);
+        let driver = source("selfhost/driver/project_driver_snapshot.gld", r#"
+fn main()->int{
+let mut limits:[int;4]=[0;4]
+let mut initial:[int;4]=[0;4]
+assert(project_budget_fill_limits(&mut limits)==0)
+assert(project_budget_fill_initial(&mut initial)==0)
+for lane in 0..4{println(limits[lane])}
+for lane in 0..4{println(initial[lane])}
+println(if project_driver_policy(&initial,&limits){1}else{0})
+let mut bad:[int;4]=[0;4]
+for lane in 0..4{
+for lane2 in 0..4{bad[lane2]=limits[lane2]}
+bad[lane]=limits[lane]+1
+println(if project_driver_policy(&bad,&bad){1}else{0})
+println(if project_driver_policy(&initial,&bad){1}else{0})
+}
+println(if project_driver_retry(0-7,&initial,&limits){1}else{0})
+println(if project_driver_retry(0-61,&initial,&limits){1}else{0})
+println(if project_driver_retry(0-75,&initial,&limits){1}else{0})
+return 0}
+"#);
+        for (name, body) in [("paths.gld", publication), ("driver_paths.gld", driver)] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let t = Temp::new();
+                let p = t.0.join(name);
+                fs::write(&p, body.clone()).unwrap();
+                let a = golda::compile_file_with_options(&p, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None);
+                let a = a.unwrap_or_else(|e| panic!("{name} {tier:?}: {e}"));
+                let exe_path = t.0.join("probe");
+                exe(&a.bytes, &exe_path);
+                let r = run(&mut Command::new(&exe_path));
+                ok(&r);
+                let got: Vec<i64> = String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+                // Expected stream, per probe: the ceiling set and the initial set come
+                // from the Budget owner, then each path's own boundary verdicts.
+                let mut expect: Vec<i64> = LIMITS.iter().copied().chain(INITIAL.iter().copied()).collect();
+                if name == "paths.gld" {
+                    expect.extend([1, 1]);                        // within_limits, policy at the exact ceiling
+                    for _ in 0..4 { expect.extend([0, 1, 0]); }   // ceiling+1 refused, lane at ceiling accepted
+                    expect.extend([1, 1, 1, 1]);                  // heap and publication attempts refuse early
+                } else {
+                    expect.push(1);                               // driver policy at the exact ceiling
+                    for _ in 0..4 { expect.extend([0, 0]); }      // ceiling+1 refused as limits or as caps
+                    expect.extend([1, 0, 0]);                     // -7 retryable, -61 and -75 terminal
+                }
+                assert_eq!(got, expect, "{name} at {tier:?} disagrees with the Budget owner");
+            }
+        }
+    }
+
+    // R-B4 (docs §6.5): the reified wait-status decode answers for every pinned code.
+    // The oracle below is written independently of the Golda side: it restates what the
+    // original four inline `for errno in 1..4096` scans produced, so the collapse from
+    // four copies to one owner is checked against the old contract, not against itself.
+    #[test]
+    fn wait_status_decode_answers_match_the_pinned_errno_table() {
+        const CODES: [i64; 21] = [0, 7, -7, 27, -27, 36, -36, 61, -61, 75, -75, 17, -17, 12, -12, 4095, -4095, 4096, -4096, 999999, -999999];
+        let in_window = |c: i64| c != 0 && c.abs() < 4096;
+        let status = |c: i64| if c == 0 { 0 } else if in_window(c) { c } else { -5 };
+        let negative = |c: i64| if c == 0 { 0 } else if c < 0 && c > -4096 { c } else { -5 };
+        let cleanup = |c: i64| if c < 0 && c > -4096 { c } else { 0 };
+        let report = |c: i64| if in_window(c) { c } else { 0 };
+        let retryable = |c: i64| if matches!(c, -7 | -27 | -36) { 1 } else { 0 };
+        let mut body = String::from("fn probe(code:int)->int{\nprintln(project_budget_status(code))\nprintln(project_budget_negative_status(code))\nprintln(project_budget_cleanup(code))\nprintln(project_budget_report(code))\nlet mut capacity:[int;4]=[64,65536,262144,4096]\nlet mut limits:[int;4]=[0;4]\nassert(project_budget_fill_limits(&mut limits)==0)\nprintln(if project_budget_growth(code,&capacity,&limits)!=0{1}else{0})\nreturn 0}\nfn main()->int{\n");
+        for code in CODES { body.push_str(&format!("probe({})\n", if code < 0 { format!("0 - {}", -code) } else { code.to_string() })); }
+        body.push_str("return 0}\n");
+        let t = Temp::new();
+        let p = t.0.join("decode.gld");
+        fs::write(&p, source("selfhost/driver/project_budget.gld", &body)).unwrap();
+        for tier in [OptTier::O0, OptTier::O3] {
+            let a = golda::compile_file_with_options(&p, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None).unwrap_or_else(|e| panic!("decode probe {tier:?}: {e}"));
+            let exe_path = t.0.join(format!("decode_{tier:?}"));
+            exe(&a.bytes, &exe_path);
+            let r = run(&mut Command::new(&exe_path));
+            ok(&r);
+            let got: Vec<i64> = String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+            let expect: Vec<i64> = CODES.iter().flat_map(|&c| [status(c), negative(c), cleanup(c), report(c), retryable(c)]).collect();
+            assert_eq!(got.len(), expect.len(), "{tier:?}: probe printed {} values, expected {}", got.len(), expect.len());
+            for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
+                assert_eq!(g, e, "{tier:?}: pinned code {} field {} (code index {})", CODES[i / 5], i % 5, i / 5);
+            }
+            // -61 and -75 are terminal on every shape: no capacity growth can answer them.
+            for code in [-61, -75, -12, -17, -22] {
+                let index = CODES.iter().position(|&c| c == code);
+                if let Some(i) = index { assert_eq!(got[i * 5 + 4], 0, "{code} must not be retryable"); }
+            }
+        }
+    }
+
+    // §6.5 R-B1. Colour is word 7 of an 8-word record, so nodes 32, 63 and 64 sit exactly where a
+    // colour write could land in a neighbour's `device` field (§0c), and 64/65 are where the first
+    // bitmap word boundary will fall once colour leaves the record (§1.1). Agreement is asserted as
+    // byte identity: every module carries unique content, so one aliased byte anywhere in the bundle
+    // or the map changes a compared byte. Must be diagnosed, never corrupt.
+    #[test]
+    fn colour_and_node_capacity_agree_at_the_record_boundaries() {
+        for count in [33usize, 64, 65] {
+            let t=Temp::new();let entry=t.0.join("entry.gld");let mut root=String::new();let mut expected=Vec::new();let mut originals=Vec::new();
+            for i in 0..count {let p=t.0.join(format!("leaf{i}.gld"));let s=format!("// {} module{i}\n", "x".repeat(37));fs::write(&p,&s).unwrap();root+=&format!("import \"leaf{i}.gld\"\n");expected.extend(s.as_bytes());expected.push(10);originals.push((p,s));}
+            root+="// root\n";expected.extend("\n\n".repeat(count).as_bytes());expected.extend(b"// root\n\n");fs::write(&entry,&root).unwrap();
+            for (i,bytes) in tools().iter().enumerate() {
+                let tool=t.0.join(format!("driver{i}"));exe(bytes,&tool);let p=paths(&t,&format!("r1-{count}-{i}"));
+                let r=snapshot(&tool,&entry,&p);
+                status(&r,0,"driver status 0 phase 9 completed 3 cleanup 0 diagnostic 0 wait -1\n");
+                assert_eq!(fs::read(&p[1]).unwrap(),expected,"{count} nodes, artifact {i}: bundle bytes");
+                let (size,records)=read_map(&p[3]);
+                assert_eq!(size,expected.len());
+                assert_eq!(records.len(),count+1,"{count} nodes: map must carry every node once");
+                for (j,(id,path,src)) in records[..count].iter().enumerate() {
+                    assert_eq!(*id,j+1,"{count} nodes: id order at slot {j}");
+                    assert_eq!(path,originals[j].0.as_os_str().as_encoded_bytes());
+                    assert_eq!(src,originals[j].1.as_bytes(),"{count} nodes: source of node {} corrupted",j+1);
+                }
+                assert_eq!(records[count],(0,entry.as_os_str().as_encoded_bytes().to_vec(),root.as_bytes().to_vec()));
+                assert!(!p[0].exists()&&!p[2].exists());
+            }
+        }
+    }
+
 }
 
 #[path = "support/spawn.rs"]

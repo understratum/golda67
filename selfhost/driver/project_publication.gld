@@ -1,3 +1,4 @@
+import "project_budget.gld"
 import "project_heap.gld"
 import "../../runtime/host/linux_publication.gld"
 
@@ -13,10 +14,10 @@ fn project_publish_emit(stage: str, destination: str, paths: &[u8], sources: &[u
 // Same bounded allocation/reload policy as the stdout driver. Status sign is
 // internal: negative graph error may retry; positive publication error never does.
 fn project_publish_attempt(entry: str, stage: str, destination: str, node_capacity: int, path_capacity: int, source_capacity: int, scratch_capacity: int) -> HostPublication {
-    if node_capacity < 1 or node_capacity > 4096 { return HostPublication::{status: -22, cleanup: 0} }
-    if path_capacity < 1 or path_capacity > 1048576 { return HostPublication::{status: -22, cleanup: 0} }
-    if source_capacity < 1 or source_capacity > 16777216 { return HostPublication::{status: -22, cleanup: 0} }
-    if scratch_capacity < 1 or scratch_capacity > 65536 { return HostPublication::{status: -22, cleanup: 0} }
+    if not project_budget_lane_ok(PROJECT_LANE_NODES, node_capacity) { return HostPublication::{status: -22, cleanup: 0} }
+    if not project_budget_lane_ok(PROJECT_LANE_PATHS, path_capacity) { return HostPublication::{status: -22, cleanup: 0} }
+    if not project_budget_lane_ok(PROJECT_LANE_SOURCES, source_capacity) { return HostPublication::{status: -22, cleanup: 0} }
+    if not project_budget_lane_ok(PROJECT_LANE_SCRATCH, scratch_capacity) { return HostPublication::{status: -22, cleanup: 0} }
     // buf_slice reserves one word per lane even for u8 views. These byte
     // capacities therefore cost eight times their logical size, by B0 contract.
     let mut allocation_status: [int; 1] = [0]
@@ -85,14 +86,8 @@ fn project_publish_attempt(entry: str, stage: str, destination: str, node_capaci
     // B0 conservatively attaches observer loans to scalar Result payloads.
     // Reify the finite Linux errno domain as fresh integer constants before
     // retiring owners. Never return or retain the borrowed payload itself.
-    let mut status = -5
-    let mut cleanup_status = 0
-    if code == 0 { status = 0 }
-    for errno in 1..4096 {
-        if cleanup == 0 - errno { cleanup_status = 0 - errno }
-        if code == errno { status = errno }
-        if code == 0 - errno { status = 0 - errno }
-    }
+    let status = project_budget_status(code)
+    let cleanup_status = project_budget_cleanup(cleanup)
     free_buf(scratch_owner)
     free_buf(order_owner)
     free_buf(stack_owner)
@@ -103,28 +98,16 @@ fn project_publish_attempt(entry: str, stage: str, destination: str, node_capaci
 }
 
 fn project_publish_bundle(entry: str, stage: str, destination: str, initial: &[int], limits: &[int]) -> HostPublication {
-    if len(initial) != 4 or len(limits) != 4 { return HostPublication::{status: -22, cleanup: 0} }
-    for i in 0..4 {
-        if initial[i] < 1 or initial[i] > limits[i] { return HostPublication::{status: -22, cleanup: 0} }
-    }
-    if limits[0] > 4096 or limits[1] > 1048576 or limits[2] > 16777216 or limits[3] > 65536 { return HostPublication::{status: -22, cleanup: 0} }
-    let mut nodes = initial[0]
-    let mut paths = initial[1]
-    let mut sources = initial[2]
-    let mut scratch = initial[3]
+    if not project_budget_policy(initial, limits) { return HostPublication::{status: -22, cleanup: 0} }
+    let mut capacity: [int; 4] = [0; 4]
+    for lane in 0..4 { capacity[lane] = initial[lane] }
     while true {
-        let attempt = project_publish_attempt(entry, stage, destination, nodes, paths, sources, scratch)
+        let attempt = project_publish_attempt(entry, stage, destination, capacity[0], capacity[1], capacity[2], capacity[3])
         if attempt.status == 0 { return attempt }
         if attempt.status > 0 { return HostPublication::{status: 0 - attempt.status, cleanup: attempt.cleanup} }
-        if attempt.status == -7 and nodes < limits[0] {
-            nodes = min(nodes * 2, limits[0])
-        } else if attempt.status == -27 and sources < limits[2] {
-            sources = min(sources * 2, limits[2])
-        } else if attempt.status == -36 and (paths < limits[1] or scratch < limits[3]) {
-            // The bounded graph uses -36 for both path cache and scratch.
-            paths = min(paths * 2, limits[1])
-            scratch = min(scratch * 2, limits[3])
-        } else { return attempt }
+        let growth = project_budget_growth(attempt.status, &capacity, limits)
+        if growth == PROJECT_GROW_NONE { return attempt }
+        project_budget_apply(growth, &mut capacity, limits)
     }
     return HostPublication::{status: -5, cleanup: 0}
 }

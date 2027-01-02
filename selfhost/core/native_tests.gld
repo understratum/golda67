@@ -267,6 +267,134 @@ fn property_builder() -> int {
     return 0
 }
 
+fn reserve_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_builder_init(710, black_box(1), &mut state)
+    storage = r2_builder_push(storage, &mut state, 65)
+    let old = r2_builder_handle(&state, 0)
+    storage = r2_builder_reserve(storage, &mut state, black_box(100))
+    assert(state[5] == R2_OK and r2_builder_capacity(&state) >= 100)
+    assert(r2_builder_len(&state) == 1)
+    storage = r2_builder_unpack(storage, &mut state, old)
+    assert(state[5] == R2_ERR_STALE)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+
+    // A no-op reserve does not invalidate a current handle.
+    let revision = state[3]
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_reserve(storage, &mut state, black_box(1))
+    assert(state[3] == revision and state[5] == R2_OK)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+
+    // A failed reserve preserves capacity, revision, contents, and the owner.
+    let capacity = state[1]
+    let revision = state[3]
+    storage = r2_builder_reserve(storage, &mut state, black_box(576460752303423488))
+    assert(state[5] < 0 and state[1] == capacity and state[3] == revision)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+    storage = r2_builder_reserve(storage, &mut state, black_box(9223372036854775807))
+    assert(state[5] == R2_ERR_OVERFLOW and state[1] == capacity and state[3] == revision)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+
+    // Revision overflow is transactional too: the owner and live metadata stay
+    // intact, and a freshly minted handle can still read the contents.
+    state[3] = 9223372036854775807
+    let overflow_capacity = state[1]
+    let overflow_required = overflow_capacity + 1
+    storage = r2_builder_reserve(storage, &mut state, overflow_required)
+    assert(state[5] == R2_ERR_OVERFLOW)
+    assert(r2_builder_len(&state) == 1)
+    assert(state[1] == overflow_capacity and state[3] == 9223372036854775807)
+    assert(state[6] == R2_LIFE_LIVE)
+    let current = r2_builder_handle(&state, 0)
+    storage = r2_builder_unpack(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 65)
+    assert(r2_builder_free(storage, &mut state) == 0)
+    return 0
+}
+
+fn vec_reserve_semantics() -> int {
+    let mut state: [int; 8] = [0; 8]
+    let mut storage = r2_vec_init(711, black_box(1), &mut state)
+    storage = r2_vec_push(storage, &mut state, 42)
+    storage = r2_vec_push(storage, &mut state, 43)
+    assert(state[5] == R2_OK and r2_vec_len(&state) == 2)
+
+    // required is total capacity; a request below the logical length is invalid.
+    let length = state[0]
+    let capacity = state[1]
+    let revision = state[3]
+    storage = r2_vec_reserve(storage, &mut state, black_box(1))
+    assert(state[5] == R2_ERR_BOUNDS)
+    assert(state[0] == length and state[1] == capacity and state[3] == revision)
+
+    // Successful growth advances the revision exactly once and retires old handles.
+    let old = r2_vec_handle(&state, 0)
+    let old_revision = state[3]
+    storage = r2_vec_reserve(storage, &mut state, black_box(100))
+    assert(state[5] == R2_OK and r2_vec_capacity(&state) >= 100)
+    assert(state[3] == old_revision + 1 and r2_vec_len(&state) == 2)
+    storage = r2_vec_get(storage, &mut state, old)
+    assert(state[5] == R2_ERR_STALE)
+    let current = r2_vec_handle(&state, 0)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 42)
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 43)
+
+    // A no-op reserve preserves the revision and the current handle.
+    let revision = state[3]
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_reserve(storage, &mut state, black_box(2))
+    assert(state[3] == revision and state[5] == R2_OK)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 43)
+
+    // Allocation refusal preserves the owner, metadata, lifecycle, and contents.
+    let length = state[0]
+    let capacity = state[1]
+    let revision = state[3]
+    storage = r2_vec_reserve(storage, &mut state, black_box(576460752303423488))
+    assert(state[5] < 0)
+    assert(state[0] == length and state[1] == capacity and state[3] == revision)
+    assert(state[6] == R2_LIFE_LIVE and buf_len(storage) == capacity)
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 43)
+
+    // An overflowing required capacity is also non-destructive.
+    storage = r2_vec_reserve(storage, &mut state, black_box(9223372036854775807))
+    assert(state[5] == R2_ERR_OVERFLOW)
+    assert(state[0] == length and state[1] == capacity and state[3] == revision)
+    assert(state[6] == R2_LIFE_LIVE and buf_len(storage) == capacity)
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 43)
+
+    // Revision overflow is transactional and does not retire LIVE metadata.
+    state[3] = 9223372036854775807
+    let overflow_capacity = state[1]
+    let overflow_required = overflow_capacity + 1
+    storage = r2_vec_reserve(storage, &mut state, overflow_required)
+    assert(state[5] == R2_ERR_OVERFLOW)
+    assert(state[0] == length and state[1] == overflow_capacity)
+    assert(state[3] == 9223372036854775807 and state[6] == R2_LIFE_LIVE)
+    assert(buf_len(storage) == overflow_capacity)
+    let current = r2_vec_handle(&state, 1)
+    storage = r2_vec_get(storage, &mut state, current)
+    assert(state[5] == R2_OK and state[4] == 43)
+    assert(r2_vec_free(storage, &mut state) == 0)
+    return 0
+}
+
 fn large_vector() -> int {
     let mut state: [int; 8] = [0; 8]
     let mut storage = r2_vec_init(500, black_box(1), &mut state)
@@ -321,6 +449,12 @@ test "R2 Vec growth invalidation reuse and negative handles" {
 test "R2 packed byte builder growth invalidation and reuse" {
     assert(builder_semantics() == 0)
 }
+test "R2 byte builder transactional reserve" {
+    assert(reserve_semantics() == 0)
+}
+test "R2 Vec transactional reserve" {
+    assert(vec_reserve_semantics() == 0)
+}
 test "R2 typed arena alignment exhaustion and invalidation" {
     assert(arena_semantics() == 0)
 }
@@ -340,6 +474,8 @@ fn main() -> int {
     assert(arithmetic_edges() == 0)
     assert(vector_semantics() == 0)
     assert(builder_semantics() == 0)
+    assert(reserve_semantics() == 0)
+    assert(vec_reserve_semantics() == 0)
     assert(arena_semantics() == 0)
     assert(allocation_failures() == 0)
     assert(negative_handles() == 0)

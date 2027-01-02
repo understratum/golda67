@@ -1,20 +1,14 @@
-// TODO merge: after Agent 6's Vec/builder/arenas foundation lands, merge this
-// transitional interner with that storage API. This file deliberately has no Vec
-// dependency and keeps all interned bytes in the first caller-owned byte slice.
-//
-// Error codes: -18 foreign owner, -116 stale revision, -22 invalid state/handle/
-// bounds, -12 storage or metadata capacity exhausted, -75 checked overflow.
-// A new entry bumps revision; deduplication does not. A root handle (index -1)
-// is write authority only and must be refreshed after each new entry.
-//
-// StringView contains a borrowed raw slice, not a scope capability. The current
-// Golda lifetime checker does not reject a copied raw slice after a later mutable
-// call (see receipt.json). Handle-mediated accesses are checked fail-closed; raw
-// slice borrowers must reacquire through resolve/resolve_id after mutation.
+import "byte_builder.gld"
 
-// Transitional A3 string interner. All byte storage is in the first slice.
-// state = [owner, revision, used, count, offset, length, ...].
-// Entries are packed in insertion order; no Vec or hidden allocator is used.
+// A3 string interner backed by one packed R2 byte builder. Each record is:
+//   eight little-endian length bytes, followed by exactly length payload bytes.
+// The builder owns all bytes; the caller owns only the 16-word metadata state.
+// StringView is a copyable descriptor, never a borrowed slice. Read it with
+// view_byte, which revalidates the complete record table and current handle.
+const INTERN_STATE_WORDS: int = 16
+const INTERN_BUILDER_STATE: int = 8
+const INTERN_HEADER_BYTES: int = 8
+const INTERN_MAX: int = 9223372036854775807
 
 struct Id {
     owner_id: int,
@@ -28,33 +22,86 @@ struct StringHandle {
 }
 
 struct StringView {
-    data: &[u8],
+    owner_id: int,
+    revision: int,
+    index: int,
+    offset: int,
+    length: int,
 }
 
-fn valid_meta(state: &[int]) -> bool {
-    if len(state) < 4 { return false }
-    if state[0] <= 0 or state[1] < 0 or state[2] < 0 { return false }
-    if state[3] < 0 { return false }
-    if state[3] > (len(state) - 4) / 2 { return false }
-    let mut expected = 0
-    for i in 0..state[3] {
-        let at = 4 + i * 2
-        let offset = state[at]
-        let length = state[at + 1]
-        if offset != expected or length < 0 { return false }
-        if expected > state[2] or length > state[2] - expected { return false }
-        expected = expected + length
+struct InitResult {
+    storage: OwnedBuf,
+    error: int,
+}
+
+struct InternResult {
+    storage: OwnedBuf,
+    id: Id,
+    error: int,
+}
+
+struct ScanResult {
+    storage: OwnedBuf,
+    value: int,
+    offset: int,
+    length: int,
+    error: int,
+}
+
+struct ResolveResult {
+    storage: OwnedBuf,
+    view: StringView,
+    error: int,
+}
+
+struct ByteResult {
+    storage: OwnedBuf,
+    value: int,
+    error: int,
+}
+
+fn fallback_id() -> Id { return Id::{owner_id: -1, index: -1} }
+fn fallback_handle() -> StringHandle {
+    return StringHandle::{owner_id: -1, revision: -1, index: -1}
+}
+fn fallback_view() -> StringView {
+    return StringView::{owner_id: -1, revision: -1, index: -1, offset: -1, length: -1}
+}
+fn set_error(state: &mut [int], error: int) {
+    if len(state) >= 8 {
+        state[4] = -1
+        state[5] = -1
+        state[6] = error
     }
-    return expected == state[2]
+}
+fn map_error(error: int) -> int {
+    if error == 0 { return 0 }
+    if error == R2_ERR_STALE { return -116 }
+    if error == R2_ERR_BOUNDS { return -22 }
+    if error == R2_ERR_NOMEM { return -12 }
+    if error == R2_ERR_OVERFLOW { return -75 }
+    return error
 }
 
-fn valid_storage(storage_len: int, state: &[int]) -> bool {
-    if not valid_meta(state) { return false }
-    return state[2] <= storage_len
+// Metadata: [owner, revision, used_bytes, count, last_offset, last_length,
+// last_error, lifecycle]. The builder occupies the following eight words.
+fn valid_meta(state: &[int]) -> bool {
+    if len(state) < INTERN_STATE_WORDS { return false }
+    if state[0] <= 0 or state[1] < 0 or state[2] < 0 or state[3] < 0 { return false }
+    if state[7] != R2_LIFE_LIVE { return false }
+    if state[10] != state[0] or state[15] != 8 { return false }
+    if not r2_live(state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS)) { return false }
+    if state[8] != state[2] or state[2] > state[9] { return false }
+    // Every record has an eight-byte header, so this also bounds scan work.
+    if state[3] > state[2] / INTERN_HEADER_BYTES { return false }
+    return true
 }
 
-// Check owner, revision, and (except for a root write authority) index before
-// any storage access. A root handle has index -1 and authorizes only intern.
+fn valid_storage(storage_words: int, state: &[int]) -> bool {
+    if len(state) < INTERN_STATE_WORDS or not valid_meta(state) { return false }
+    return r2_builder_storage_valid(storage_words, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+}
+
 fn check_handle(state: &[int], handle: StringHandle, root: bool) -> int {
     if not valid_meta(state) { return -22 }
     if handle.owner_id != state[0] { return -18 }
@@ -69,15 +116,6 @@ fn root_handle(state: &[int]) -> Result[StringHandle, int] {
     return Ok(StringHandle::{owner_id: state[0], revision: state[1], index: -1})
 }
 
-fn init(state: &mut [int], owner: int) -> int {
-    if len(state) < 4 or owner <= 0 { return -22 }
-    state[0] = owner
-    state[1] = 0
-    state[2] = 0
-    state[3] = 0
-    return 0
-}
-
 fn handle_for_id(state: &[int], id: Id) -> Result[StringHandle, int] {
     if not valid_meta(state) { return Err(-22) }
     if id.owner_id != state[0] { return Err(-18) }
@@ -85,319 +123,530 @@ fn handle_for_id(state: &[int], id: Id) -> Result[StringHandle, int] {
     return Ok(StringHandle::{owner_id: id.owner_id, revision: state[1], index: id.index})
 }
 
-fn find(
-    storage: &[u8],
-    state: &[int],
-    bytes: &[u8],
-) -> Result[int, int] {
-    if not valid_storage(len(storage), state) { return Err(-22) }
-    for i in 0..state[3] {
-        let at = 4 + i * 2
-        let offset = state[at]
-        let length = state[at + 1]
-        if length == len(bytes) {
-            let mut same = true
-            for j in 0..length {
-                if storage[offset + j] != bytes[j] {
-                    same = false
-                    break
+// Initialize the single foundation owner. The returned owner is always the one
+// to use, including on error; free_interner can consume it during cleanup.
+fn init_with_capacity(state: &mut [int], owner: int, byte_capacity: int) -> InitResult {
+    if len(state) < INTERN_STATE_WORDS or owner <= 0 or byte_capacity < 0 {
+        return InitResult::{storage: empty_buf(), error: -22}
+    }
+    if state[7] == R2_LIFE_LIVE or state[14] == R2_LIFE_LIVE {
+        return InitResult::{storage: empty_buf(), error: -22}
+    }
+    let next_revision = if state[7] == R2_LIFE_EMPTY { 0 } else { r2_checked_add(state[1], 1) }
+    if next_revision < 0 {
+        return InitResult::{storage: empty_buf(), error: -75}
+    }
+    let storage = r2_builder_init(owner, byte_capacity, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+    let error = map_error(state[13])
+    state[0] = if error == 0 { owner } else { -1 }
+    state[1] = next_revision
+    state[2] = 0
+    state[3] = 0
+    state[4] = -1
+    state[5] = 0
+    state[6] = error
+    state[7] = if error == 0 { R2_LIFE_LIVE } else { R2_LIFE_FREED }
+    return InitResult::{storage: storage, error: error}
+}
+
+fn init(state: &mut [int], owner: int) -> InitResult {
+    return init_with_capacity(state, owner, 1)
+}
+
+fn free_interner(storage: OwnedBuf, state: &mut [int]) -> int {
+    if len(state) < INTERN_STATE_WORDS {
+        free_buf(storage)
+        return -22
+    }
+    let status = r2_builder_free(storage, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS))
+    state[0] = -1
+    state[2] = 0
+    state[3] = 0
+    state[4] = -1
+    state[5] = -1
+    state[6] = 0
+    state[7] = R2_LIFE_FREED
+    return status
+}
+
+// Read one byte through the current builder handle. scratch[0] is the byte and
+// scratch[1] is the mapped error; the owner is returned directly for chaining.
+fn read_byte(storage: OwnedBuf, state: &mut [int], at: int, scratch: &mut [int]) -> OwnedBuf {
+    if len(scratch) < 2 { return storage }
+    scratch[0] = -1
+    scratch[1] = 0
+    if len(state) < INTERN_STATE_WORDS or at < 0 or at >= state[2] {
+        scratch[1] = -22
+        return storage
+    }
+    let mut owner = storage
+    let handle = r2_builder_handle(state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), at)
+    owner = r2_builder_unpack(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), handle)
+    if state[13] != 0 {
+        scratch[1] = map_error(state[13])
+    } else {
+        scratch[0] = state[12]
+    }
+    return owner
+}
+
+// Decode an eight-byte little-endian record length. The high byte is restricted
+// to 0x7f and every addition is checked, so malformed metadata cannot wrap int.
+fn read_length(storage: OwnedBuf, state: &mut [int], at: int, scratch: &mut [int]) -> OwnedBuf {
+    if len(scratch) < 2 { return storage }
+    scratch[0] = -1
+    scratch[1] = 0
+    if len(state) < INTERN_STATE_WORDS or at < 0 or state[2] < INTERN_HEADER_BYTES or at > state[2] - INTERN_HEADER_BYTES {
+        scratch[1] = -22
+        return storage
+    }
+    let mut owner = storage
+    let mut byte_scratch: [int; 2] = [0; 2]
+    let mut value = 0
+    let mut error = 0
+    let mut i = 0
+    while i < INTERN_HEADER_BYTES and error == 0 {
+        owner = read_byte(owner, state, at + i, &mut byte_scratch)
+        if byte_scratch[1] != 0 {
+            error = byte_scratch[1]
+        } else {
+            let byte = byte_scratch[0]
+            if i == 7 and byte > 127 {
+                error = -75
+            } else {
+                let part = byte << (i * 8)
+                let next = r2_checked_add(value, part)
+                if next < 0 {
+                    error = -75
+                } else {
+                    value = next
                 }
             }
-            if same { return Ok(i) }
         }
+        i = i + 1
     }
-    return Ok(-1)
+    scratch[0] = value
+    scratch[1] = error
+    return owner
+}
+
+// Scan and validate every record. If compare is true, value is the first
+// byte-identical input index (or -1). If target is nonnegative, offset/length
+// describe that record. The scan always validates the complete table, including
+// records after a match, before exposing a result.
+fn scan(
+    storage: OwnedBuf,
+    state: &mut [int],
+    input: &[u8],
+    target: int,
+    compare: bool,
+) -> ScanResult {
+    if not valid_storage(buf_len(storage), state) {
+        return ScanResult::{storage: storage, value: -1, offset: -1, length: -1, error: -22}
+    }
+    let mut owner = storage
+    let mut length_scratch: [int; 2] = [0; 2]
+    let mut byte_scratch: [int; 2] = [0; 2]
+    let mut record_at = 0
+    let mut found = -1
+    let mut target_offset = -1
+    let mut target_length = -1
+    let mut error = 0
+    let mut i = 0
+    while i < state[3] and error == 0 {
+        owner = read_length(owner, state, record_at, &mut length_scratch)
+        if length_scratch[1] != 0 {
+            error = length_scratch[1]
+        } else {
+            let length = length_scratch[0]
+            let payload_at = r2_checked_add(record_at, INTERN_HEADER_BYTES)
+            let next = r2_checked_add(payload_at, length)
+            if payload_at < 0 or next < 0 {
+                error = -75
+            } else if payload_at > state[2] or length > state[2] - payload_at {
+                error = -22
+            } else {
+                if i == target {
+                    target_offset = payload_at
+                    target_length = length
+                }
+                if compare and length == len(input) and found < 0 {
+                    let mut same = true
+                    let mut j = 0
+                    while j < length and error == 0 and same {
+                        let at = r2_checked_add(payload_at, j)
+                        if at < 0 {
+                            error = -75
+                        } else {
+                            owner = read_byte(owner, state, at, &mut byte_scratch)
+                            if byte_scratch[1] != 0 {
+                                error = byte_scratch[1]
+                            } else if byte_scratch[0] != input[j] {
+                                same = false
+                            }
+                        }
+                        j = j + 1
+                    }
+                    if error == 0 and same { found = i }
+                }
+                record_at = next
+            }
+        }
+        i = i + 1
+    }
+    if error == 0 and (record_at != state[2] or i != state[3]) { error = -22 }
+    if error == 0 and target >= 0 and target_offset < 0 { error = -22 }
+    return ScanResult::{
+        storage: owner,
+        value: found,
+        offset: target_offset,
+        length: target_length,
+        error: error,
+    }
 }
 
 fn resolve(
-    storage: &[u8],
-    state: &[int],
+    storage: OwnedBuf,
+    state: &mut [int],
     handle: StringHandle,
-) -> Result[StringView, int] {
+) -> ResolveResult {
     let checked = check_handle(state, handle, false)
-    if checked != 0 { return Err(checked) }
-    if not valid_storage(len(storage), state) { return Err(-22) }
-    let at = 4 + handle.index * 2
-    let offset = state[at]
-    let length = state[at + 1]
-    if offset > state[2] or length > state[2] - offset { return Err(-22) }
-    if offset > len(storage) or length > len(storage) - offset { return Err(-22) }
-    return Ok(StringView::{data: storage.slice(offset, offset + length)})
+    if checked != 0 {
+        set_error(state, checked)
+        return ResolveResult::{storage: storage, view: fallback_view(), error: checked}
+    }
+    let empty_bytes: [u8; 1] = [u8(0)]
+    let empty = (&empty_bytes).slice(0, 0)
+    let scanned = scan(storage, state, empty, handle.index, false)
+    if scanned.error != 0 {
+        set_error(state, scanned.error)
+        return ResolveResult::{storage: scanned.storage, view: fallback_view(), error: scanned.error}
+    }
+    state[4] = scanned.offset
+    state[5] = scanned.length
+    state[6] = 0
+    let view = StringView::{
+        owner_id: state[0],
+        revision: state[1],
+        index: handle.index,
+        offset: scanned.offset,
+        length: scanned.length,
+    }
+    return ResolveResult::{storage: scanned.storage, view: view, error: 0}
 }
 
 fn resolve_id(
-    storage: &[u8],
-    state: &[int],
+    storage: OwnedBuf,
+    state: &mut [int],
     id: Id,
-) -> Result[StringView, int] {
-    match handle_for_id(state, id) {
-        Err(error) => { return Err(error) },
-        Ok(handle) => { return resolve(storage, state, handle) },
+) -> ResolveResult {
+    let handle = handle_for_id(state, id)
+    let error = match handle { Ok(_) => 0, Err(error) => error }
+    if error != 0 {
+        set_error(state, error)
+        return ResolveResult::{storage: storage, view: fallback_view(), error: error}
     }
+    return resolve(storage, state, handle.unwrap_or(fallback_handle()))
 }
 
-// The handle is a write authority. The caller obtains a fresh root with
-// root_handle after every successful new insertion; deduplication does not
-// change the revision. All capacity/overflow checks precede the first write.
-fn intern(
-    storage: &mut [u8],
+// Read one byte through a resolved descriptor. scan rechecks owner,
+// revision, index, offsets, and every record before the actual byte read.
+fn view_byte(
+    storage: OwnedBuf,
     state: &mut [int],
-    bytes: &[u8],
+    view: StringView,
+    index: int,
+) -> ByteResult {
+    if index < 0 or index >= view.length {
+        set_error(state, -22)
+        return ByteResult::{storage: storage, value: -1, error: -22}
+    }
+    let handle = StringHandle::{owner_id: view.owner_id, revision: view.revision, index: view.index}
+    let checked = check_handle(state, handle, false)
+    if checked != 0 {
+        set_error(state, checked)
+        return ByteResult::{storage: storage, value: -1, error: checked}
+    }
+    let empty_bytes: [u8; 1] = [u8(0)]
+    let empty = (&empty_bytes).slice(0, 0)
+    let scanned = scan(storage, state, empty, view.index, false)
+    if scanned.error != 0 {
+        set_error(state, scanned.error)
+        return ByteResult::{storage: scanned.storage, value: -1, error: scanned.error}
+    }
+    if scanned.offset != view.offset or scanned.length != view.length {
+        set_error(state, -22)
+        return ByteResult::{storage: scanned.storage, value: -1, error: -22}
+    }
+    let at = r2_checked_add(view.offset, index)
+    if at < 0 {
+        set_error(state, -75)
+        return ByteResult::{storage: scanned.storage, value: -1, error: -75}
+    }
+    let mut scratch: [int; 2] = [0; 2]
+    let owner = read_byte(scanned.storage, state, at, &mut scratch)
+    return ByteResult::{storage: owner, value: scratch[0], error: scratch[1]}
+}
+
+// Insert through the foundation. A single reserve makes the subsequent header
+// and payload pushes capacity-only, so allocation failure precedes all writes.
+fn intern(
+    storage: OwnedBuf,
+    state: &mut [int],
+    input: &[u8],
     handle: StringHandle,
-) -> Result[Id, int] {
+) -> InternResult {
     let checked = check_handle(state, handle, true)
-    if checked != 0 { return Err(checked) }
-    if not valid_storage(len(storage), state) { return Err(-22) }
-    let found = find(storage, state, bytes)
-    let mut existing = -1
-    match found {
-        Err(error) => { return Err(error) },
-        Ok(index) => { existing = index },
+    if checked != 0 {
+        set_error(state, checked)
+        return InternResult::{storage: storage, id: fallback_id(), error: checked}
     }
-    if existing >= 0 {
-        return Ok(Id::{owner_id: state[0], index: existing})
+    let scanned = scan(storage, state, input, -1, true)
+    if scanned.error != 0 {
+        set_error(state, scanned.error)
+        return InternResult::{storage: scanned.storage, id: fallback_id(), error: scanned.error}
     }
-    if state[3] >= (len(state) - 4) / 2 { return Err(-12) }
-    if state[1] == 9223372036854775807 { return Err(-75) }
-    if len(bytes) > 9223372036854775807 - state[2] { return Err(-75) }
-    let used = state[2]
-    let needed = used + len(bytes)
-    if needed > len(storage) { return Err(-12) }
-    for i in 0..len(bytes) {
-        storage[used + i] = bytes[i]
+    if scanned.value >= 0 {
+        state[6] = 0
+        return InternResult::{
+            storage: scanned.storage,
+            id: Id::{owner_id: state[0], index: scanned.value},
+            error: 0,
+        }
     }
-    let at = 4 + state[3] * 2
-    state[at] = used
-    state[at + 1] = len(bytes)
+    let old_used = state[2]
+    let old_count = state[3]
+    let old_revision = state[1]
+    let next_count = r2_checked_add(old_count, 1)
+    let next_revision = r2_checked_add(old_revision, 1)
+    let after_header = r2_checked_add(old_used, INTERN_HEADER_BYTES)
+    let needed = r2_checked_add(after_header, len(input))
+    if next_count < 0 or next_revision < 0 or after_header < 0 or needed < 0 {
+        set_error(state, -75)
+        return InternResult::{storage: scanned.storage, id: fallback_id(), error: -75}
+    }
+    let mut owner = scanned.storage
+    owner = r2_builder_reserve(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), needed)
+    if state[13] != 0 {
+        let error = map_error(state[13])
+        set_error(state, error)
+        return InternResult::{storage: owner, id: fallback_id(), error: error}
+    }
+    // Reserve makes these pushes capacity-only. Retire on an unexpected
+    // foundation inconsistency rather than publishing partial record metadata.
+    let mut error = 0
+    let mut i = 0
+    while i < INTERN_HEADER_BYTES and error == 0 {
+        let part = (len(input) >> (i * 8)) & 255
+        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), part)
+        if state[13] != 0 { error = map_error(state[13]) }
+        i = i + 1
+    }
+    i = 0
+    while i < len(input) and error == 0 {
+        owner = r2_builder_push(owner, state.slice(INTERN_BUILDER_STATE, INTERN_STATE_WORDS), input[i])
+        if state[13] != 0 { error = map_error(state[13]) }
+        i = i + 1
+    }
+    if error == 0 and state[8] != needed { error = -22 }
+    if error != 0 {
+        state[0] = -1
+        state[7] = R2_LIFE_FREED
+        set_error(state, error)
+        return InternResult::{storage: owner, id: fallback_id(), error: error}
+    }
+    state[1] = next_revision
     state[2] = needed
-    state[3] = state[3] + 1
-    state[1] = state[1] + 1
-    return Ok(Id::{owner_id: state[0], index: state[3] - 1})
+    state[3] = next_count
+    state[4] = after_header
+    state[5] = len(input)
+    state[6] = 0
+    state[7] = R2_LIFE_LIVE
+    return InternResult::{
+        storage: owner,
+        id: Id::{owner_id: state[0], index: old_count},
+        error: 0,
+    }
 }
 
 fn id_eq(a: Id, b: Id) -> bool {
     return a.owner_id == b.owner_id and a.index == b.index
 }
 
-fn fallback_id() -> Id { return Id::{owner_id: -1, index: -1} }
-fn id_error(result: Result[Id, int]) -> int {
-    return match result { Ok(_) => 0, Err(error) => error }
-}
-fn fallback_handle() -> StringHandle {
-    return StringHandle::{owner_id: -1, revision: -1, index: -1}
-}
-
-test "identical strings and empty strings deduplicate byte-for-byte" {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    assert(init(&mut state, 7) == 0)
-    let ab: [u8; 2] = [u8(97), u8(98)]
-    let ac: [u8; 2] = [u8(97), u8(99)]
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &ab, root.unwrap_or(fallback_handle()))
-    assert(a.is_ok())
-    let a_id = a.unwrap_or(fallback_id())
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let a_again = intern((&mut storage).slice(0, 16), &mut state, &ab, root.unwrap_or(fallback_handle()))
-    assert(a_again.is_ok())
-    assert(id_eq(a_id, a_again.unwrap_or(fallback_id())))
-    assert(state[3] == 1)
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let different = intern((&mut storage).slice(0, 16), &mut state, &ac, root.unwrap_or(fallback_handle()))
-    assert(different.is_ok())
-    assert(!id_eq(a_id, different.unwrap_or(fallback_id())))
-    assert(state[3] == 2)
-    let source: [u8; 1] = [u8(0)]
-    let empty = (&source).slice(0, 0)
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let empty_a = intern((&mut storage).slice(0, 16), &mut state, empty, root.unwrap_or(fallback_handle()))
-    assert(empty_a.is_ok())
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let empty_b = intern((&mut storage).slice(0, 16), &mut state, empty, root.unwrap_or(fallback_handle()))
-    assert(empty_b.is_ok())
-    assert(id_eq(empty_a.unwrap_or(fallback_id()), empty_b.unwrap_or(fallback_id())))
-    assert(state[3] == 3)
-    match resolve_id((&storage).slice(0, 16), &state, empty_a.unwrap_or(fallback_id())) {
-        Ok(view) => { assert(len(view.data) == 0) },
-        Err(error) => { assert(false) },
-    }
-}
-
-test "growth beyond the initial slice preserves ids and rejects stale handles" {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    assert(init(&mut state, 7) == 0)
-    let ab: [u8; 2] = [u8(97), u8(98)]
-    let cdef: [u8; 4] = [u8(99), u8(100), u8(101), u8(102)]
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let a = intern((&mut storage).slice(0, 2), &mut state, &ab, root.unwrap_or(fallback_handle()))
-    assert(a.is_ok())
-    let a_id = a.unwrap_or(fallback_id())
-    let old = handle_for_id(&state, a_id)
-    assert(old.is_ok())
-    let old_handle = old.unwrap_or(fallback_handle())
-    let stale_root = root_handle(&state)
-    assert(stale_root.is_ok())
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let b = intern((&mut storage).slice(0, 16), &mut state, &cdef, root.unwrap_or(fallback_handle()))
-    assert(b.is_ok())
-    assert(state[2] == 6 and state[1] == 2)
-    assert(resolve((&storage).slice(0, 16), &state, old_handle).is_err())
-    assert(intern((&mut storage).slice(0, 16), &mut state, &ab, stale_root.unwrap_or(fallback_handle())).is_err())
-    match resolve_id((&storage).slice(0, 16), &state, a_id) {
-        Ok(view) => {
-            assert(len(view.data) == 2 and view.data[0] == 97 and view.data[1] == 98)
-        },
-        Err(error) => { assert(false) },
+test "multi-byte lengths and packed boundaries" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let mut input: [u8; 300] = [u8(0); 300]
+    let mut i = 0
+    while i < 300 {
+        if i >= 0 and i < 300 {
+            input[i] = u8(i & 255)
+        }
+        i = i + 1
     }
     let root = root_handle(&state)
-    assert(root.is_ok())
-    let duplicate = intern((&mut storage).slice(0, 16), &mut state, &ab, root.unwrap_or(fallback_handle()))
-    assert(duplicate.is_ok())
-    assert(id_eq(a_id, duplicate.unwrap_or(fallback_id())))
-    assert(state[1] == 2)
-}
-
-test "foreign owner malformed handles and exhaustion fail closed" {
-    let mut storage: [u8; 3] = [u8(0); 3]
-    let mut state_a: [int; 8] = [0; 8]
-    let mut state_b: [int; 8] = [0; 8]
-    assert(init(&mut state_a, 7) == 0)
-    assert(init(&mut state_b, 8) == 0)
-    let text: [u8; 1] = [u8(65)]
-    let root = root_handle(&state_a)
-    assert(root.is_ok())
-    let a = intern((&mut storage).slice(0, 3), &mut state_a, &text, root.unwrap_or(fallback_handle()))
-    assert(a.is_ok())
-    let id = a.unwrap_or(fallback_id())
-    let h = handle_for_id(&state_a, id)
-    assert(h.is_ok())
-    assert(resolve((&storage).slice(0, 3), &state_b, h.unwrap_or(fallback_handle())).is_err())
-    let forged = StringHandle::{owner_id: 7, revision: 999, index: 0}
-    assert(resolve((&storage).slice(0, 3), &state_a, forged).is_err())
-    let bad = StringHandle::{owner_id: 7, revision: 1, index: 99}
-    assert(resolve((&storage).slice(0, 3), &state_a, bad).is_err())
-    let four: [u8; 4] = [u8(1), u8(2), u8(3), u8(4)]
-    let root = root_handle(&state_a)
-    assert(root.is_ok())
-    assert(intern((&mut storage).slice(0, 3), &mut state_a, &four, root.unwrap_or(fallback_handle())).is_err())
-    assert(state_a[2] == 1 and state_a[3] == 1 and state_a[1] == 1)
-}
-
-
-test "stale and foreign writes do not modify storage or metadata" {
-    let mut storage: [u8; 8] = [u8(0); 8]
-    let mut state_a: [int; 8] = [0; 8]
-    let mut state_b: [int; 8] = [0; 8]
-    assert(init(&mut state_a, 7) == 0)
-    assert(init(&mut state_b, 8) == 0)
-    let ab: [u8; 2] = [u8(97), u8(98)]
-    let cd: [u8; 2] = [u8(99), u8(100)]
-    let root = root_handle(&state_a)
-    assert(root.is_ok())
-    let a = intern((&mut storage).slice(0, 8), &mut state_a, &ab, root.unwrap_or(fallback_handle()))
-    assert(a.is_ok())
-    let id = a.unwrap_or(fallback_id())
-    let old = handle_for_id(&state_a, id)
-    assert(old.is_ok())
-    let old_handle = old.unwrap_or(fallback_handle())
-    let root = root_handle(&state_a)
-    assert(root.is_ok())
-    let b = intern((&mut storage).slice(0, 8), &mut state_a, &cd, root.unwrap_or(fallback_handle()))
-    assert(b.is_ok())
-    let before_revision = state_a[1]
-    let before_used = state_a[2]
-    let before_count = state_a[3]
-    assert(intern((&mut storage).slice(0, 8), &mut state_a, &ab, old_handle).is_err())
-    assert(state_a[1] == before_revision and state_a[2] == before_used and state_a[3] == before_count)
-    let foreign = handle_for_id(&state_b, id)
-    assert(foreign.is_err())
-    let foreign_root = root_handle(&state_b)
-    assert(foreign_root.is_ok())
-    assert(intern((&mut storage).slice(0, 8), &mut state_a, &ab, foreign_root.unwrap_or(fallback_handle())).is_err())
-    assert(state_a[1] == before_revision and state_a[2] == before_used and state_a[3] == before_count)
-    assert(storage[0] == 97 and storage[1] == 98 and storage[2] == 99 and storage[3] == 100)
-}
-
-test "malformed metadata is rejected without out-of-bounds access" {
-    let mut storage: [u8; 4] = [u8(0); 4]
-    let mut short: [int; 3] = [0; 3]
-    assert(init(&mut short, 7) == -22)
-    let mut state: [int; 8] = [0; 8]
-    assert(init(&mut state, 7) == 0)
-    let root = root_handle(&short)
-    assert(root.is_err())
-    state[0] = 7
-    state[1] = 0
-    state[2] = 4
-    state[3] = 1
-    state[4] = 0
-    state[5] = 5
-    assert(not valid_meta(&state))
-    assert(root_handle(&state).is_err())
-    state[5] = 4
-    state[4] = 1
-    assert(not valid_meta(&state))
-    state[4] = 0
-    state[3] = -1
-    assert(not valid_meta(&state))
-    assert(resolve((&storage).slice(0, 4), &state, fallback_handle()).is_err())
-}
-
-
-test "binary strings deduplicate by bytes rather than UTF-8 text" {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 8] = [0; 8]
-    assert(init(&mut state, 7) == 0)
-    let binary_a: [u8; 3] = [u8(0), u8(255), u8(65)]
-    let binary_b: [u8; 3] = [u8(0), u8(255), u8(66)]
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &binary_a, root.unwrap_or(fallback_handle()))
-    assert(a.is_ok())
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let again = intern((&mut storage).slice(0, 16), &mut state, &binary_a, root.unwrap_or(fallback_handle()))
-    assert(again.is_ok())
-    assert(id_eq(a.unwrap_or(fallback_id()), again.unwrap_or(fallback_id())))
-    let root = root_handle(&state)
-    assert(root.is_ok())
-    let b = intern((&mut storage).slice(0, 16), &mut state, &binary_b, root.unwrap_or(fallback_handle()))
-    assert(b.is_ok())
-    assert(!id_eq(a.unwrap_or(fallback_id()), b.unwrap_or(fallback_id())))
-    assert(state[3] == 2 and state[2] == 6)
-}
-
-test "metadata and revision exhaustion are explicit and transactional" {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut full: [int; 6] = [0; 6]
-    assert(init(&mut full, 7) == 0)
-    let one: [u8; 1] = [u8(65)]
-    let two: [u8; 1] = [u8(66)]
-    let root = root_handle(&full)
-    assert(root.is_ok())
-    assert(intern((&mut storage).slice(0, 16), &mut full, &one, root.unwrap_or(fallback_handle())).is_ok())
-    let root = root_handle(&full)
-    assert(root.is_ok())
-    assert(id_error(intern((&mut storage).slice(0, 16), &mut full, &two, root.unwrap_or(fallback_handle()))) == -12)
-    assert(full[1] == 1 and full[2] == 1 and full[3] == 1)
-    let mut overflow: [int; 8] = [0; 8]
-    assert(init(&mut overflow, 7) == 0)
-    let root = root_handle(&overflow)
-    assert(root.is_ok())
-    assert(intern((&mut storage).slice(0, 16), &mut overflow, &one, root.unwrap_or(fallback_handle())).is_ok())
-    overflow[1] = 9223372036854775807
-    let root = root_handle(&overflow)
-    assert(root.is_ok())
-    assert(id_error(intern((&mut storage).slice(0, 16), &mut overflow, &two, root.unwrap_or(fallback_handle()))) == -75)
-    assert(overflow[1] == 9223372036854775807 and overflow[2] == 1 and overflow[3] == 1)
+    let inserted = intern(initialized.storage, &mut state, &input, root.unwrap_or(fallback_handle()))
+    assert(inserted.error == 0 and state[2] == 308 and state[3] == 1)
+    let resolved = resolve_id(inserted.storage, &mut state, inserted.id)
+    assert(resolved.error == 0 and resolved.view.length == 300)
+    let middle = view_byte(resolved.storage, &mut state, resolved.view, 257)
+    assert(middle.error == 0 and middle.value == 1)
+    assert(free_interner(middle.storage, &mut state) == 0)
 }
 
 fn main() -> int { return 0 }
+
+test "dedup identical strings" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root = root_handle(&state)
+    let a = intern(initialized.storage, &mut state, &ab, root.unwrap_or(fallback_handle()))
+    assert(a.error == 0)
+    let root = root_handle(&state)
+    let again = intern(a.storage, &mut state, &ab, root.unwrap_or(fallback_handle()))
+    assert(again.error == 0 and id_eq(a.id, again.id) and state[3] == 1)
+    assert(free_interner(again.storage, &mut state) == 0)
+}
+
+test "empty strings deduplicate" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let source: [u8; 1] = [u8(0)]
+    let empty = (&source).slice(0, 0)
+    let root = root_handle(&state)
+    let a = intern(initialized.storage, &mut state, empty, root.unwrap_or(fallback_handle()))
+    assert(a.error == 0)
+    let root = root_handle(&state)
+    let b = intern(a.storage, &mut state, empty, root.unwrap_or(fallback_handle()))
+    assert(b.error == 0 and id_eq(a.id, b.id) and state[3] == 1)
+    let resolved = resolve_id(b.storage, &mut state, a.id)
+    assert(resolved.error == 0 and resolved.view.length == 0)
+    assert(free_interner(resolved.storage, &mut state) == 0)
+}
+
+test "growth preserves ids and rejects stale reads" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let cdef: [u8; 4] = [u8(99), u8(100), u8(101), u8(102)]
+    let root = root_handle(&state)
+    let a = intern(initialized.storage, &mut state, &ab, root.unwrap_or(fallback_handle()))
+    assert(a.error == 0)
+    let old = handle_for_id(&state, a.id)
+    assert(old.is_ok())
+    let root = root_handle(&state)
+    let b = intern(a.storage, &mut state, &cdef, root.unwrap_or(fallback_handle()))
+    assert(b.error == 0 and state[3] == 2 and state[1] == 2)
+    let current = handle_for_id(&state, a.id)
+    assert(current.is_ok())
+    let stale = resolve(b.storage, &mut state, old.unwrap_or(fallback_handle()))
+    assert(stale.error != 0)
+    assert(free_interner(stale.storage, &mut state) == 0)
+}
+
+test "stale and foreign writes fail closed" {
+    let mut state_a: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let mut state_b: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let init_a = init_with_capacity(&mut state_a, 7, 1)
+    let init_b = init_with_capacity(&mut state_b, 8, 1)
+    assert(init_a.error == 0 and init_b.error == 0)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let cd: [u8; 2] = [u8(99), u8(100)]
+    let root_a = root_handle(&state_a)
+    let a = intern(init_a.storage, &mut state_a, &ab, root_a.unwrap_or(fallback_handle()))
+    assert(a.error == 0)
+    let old = handle_for_id(&state_a, a.id)
+    let root_a = root_handle(&state_a)
+    let b = intern(a.storage, &mut state_a, &cd, root_a.unwrap_or(fallback_handle()))
+    assert(b.error == 0)
+    let before_revision = state_a[1]
+    let before_used = state_a[2]
+    let before_count = state_a[3]
+    let stale = intern(b.storage, &mut state_a, &ab, old.unwrap_or(fallback_handle()))
+    assert(stale.error != 0 and state_a[1] == before_revision and state_a[2] == before_used and state_a[3] == before_count)
+    let root_b = root_handle(&state_b)
+    let foreign = intern(stale.storage, &mut state_a, &ab, root_b.unwrap_or(fallback_handle()))
+    assert(foreign.error != 0 and state_a[1] == before_revision and state_a[2] == before_used and state_a[3] == before_count)
+    assert(free_interner(foreign.storage, &mut state_a) == 0)
+    assert(free_interner(init_b.storage, &mut state_b) == 0)
+}
+
+test "binary strings deduplicate by bytes" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let binary_a: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let binary_b: [u8; 3] = [u8(0), u8(255), u8(66)]
+    let root = root_handle(&state)
+    let a = intern(initialized.storage, &mut state, &binary_a, root.unwrap_or(fallback_handle()))
+    assert(a.error == 0)
+    let root = root_handle(&state)
+    let again = intern(a.storage, &mut state, &binary_a, root.unwrap_or(fallback_handle()))
+    assert(again.error == 0 and id_eq(a.id, again.id))
+    let root = root_handle(&state)
+    let b = intern(again.storage, &mut state, &binary_b, root.unwrap_or(fallback_handle()))
+    assert(b.error == 0 and !id_eq(a.id, b.id) and state[3] == 2 and state[2] == 22)
+    assert(free_interner(b.storage, &mut state) == 0)
+}
+
+test "resolved views read binary bytes" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 1)
+    assert(initialized.error == 0)
+    let binary: [u8; 3] = [u8(0), u8(255), u8(65)]
+    let root = root_handle(&state)
+    let inserted = intern(initialized.storage, &mut state, &binary, root.unwrap_or(fallback_handle()))
+    assert(inserted.error == 0)
+    let resolved = resolve_id(inserted.storage, &mut state, inserted.id)
+    assert(resolved.error == 0 and resolved.view.length == 3)
+    let middle = view_byte(resolved.storage, &mut state, resolved.view, 1)
+    assert(middle.error == 0 and middle.value == 255)
+    assert(free_interner(middle.storage, &mut state) == 0)
+}
+
+test "malformed metadata is rejected without out of bounds access" {
+    let mut short: [int; 3] = [0; 3]
+    let short_init = init(&mut short, 7)
+    assert(short_init.error == -22)
+    assert(free_interner(short_init.storage, &mut short) == -22)
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    assert(initialized.error == 0)
+    let input: [u8; 1] = [u8(65)]
+    let root = root_handle(&state)
+    let inserted = intern(initialized.storage, &mut state, &input, root.unwrap_or(fallback_handle()))
+    assert(inserted.error == 0)
+    state[2] = state[2] + 1
+    state[8] = state[8] + 1
+    let resolved = resolve_id(inserted.storage, &mut state, inserted.id)
+    assert(resolved.error != 0)
+    assert(free_interner(resolved.storage, &mut state) == 0)
+}
+
+test "revision overflow is explicit and transactional" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    assert(initialized.error == 0)
+    let one: [u8; 1] = [u8(65)]
+    let two: [u8; 1] = [u8(66)]
+    let root = root_handle(&state)
+    let inserted = intern(initialized.storage, &mut state, &one, root.unwrap_or(fallback_handle()))
+    assert(inserted.error == 0)
+    state[1] = INTERN_MAX
+    let root = root_handle(&state)
+    let failed = intern(inserted.storage, &mut state, &two, root.unwrap_or(fallback_handle()))
+    assert(failed.error == -75 and state[1] == INTERN_MAX and state[2] == 9 and state[3] == 1)
+    assert(free_interner(failed.storage, &mut state) == 0)
+}
+
+test "allocation refusal returns a freeable owner" {
+    let mut state: [int; INTERN_STATE_WORDS] = [0; INTERN_STATE_WORDS]
+    let refused = init_with_capacity(&mut state, 7, black_box(576460752303423488))
+    assert(refused.error < 0 and buf_len(refused.storage) == 0)
+    assert(free_interner(refused.storage, &mut state) == 0)
+}

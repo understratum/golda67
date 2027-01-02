@@ -40,11 +40,12 @@ not bare IDs and contain no host pointer.
 
 ### API overview
 
-- `vector.gld`: `r2_vec_init`, `r2_vec_push`, `r2_vec_get`, `r2_vec_set`,
-  `r2_vec_len`, `r2_vec_capacity`, `r2_vec_handle`, `r2_vec_free`.
+- `vector.gld`: `r2_vec_init`, `r2_vec_push`, `r2_vec_reserve`, `r2_vec_get`,
+  `r2_vec_set`, `r2_vec_len`, `r2_vec_capacity`, `r2_vec_handle`, `r2_vec_free`.
 - `byte_builder.gld`: `r2_builder_init`, `r2_builder_push`,
   `r2_builder_pack`, `r2_builder_unpack`, `r2_builder_handle`,
-  `r2_builder_len`, `r2_builder_capacity`, `r2_builder_free`.
+  `r2_builder_len`, `r2_builder_capacity`, `r2_builder_reserve`,
+  `r2_builder_free`.
   Bytes are packed little-endian, eight per `OwnedBuf` word; capacity is in
   bytes and storage length is checked in words.
 - `arena.gld`: `r2_arena_init`, `r2_arena_alloc`, `r2_arena_get`,
@@ -58,11 +59,14 @@ not bare IDs and contain no host pointer.
 Storage-taking operations consume the input owner and return the owner to use
 next, including on error.  Always rebind to that returned value.  `free`
 functions consume the owner and return only a status.  A failed resize preserves
-the old contents and permits a retry; a failed growth also advances the
+the old contents and permits a retry; a failed ordinary growth also advances the
 revision conservatively, so old handles fail closed rather than risking an
-alias.  If revision arithmetic itself overflows during growth or clear, the
-metadata is retired but the returned storage owner is still live: always rebind
-it and free it.  Initialization failures return an empty, freeable owner.
+alias.  Capacity-only reserves are the exception: a failed reserve preserves the
+revision.  If revision arithmetic itself overflows during ordinary growth or
+clear, the metadata is retired but the returned storage owner is still live;
+reserve overflow instead returns `-75` with LIVE metadata intact.  Always rebind
+the returned owner and free it.  Initialization failures return an empty,
+freeable owner.
 
 Errors are returned in `state[5]`: `-22` invalid bounds/metadata, `-61` stale
 owner/revision, `-12` resource exhaustion, and `-75` checked arithmetic
@@ -79,10 +83,14 @@ policy choice, not an allocation guarantee or a proof of success.  Arena is
 fixed-capacity and reports `-12` instead of silently returning an unchanged
 length when full.
 
-Growth (including a conservatively rejected growth attempt) and clear advance
-revision; free retires the lifecycle, and reinitialization after free advances
-revision.  Old handles are rejected.  Arena allocation alone does not
-reallocate and thus does not invalidate existing handles.
+Growth (including a conservatively rejected ordinary growth attempt) and clear
+advance revision; free retires the lifecycle, and reinitialization after free
+advances revision.  Old handles are rejected.  `r2_vec_reserve` and
+`r2_builder_reserve` are capacity-only: `required` is the complete capacity in
+the container's unit, a no-op reserve preserves the revision, a successful
+reserve advances it once, and a failed reserve preserves capacity, revision,
+contents, and the usable owner.  Arena allocation alone does not reallocate and
+thus does not invalidate existing handles.
 
 ### Tests and receipt
 
@@ -96,64 +104,110 @@ cargo test --offline --test r2_core_tests
 
 The native suite covers checked arithmetic edges, repeated growth, deterministic
 randomized model comparisons, packed byte boundaries, stale/forged handles,
-free/reuse, arena exhaustion, allocation refusal, and buffers larger than 64
-KiB.  `docs/GOLDA_R2_VEC_RECEIPT.json` records the exact targeted evidence and
+free/reuse, transactional byte-builder reserve, arena exhaustion, allocation
+refusal, and buffers larger than 64 KiB.  `docs/GOLDA_R2_VEC_RECEIPT.json` records the exact targeted evidence and
 its limitations.  It is not a full-build or all-target certification.
 
 ## Transitional R2/A3 string interner
 
-`interner.gld` is a Golda implementation of a byte-string interner for the
-transitional `selfhost/core` tree. It does not use Agent 6's `Vec`, a hidden
-allocator, or a second byte-storage buffer.
+`interner.gld` is a Golda byte-string interner backed by one packed R2
+`byte_builder` owner.  Each record contains an eight-byte little-endian length
+followed by exactly that many payload bytes.  The caller owns a 16-word metadata
+state: eight interner words followed by the builder's eight-word state.  There
+is no caller-owned byte slice, hidden allocator, or second storage owner.  The
+single-owner representation also avoids Golda's unsupported nested linear
+aggregate result forms; it does not imply a Vec or maps/sets convergence.
 
 ### API and ownership
 
-- `Id { owner_id, index }` is a nominal, stable ID. It is distinct from every
+- `Id { owner_id, index }` is a nominal, stable ID.  It is distinct from every
   other Golda struct type, including structs with the same fields.
-- `StringHandle { owner_id, revision, index }` is the access handle. A root
+- `StringHandle { owner_id, revision, index }` is the access handle.  A root
   handle has `index == -1` and is accepted only by `intern` as write authority.
-- `init` initializes the metadata slice. `root_handle` mints a fresh root;
+- `init` and `init_with_capacity` initialize the metadata and return
+  `InitResult { storage: OwnedBuf, error }`.  `root_handle` mints a fresh root;
   `handle_for_id` mints a fresh handle for a stable ID.
-- `intern(storage, state, bytes, handle)` deduplicates byte-for-byte and
-  appends a new byte string. `storage` is the first caller-owned `&mut [u8]`;
-  all interned bytes live in that slice. `state` is caller-owned metadata.
-  A new entry bumps `revision`; deduplication does not. IDs and their indices
-  remain stable when the caller supplies a larger slice over the same storage.
-- `resolve_id(storage, state, id)` retrieves a `StringView`; `resolve` accepts
-  an existing handle. Both validate metadata, owner, revision, index, and
-  bounds before returning a borrowed byte slice.
-- Growth is explicit: pass a larger slice over the same backing array. The
-  initial-slice growth test starts with length 2 and continues with length 16.
-  Exhausting byte or metadata capacity returns `-12`; checked arithmetic
-  overflow returns `-75`. Other failures return `-18`, `-116`, or `-22`.
-  Validation and capacity checks precede every write.
+- `intern(storage, state, bytes, handle)` returns `InternResult` containing the
+  owner to use next, an `Id`, and an error.  It deduplicates byte-for-byte and
+  appends a new record.  A new entry bumps `revision`; deduplication does not.
+  IDs and indices remain stable when the foundation grows the buffer.
+- `resolve` and `resolve_id` return `ResolveResult` containing the owner, a
+  `StringView`, and an error.  `StringView` is a copyable descriptor with
+  owner/revision/index/offset/length fields, not a borrowed slice.  Use
+  `view_byte(storage, state, view, index)` to read a byte; it revalidates the
+  current handle and complete record table before the read.
+- `free_interner` consumes the owner and returns a status.  Owners returned by
+  initialization or any other operation, including error results, must be
+  rebound and eventually consumed; an initialization failure returns an empty,
+  freeable owner.
 
-The required Golda tests cover identical and binary-string deduplication,
-empty strings, growth beyond the initial slice, stable IDs, stale reads and
-writes, foreign owners, malformed metadata, and transactional exhaustion.
+The public `Id`, handle, insertion, and resolution meanings are preserved:
+IDs remain nominal and stable, handles carry owner/revision authority, duplicate
+insertion returns the existing ID without a revision bump, and resolution
+rejects stale, foreign, or malformed access.  The owner and result representations
+are adapted to Golda's linear `OwnedBuf` rules.  The former raw `view.data`
+borrow is intentionally replaced by the revalidated descriptor above rather
+than by a caller-owned byte slice.
 
-### Merge and safety boundary
+Every storage-taking operation follows the foundation rule: consume the input
+owner and always rebind to the returned owner, including on error.  Result
+structs are plain (not tagged `Result`) because the current Golda ownership
+checker does not permit linear owners in inactive tagged-union payloads.
 
-**TODO merge:** after Agent 6's Vec/builder/arenas foundation is merged, merge
-this transitional storage API with that foundation. Do not introduce a hidden
-`Vec` dependency in this file.
+### Growth and fail-closed validation
 
-Handle-mediated reads and writes fail closed on owner/revision mismatch. A
-returned `StringView.data` is nevertheless a raw borrowed slice, not a scope
-capability. The current Golda compiler accepts a copied raw slice after a later
-mutable call; it does not provide the D3 invalidation guarantee by itself.
-Callers must reacquire a view through `resolve`/`resolve_id` after any structural
-mutation. This limitation is recorded in `receipt.json` and is not claimed as a
-complete D3/scope-capability implementation.
+Before the first write of a new record, `intern` checks all count, revision,
+header, payload, and checked-arithmetic limits and calls
+`r2_builder_reserve` for the complete record size.  The foundation uses checked
+minimum-eight/double growth, including checked byte/word conversion overflow.
+Once reserve succeeds, the header and payload pushes are capacity-only.  A
+failed reserve preserves contents, capacity, revision, and the usable owner.
+An unexpected post-reserve foundation
+inconsistency retires the interner instead of publishing partial metadata.
 
-Run the suite with:
+Every scan validates the complete record table before exposing a result:
+record headers, payload extents, checked length decoding, count bounds, and the
+final used-byte extent are checked.  Errors retain the interner meanings `-18`
+foreign owner, `-116` stale revision, `-22` invalid state/handle/bounds, `-12`
+resource exhaustion, and `-75` checked overflow.  The transitional lookup scans
+records; no maps/sets convergence or asymptotic maps claim is included.
+
+### Safety boundary and tests
+
+Handle-mediated reads and writes fail closed on owner/revision/index mismatch.
+This file exposes no raw `StringView.data` slice.  A copied view descriptor is
+not a capability by itself; callers must reacquire it after structural mutation,
+and `view_byte` performs the validation again.  This is not a claim of complete
+D3 scope-capability enforcement for arbitrary raw slices outside this API.
+
+Run the suite at every tier with:
 
 ```sh
 target/debug/golda test -O0 selfhost/core/interner.gld
+target/debug/golda test -O1 selfhost/core/interner.gld
+target/debug/golda test -O2 selfhost/core/interner.gld
+target/debug/golda test -O3 selfhost/core/interner.gld
+golda check -O0 selfhost/core/interner.gld
+golda check -O1 selfhost/core/interner.gld
+golda check -O2 selfhost/core/interner.gld
+golda check -O3 selfhost/core/interner.gld
+cargo test --offline --test interner_core_tests
+cargo test --offline --test input_budget_tests
 ```
 
-The Rust integration harness runs the same suite at O0, O1, O2, and O3 and
-checks the nominal-ID compile failure.
+The ten Golda tests cover identical and binary-string deduplication, empty
+strings, foundation growth with stable IDs, stale reads and writes, foreign
+owners, malformed metadata, binary view reads, multi-byte record lengths and
+packed boundaries, revision overflow, and allocation refusal.  The Rust
+integration harness runs the suite at O0, O1, O2, and O3, checks the nominal-ID
+compile failure, and performs import-aware compile/translation validation
+through `compile_file_with_options` at every tier.  The CLI `check` path uses
+the same local-import bundling as the file APIs; its import-aware checks and the
+`input_budget_tests` regression are recorded in `receipt.json`.  Local import
+bundling also accepts hyphenated absolute paths, with a regression covering that
+case.  Exact commands, hashes, and targeted limitations are recorded there.
+This is not a full R2/compiler completion claim, and no maps/sets convergence is
+included.
 
 ## Transitional R2 maps and sets
 
