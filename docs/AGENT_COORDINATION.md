@@ -5711,3 +5711,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   если не войдёт без ломки формы. Struct-
   return поддержка в ref/vm/replay -
   по-прежнему A4 после C1.
+- 2027-01-02: #303 (A4 флип C1) СМЕРЖЕН
+  coordinator: merge 2091b6b, head
+  6c7207b latest-per-name 22/22. Diff -
+  ровно verdict-ячейка C1, одна строка.
+  Все якоря сверены coordinator лично:
+  interner.gld Id:16/epoch:18, fallback
+  :67, handle_for_id:124 (owner -18 :126
+  -> bounds -22 :127 -> epoch -116 :129),
+  reinit :143/:158, embedded pin :651;
+  B2A - r2_p8_real_driver_tests.rs:626/
+  :987/:998, сценарий ровно старый
+  (ab len2 -> free+reinit -> xy len3 на
+  index 0 -> старый Id -116). C5/C6/C10/
+  C11 не тронуты; ledger уже читал C1
+  agree - расхождение контур/ledger
+  снято. Merge-tree vs a6a54b5 чист,
+  инвентарь --check на merged tree
+  current. A4 выдан следующий срез:
+  struct-return поддержка в движках
+  (probe-бисекция форм квитанций arith,
+  реализация в reference_eval/oracle_vm,
+  replay - по измерению; пины Unsupported
+  флипаются в exact с ТЕМИ ЖЕ ожиданиями;
+  оставшиеся формы - пины с причинами).
