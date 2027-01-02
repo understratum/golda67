@@ -821,7 +821,10 @@ done
 # reproduced in CI by `bits_container_suite_is_green_at_every_tier` (tests/project_loader_runtime_tests)
 for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits.gld | tail -1; done
 for t in O0 O1 O2 O3; do ./target/debug/golda test -$t selfhost/core/project_bits_tests.gld | tail -1; done
-# ledger: any edit to a scanned .gld/.rs can shift a recorded line, so regenerate before committing
+# ledger: freshness is a MERGED-TREE property (§8.8 item 10) - a recorded line shifts when any
+# earlier scanned file grows, including from another PR. So: merge origin/main first, regenerate both
+# artifacts (never by hand), then --check on the merged tree, and only then call the step ready.
+python3 selfhost/tools/r2_limits_inventory.py --write
 python3 selfhost/tools/r2_limits_inventory.py --write --markdown docs/GOLDA_R2_LIMITS.md
 python3 selfhost/tools/r2_limits_inventory.py --check
 for f in project_driver project_bundle_new project_bundle_heap project_bundle_timed; do
@@ -943,13 +946,22 @@ the `#267` byte-identity gate keeps its authority at every step.
      helpers are emitted into every program that imports it (measured through §4.2 note 10: 88 522 vs
      50 090 bytes), so a container that is tested in place makes every driver tool carry its tests.
      Either exclude `test` blocks from `build`, or every core container needs the file split we just did.
-10. **The limits ledger gate is not enforced by CI.** `r2_limits_inventory_matches_sources`
-    (`tests/r2_scale_gates_tests.rs:71`) failed on merged main at `76339e3` — in the *before* baseline,
-    before step 2b touched anything — with four rows missing (three `selfhost/core/project_bits.gld`
-    test arrays, one `tests/r2_p8_real_driver_tests.rs` array) from two PRs that each passed CI green.
-    The regeneration also catches a line-number shift: adding two lines above a recorded fixed array
-    makes the ledger stale even when the row count is identical, so any edit to a scanned file needs
-    `--write`. Recommend the check run in CI, or the ledger rots silently between steps.
+10. **Ledger freshness is a property of the merged tree, not of a pull request.** The gate exists and
+    it does fire. `r2_limits_inventory_matches_sources` (`tests/r2_scale_gates_tests.rs:71`) is
+    registered in chunk `full-c2-rest-a` (`.github/cargo-test-partition.json:101`, since `#282`), and
+    the same check runs as its own step in the `r2-scale-static-gates` job
+    (`.github/workflows/r2-scale-gates.yml`, "Limits inventory matches the sources"). Post-merge
+    `cargo-tests` on main is red at `76339e3` and `922f038` (run 53291664692, failing job
+    `full-full-c2-rest-a`); re-measured in a worktree at `76339e3`, the failure is
+    `LIMITS_LEDGER_STALE rows_committed=4604 rows_regenerated=4640`. So the lesson is **not** "the
+    ledger rots silently for lack of a gate" — it is that two PRs, each green against its own base,
+    combine into a stale ledger: a recorded `line` moves whenever any *earlier* scanned file grows,
+    including from a PR that adds no array at all. The rule for every remaining §7 step, now written
+    into §6.6 and followed in this slice (`b669189`): merge `origin/main` into the branch first,
+    regenerate with `--write` and `--write --markdown docs/GOLDA_R2_LIMITS.md`, re-run `--check` on the
+    merged tree, and only then call the step ready to merge. Main at `059ff63` answers `--check`
+    exit 0; `docs/GOLDA_R2_LIMITS.md` and `selfhost/r2/limits-inventory.json` are generator output and
+    must be resolved by regeneration, never by hand.
 
 ## 8. Open questions for D-R2 / review
 
