@@ -1,7 +1,7 @@
 {
   "zone": "A1d/A2",
-  "base": "32161e060d76aa090bf6086e6e76180e732f253f",
-  "main_base": "4f318812b0f21ebd2af99f2bdd44b3d2d75bf1ad",
+  "base": "cba83ad0341bd4b6c9e240a056995ffbd596c891",
+  "main_base": "76339e35e5f3687a00fb9452a638002d0b4290df",
   "implementation": "selfhost/core/maps_sets.gld",
   "storage": "caller-owned byte slice for keys and caller-owned int slice for metadata and word values; no Vec",
   "complexity": {
@@ -13,8 +13,13 @@
     "command": "target/debug/golda test -O0 selfhost/core/maps_sets.gld",
     "tests": 32,
     "result": "32 passed; 0 failed at O0, O1, O2, and O3",
-    "tiers_checked": ["O0", "O1", "O2", "O3"],
-    "stress": "deterministic growth/tombstone harness passed at O0, O1, O2, and O3"
+    "tiers_checked": [
+      "O0",
+      "O1",
+      "O2",
+      "O3"
+    ],
+    "stress": "deterministic map growth/tombstone harness passed at O0, O1, O2, and O3 on the merged tree"
   },
   "rust_suite": {
     "command": "cargo test --test maps_sets_core_tests",
@@ -23,22 +28,84 @@
   },
   "interner_suite": {
     "command": "cargo test --test interner_core_tests",
-    "result": "2 passed; 0 failed"
+    "result": "3 passed; 0 failed"
   },
-  "partition_check": "164 direct tests, exactly one chunk each",
+  "partition_check": "170 direct tests, exactly one chunk each",
   "differential_benchmark": {
-    "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-diff-final3.json",
+    "command": "python3 benchmarks/maps_sets_differential.py --golda target/debug/golda --json /tmp/maps-resync-bench-final2.json",
     "lookups_per_mode": 4000,
-    "sizes": [250, 500, 1000, 2000, 4000],
-    "insert_total_ms": [0.220348, 0.490227, 1.024788, 2.211489, 4.390706],
-    "insert_us_per_op": [0.881392, 0.980454, 1.024788, 1.105744, 1.097676],
-    "present_us_per_op": [0.723018, 0.752167, 0.854170, 1.357563, 0.991302],
-    "absent_us_per_op": [13.993590, 27.019291, 54.475218, 106.073693, 204.626098],
-    "insert_total_doubling_ratios": [2.224785, 2.090436, 2.157997, 1.985407],
-    "insert_per_op_doubling_ratios": [1.112393, 1.045218, 1.078998, 0.992704],
-    "present_doubling_ratios": [1.040316, 1.135612, 1.589336, 0.730207],
-    "absent_doubling_ratios": [1.930833, 2.016160, 1.947192, 1.929094],
-    "result": "all observed doubling ratios below 4x; matched medians from an uncontended run"
+    "sizes": [
+      250,
+      500,
+      1000,
+      2000,
+      4000
+    ],
+    "insert_total_ms": [
+      0.153601,
+      0.383669,
+      1.151872,
+      2.917658,
+      5.523018
+    ],
+    "insert_us_per_op": [
+      0.614404,
+      0.767338,
+      1.151872,
+      1.458829,
+      1.380755
+    ],
+    "present_us_per_op": [
+      0.995826,
+      1.141724,
+      0.773353,
+      1.308856,
+      1.128679
+    ],
+    "absent_us_per_op": [
+      14.134271,
+      28.277584,
+      56.125893,
+      111.252737,
+      214.446512
+    ],
+    "insert_total_doubling_ratios": [
+      2.497829,
+      3.002255,
+      2.532971,
+      1.892963
+    ],
+    "insert_per_op_doubling_ratios": [
+      1.248914,
+      1.501127,
+      1.266485,
+      0.946481
+    ],
+    "present_doubling_ratios": [
+      1.146509,
+      0.677356,
+      1.692444,
+      0.86234
+    ],
+    "absent_doubling_ratios": [
+      2.00064,
+      1.984819,
+      1.9822,
+      1.927562
+    ],
+    "result": "all observed doubling ratios below 4x across three uncontended runs; measurements differ from ba84363 and show run-to-run variance",
+    "run_count": 3,
+    "run_artifacts": [
+      "/tmp/maps-resync-bench.json",
+      "/tmp/maps-resync-bench-final.json",
+      "/tmp/maps-resync-bench-final2.json"
+    ],
+    "observed_max_doubling_ratios": {
+      "insert_total_ms": 3.946824,
+      "insert_us_per_op": 1.973412,
+      "present_us_per_op": 2.197248,
+      "absent_us_per_op": 2.403992
+    }
   },
   "nominal_handle_compile_fail": "E0100 (a SetHandle parameter rejects a MapHandle)",
   "required_cases": [
@@ -52,6 +119,6 @@
     "explicit map and set growth over larger caller-owned slices",
     "metadata reinitialization, stale-root invalidation, zero-capacity empty keys, and checked revision overflow"
   ],
-  "todo_merge": "Merge with Agent 6 Vec/builder/arenas storage foundation after it lands; no Vec dependency in this increment.",
+  "todo_merge": "Convergence with Agent 6 Vec/builder/arenas storage foundation is a separate slice after #284; no convergence is included in this resync.",
   "known_limitation": "No borrowed views are exposed: set_get returns a revisioned SetHandle. Ordinary handle-mediated accesses validate owner, revision, header, slot-zero anchor, and touched records; container_self_check provides explicit whole-container validation. The caller must supply larger slices over the same backing arrays for explicit growth; slice capacity checks do not prove pointer identity."
 }

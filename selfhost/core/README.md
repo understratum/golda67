@@ -284,9 +284,9 @@ Caller-owned raw slices are not capabilities. As with other slice APIs,
 supplying larger slices over the *same* backing arrays is a caller contract;
 capacity checks do not prove pointer identity.
 
-**TODO merge:** after Agent 6's Vec/builder/arenas foundation is merged, merge
-this transitional map/set storage API with that foundation. Do not introduce a
-hidden `Vec` dependency in this file.
+**TODO merge:** convergence with Agent 6's Vec/builder/arenas foundation is a
+separate slice after #284. Do not introduce a hidden `Vec` dependency in this
+file; this resync does not include that convergence.
 
 Run the suite with:
 
