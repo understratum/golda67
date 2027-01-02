@@ -1,7 +1,7 @@
 # R2 — acceptance ledger: containers, typed handles, safe compiler data
 
-Состояние: `main` **c2e4627** (#263 смержен последним в R1-волне).
-**Статус R2: НАЧАТ, не done.** В `main` нет ни одного R2-инкремента: нет `selfhost/core/`, нет Golda-контейнеров, нет тестов R2-контейнеров. Файл `tests/r2_mulhi_endian_cpu_tests.rs` назван по префиксу, но относится к R1 C5 (#272) и **не** является R2-доказательством.
+Состояние: `main` **988c69b** (после #296; аудит статусов по смерженным #277–#296; #284 maps открыт, не в main).
+**Статус R2: НАЧАТ, не done.** В `main` есть R2-инкременты: `selfhost/core/` (storage, vector, arena, byte_builder, interner, project_bits, arith) с `receipt.json`, тесты `tests/r2_*` и `tests/interner_core_tests.rs`. Ни одна строка действия не закрыта полностью (✅ у действий нет). Файл `tests/r2_mulhi_endian_cpu_tests.rs` назван по префиксу, но относится к R1 C5 (#272) и **не** является R2-доказательством.
 
 Решения coordinator: журнал ветки `arena/2b627d7a-golda67`, `docs/AGENT_COORDINATION.md`, коммит `90878ef` (запись 2027-01-01 «РЕШЕНИЯ ВЛАДЕЛЬЦА»; read-only). D-R2 — в разделе 4.
 
@@ -16,32 +16,32 @@
 
 | # | Действие (план §R2) | Доказательство в `main` | Итог |
 |---|---|---|---|
-| A1a | Golda `Vec` | Нет. Golda-API для растущей коллекции отсутствует; есть только слайсы и `OwnedBuf` (P8, #258–#262) | ❌ |
-| A1b | string/byte builder | Нет. Есть только строковые литералы и `str`/`bytes` (SOURCE_IO, R1) | ❌ |
-| A1c | string interner | Нет Golda-API. Внутренние таблицы строк в B0 (`sir` strings) не являются Golda-контейнером | ❌ |
-| A1d | maps/sets | Нет Golda-API. `PERFECT_HASH_MAX_KEYS` (`src/input_budgets.rs:33`) — бюджет компилятора, не карта для Golda-кода | ❌ |
-| A1e | worklists | Нет Golda-API. Внутренние worklist в `src/sir_lifetime.rs` и `src/sir_init.rs` — Rust, не доступны Golda | ❌ |
-| A1f | bitsets | Нет Golda-API. Внутренние `Vec<u64>`-битсеты в `src/sir_lifetime.rs:259–261`, `src/sir_init.rs:459–598` — масштабируемые, но Rust-only | ❌ |
-| A1g | typed arenas | Нет. Существуют только фиксированные `std.heap.word_arena` и `std.heap.ticket_arena` (`src/std_catalog.rs:3523`, `:3793`) — ёмкость задаётся при `init`, тип не параметризован | ❌ |
-| A1h | revisions / generations | ◐. В B0 есть revision слотов компилятора (`SlotTable`, P3 C1/C2, #192) и generation у дескрипторов памяти (`src/sir_memory_contracts.rs`, `Descriptor.generation`). Golda-уровня revision для коллекций нет | ◐ |
-| A1i | checked arithmetic | ◐. Checked-операции и ширины есть (A2 срезы 1–1c, #270/#271; `tests/r1_bit_width_tests.rs`). Полный checked/wide слой и разделение ширин — R2 A2 (zone), не смержен | ◐ |
-| A2 | Зафиксировать reallocation/borrow invalidation; callbacks/iterators не держат указатель через grow; handles связаны с owner/revision | ◐. Для `OwnedBuf` и слайсов: P8 D1–D7 (`docs/SPEC.md` §3.1b), source-level тесты grow/free/escape/alias/defer, смержены (#258–#262). Для Golda-коллекций, callbacks и итераторов — нет. Handle с owner/revision на уровне Golda — нет | ◐ |
-| A3 | Убрать фиксированные masks на 127 объектов: scalable bitsets/IDs, sparse/dense | ❌. Маски на 127/128 объектов остаются в `src/sir_lifetime.rs:1382`, `:1388`, `:1409`, в `src/sir_byte_masks.rs`, `src/sir_memory_contracts.rs`, `src/sir_loan_memory.rs`, `src/sir_regions.rs`. Полный список — раздел 3 | ❌ |
-| A4 | Wide arithmetic для 128-bit interval/proof operations и FP integer algorithms | ◐. Merged: runtime `mul_hi64`/`umul_hi64` (#272, #274) — 64×64→hi64, проверен против i128/u128 spec. 128-bit interval/proof операции не реализованы | ◐ |
-| A5 | Разделить semantic integer width, physical storage width, serialized width | ❌. Разделения в merged-дереве нет. R1 #265/#270 замерили ширины примитивов, но не ввели отдельные типы/слои ширины | ❌ |
+| A1a | Golda `Vec` | ◐. `selfhost/core/vector.gld` (#283; `R2VecHandle{owner,revision,index}`, `r2_vec_push/get/set/free`; #292 `r2_vec_reserve` transactional). Нативные O0/O2 трассы с ростом и stale-проверкой: `tests/r2_p8_real_driver_tests.rs`. Engine-ноги (reference_eval, oracle_vm) — `Unsupported` (measured, `docs/GOLDA_R2_P8_CONTOUR.md`). Итераторов и callbacks нет | ◐ |
+| A1b | string/byte builder | ◐. `selfhost/core/byte_builder.gld` (#283, `r2_builder_*`; рост между capacity бьёт revision, C11). Интернер построен на нём (#287). Текстового builder API для форматирования в Golda-коде нет. Engine-ноги `Unsupported` | ◐ |
+| A1c | string interner | ◐. Golda-интернер (#280, `selfhost/core/interner.gld`) с checked `StringHandle{owner,revision,index}`, переведён на byte builder (#287). **Known limitation про raw `StringView.data` закрыт**: `StringView` — copyable descriptor, `view_byte` ревалидирует handle и таблицу записей (`interner.gld:6`, `:354`; `selfhost/core/README.md:135,178`; `receipt.json:16`). Тесты: `tests/interner_core_tests.rs` (suite на всех tier), `tests/r2_p8_real_driver_tests.rs` (stale/forged). Остаток (`receipt.json` `known_limitations`): поиск линейный по length-prefixed записям; maps/sets не сходятся (#284 не смержен) | ◐ |
+| A1d | maps/sets | Нет. PR #284 открыт, не смержен; в `selfhost/core/` map/set нет. `PERFECT_HASH_MAX_KEYS` (`src/input_budgets.rs:33`) — бюджет компилятора, не карта для Golda-кода | ❌ |
+| A1e | worklists | Нет Golda-API. Упоминание worklist в `selfhost/core/project_bits.gld:277` — только комментарий. Внутренние worklist в `src/sir_lifetime.rs` и `src/sir_init.rs` — Rust | ❌ |
+| A1f | bitsets | ◐. Golda-битсет `selfhost/core/project_bits.gld` (#291 «Bits container 10/10 at -O0…-O3 + R-B1»; `project_bits_set/clear/next_set/count`). Компилятор его не использует: битовые маски B0 (`sir_lifetime`, `sir_byte_masks`, `sir_memory_contracts`) не заменены (A3); loader colour migration измерена и отложена (#291) | ◐ |
+| A1g | typed arenas | ◐. `selfhost/core/arena.gld` (#283; `R2ArenaHandle{owner,revision,index,words}`, alloc/clear/free, revision bump). Ёмкость задаётся при init, элемент — число слов, не тип. Фиксированные `std.heap.word_arena_init` / `ticket_arena_init` остаются (`src/std_catalog.rs:3523`, `:3793`) | ◐ |
+| A1h | revisions / generations | ◐. Golda-уровень revision теперь есть у vec/builder/arena (#283) и интернера (#280, #287). В B0 — revision `SlotTable` (P3 C1/C2, #192) и `Descriptor.generation` (`src/sir_memory_contracts.rs`). Revision у bitsets и maps нет | ◐ |
+| A1i | checked arithmetic | ◐. Merged: checked i64 `div/mod/add/sub/mul` (#278, `selfhost/core/arith.gld:7–45`); checked u64 и wide 64×64→128 `wide_mul_u64`, `wide_add_u128` (#289, `arith.gld:71–104`; `tests/r2_arith_u64_tests.rs`, с пином engine-пробелов); spec-exact `@overflow_*/@wrap_*` (#285); u64 checked деление `chk_div_u64`/`chk_mod_u64` restoring-алгоритмом (#293, `arith.gld:124–189`); знаковые wide `wide_mul_i64`, `wide_add_i128` (`arith.gld:190–202`, #296). Полного wide-деления 128 бит и разделения ширин (A5) нет | ◐ |
+| A2 | Зафиксировать reallocation/borrow invalidation; callbacks/iterators не держат указатель через grow; handles связаны с owner/revision | ◐. Рост/free/reinit инвалидируют представления fail-closed у vec/builder/arena/interner (`docs/GOLDA_R2_P8_CONTOUR.md`, C1, C2, C4, C11 agree); stale/forged — `tests/r2_p8_real_driver_tests.rs`. Не закрыто: C5 DIVERGE (forged correct-revision handle принимается — публичные поля), C6 DIVERGE (forged overlapping arena handle), C10 DIVERGE (revision overflow retires vec lifecycle); callbacks/iterators нет. P8 D1–D7 (#258–#262) — для буферов | ◐ |
+| A3 | Убрать фиксированные masks на 127 объектов: scalable bitsets/IDs, sparse/dense | ❌. Маски на 127/128 остаются (проверено в `76339e3`): `src/sir_lifetime.rs:1382`, `:1388`, `:1409`; `src/sir_byte_masks.rs`; `src/sir_memory_contracts.rs`; `src/sir_loan_memory.rs`; `src/sir_regions.rs:271`. Typed IDs интернера (#280) — часть зоны A3, но масок не убирают. Полный список — раздел 3 | ❌ |
+| A4 | Wide arithmetic для 128-bit interval/proof operations и FP integer algorithms | ◐. Merged: runtime `mul_hi64`/`umul_hi64` (#272, #274) — 64×64→hi64, проверен против i128/u128 spec. Golda `wide_mul_u64` и `wide_add_u128` (#289, `arith.gld:98–104`), знаковые `wide_mul_i64`, `wide_add_i128` (#296, `arith.gld:190–202`). Wide-деления 128 бит и 128-bit interval/proof операции не реализованы | ◐ |
+| A5 | Разделить semantic integer width, physical storage width, serialized width | ❌. Разделения в `main` нет: в `src/` нет типов `SemanticWidth`/`StorageWidth`/`SerializedWidth`; #281 — design без реализации. R1 #265/#270 замерили ширины примитивов | ❌ |
 
 ## 2. Критерии выхода (план §R2, «Выход»)
 
 | # | Критерий | Доказательство в `main` | Итог |
 |---|---|---|---|
-| X-1 | property/random/negative тесты на коллекции и revisions | Нет тестов на коллекции (их нет). Negative/property-тесты P8 существуют только для буферов и слайсов (`tests/slice_call_alias_tests.rs`, `tests/lifetime_tests.rs`) | ❌ |
-| X-2 | большие IR/object sets за текущими малыми порогами | Нет. Пороги на месте: 127/128 объектов (`src/sir_lifetime.rs:1382`, `:1388`, `:1409`), 262_144 полей (`src/sir_lifetime.rs:1421`, `src/sir_regions.rs:143`, `:218`), 64 в `sir_param_contracts.rs:126` (предел 63 параметров), `DENSE_MAX_VALUES` 256 (`src/superopt.rs:3269`) | ❌ |
-| X-3 | overflow и invalidation не дают silent wrap/alias | ✅. Доказательство: guard `f.params.len()>63` → E0901 «origin parameter budget exceeded (63)» в `sir_regions::verify` (`src/sir_regions.rs:260`, внутри цикла `for f in &p.funcs` из `:258`) доминирует все битовые сдвиги параметров: `1u128<<(2*i+1)`/`(2*i+2)` на `:271` и `:192–193`. Эти сдвиги достижимы только после `:260` (раньше — ранний `return Ok` на `:255` без анализа, сдвигов нет). Измерение (CI run 53203125505, head b55cb09): N=1,2,31,62,63 → `ok`; N=64,65,70,127,128 → `compile_err` `E0901`. Пин: `tests/r2_regions_param_width_tests.rs` (PR #288). Для буферов P8 merged (#258–#262). |
-| X-4 | выход за явно выделенные ресурсы диагностируется, не proof | ◐. Бюджеты компилятора → E0905 (#273, `src/input_budgets.rs` `resource_diagnostic`). Для новых R2-контейнеров диагностики нет (их нет) | ◐ |
+| X-1 | property/random/negative тесты на коллекции и revisions | ◐. Negative matrix и seeded random walks (stale/forged/double/retired, GR = рост) — `tests/r2_p8_model_tests.rs`, но на Rust-модели P8. Нативные трассы на реальном core (vec growth stale, interner stale/forged, C1–C11) — `tests/r2_p8_real_driver_tests.rs`, фиксированные последовательности, не property/random. Property/random на реальном Golda core API нет; engine-ноги Unsupported | ◐ |
+| X-2 | большие IR/object sets за текущими малыми порогами | ❌. Пороги на месте (проверено в `76339e3`): 127/128 объектов (`src/sir_lifetime.rs:1382`, `:1388`, `:1409`), 262_144 полей (`src/sir_lifetime.rs:1421`, `src/sir_regions.rs:218`), предел 63 параметров (`src/sir_regions.rs:260`; `src/sir_param_contracts.rs:126`), `DENSE_MAX_VALUES` 256 (`src/superopt.rs:3269`). #282 добавил измерение (`selfhost/r2/scale/ladder.json`) и gates, но пороги не подняты | ❌ |
+| X-3 | overflow и invalidation не дают silent wrap/alias | Доказательство: guard `f.params.len()>63` → E0901 «origin parameter budget exceeded (63)» в `sir_regions::verify` (`src/sir_regions.rs:260`, внутри цикла `for f in &p.funcs` из `:258`) доминирует все битовые сдвиги параметров: `1u128<<(2*i+1)`/`(2*i+2)` на `:271` и `:192–193`. Эти сдвиги достижимы только после `:260` (раньше — ранний `return Ok` на `:255` без анализа, сдвигов нет). Измерение (CI run 53203125505, head b55cb09): N=1,2,31,62,63 → `ok`; N=64,65,70,127,128 → `compile_err` `E0901`. Пин: `tests/r2_regions_param_width_tests.rs` (PR #288). Для буферов P8 merged (#258–#262). | ✅ |
+| X-4 | выход за явно выделенные ресурсы диагностируется, не proof | ◐. Бюджеты компилятора → E0905 (#273, `src/input_budgets.rs` `resource_diagnostic`). R2-контейнеры возвращают явные коды статуса (`-61`, `-22`, `-75`; интернер `-18`, `-116`; C8/C9 в `docs/GOLDA_R2_P8_CONTOUR.md`), но это не compiler-диагностика; C9 partial; переполнение ревизии vec — DIVERGE (C10) | ◐ |
 
 ## 3. Инвентаризация фиксированных лимитов B0
 
-Цель — список всех фиксированных лимитов, которые R2 должен убрать или перевести в диагностируемый бюджет. Номера строк — в `main` c2e4627. Колонка «R2-механизм» — какой пункт R2 (A1–A5, X-2) заменяет лимит. Если механизма нет в плане, так и написано.
+Цель — список всех фиксированных лимитов, которые R2 должен убрать или перевести в диагностируемый бюджет. Номера строк сверены с `main` 76339e3 для ключевых пунктов (маски 1382/1388/1409, пороги 1421, `sir_regions` 218/260/271, `sir_param_contracts` 126, `std_catalog` 3523/3793, `superopt` 3269, `input_budgets` 33, `sir_byte_masks` 21, `futamura` 30, `trust` 4056, `lazy_syntax` 8, `pe64` 56, `process_budget` 18, `par_threads_x86` 33); остальные номера — по c2e4627 и не перепроверялись. Колонка «R2-механизм» — какой пункт R2 (A1–A5, X-2) заменяет лимит. Если механизма нет в плане, так и написано.
 
 ### 3.1. Маски на объекты (u128) — главный предел A3
 
@@ -59,7 +59,7 @@
 | `src/sir_regions.rs:7`, `:9`, `:189–193`, `:271` | `FRAME:u128=1`; `Fact{value,memory:u128}`; параметры кодируются битами `2*i+1`, `2*i+2`. **Предел 63 параметров = guard в `verify` (`:260`) + измерение (X-3 ✅)**; «битсет на параметр» — будущая работа A3/X-2, не блокер X-3 | A3 + X-3: битсет на параметр и явный guard/диагностика |
 | `src/sir_regions.rs:218`, `:143` | `origin storage-fact budget` 262_144 qwords (E0901) и SIMD origin-transfer 262_144 | X-2: бюджет с E0905 (ресурс), не E0901 |
 | `src/sir_lifetime.rs:1421` | `aggregate field fact budget` 262_144 | X-2 |
-| `src/sir_param_contracts.rs:126` | `f.params.len()>63` → контракт не строится (`Ok(None)`) | A3: снять предел 63 через битсет |
+| `src/sir_param_contracts.rs:126` | `f.params.len()>63` или параметр `Array`/`I64x4`/`F64x4` → контракт не строится (`Ok(None)`) | A3: снять предел 63 через битсет |
 
 Проверки, которые не являются маской и не входят в предел A3: `src/frontend.rs:145`, `:331–332` (`const_context: u128` — это счётчик с `checked_add`, а не битовая маска); `src/trust.rs:2946–2947`; `src/lexer.rs:822–847` (арифметика `u128` при разборе литералов с `checked_*`).
 
@@ -89,18 +89,18 @@
 
 | # | Решение | Текущее состояние в `main` | Итог |
 |---|---|---|---|
-| D1 | Код core — transitional `selfhost/core/*.gld` + receipts; финальное `compiler/core/` при миграции | `selfhost/core/` отсутствует | ❌ |
-| D2 | Handles связаны с owner+revision (не голый ID) | Compiler-internal `SlotTable` owner+revision (#192). Golda-handles нет | ◐ |
-| D3 | Рост коллекции инвалидирует представления fail-closed | Для буферов и слайсов — P8 (#258–#262). Для коллекций — нет | ◐ |
-| D4 | Исчерпание ресурса — явная диагностируемая ошибка, не proof | E0905 для бюджетов компилятора (#273). Для R2-контейнеров — нет | ◐ |
+| D1 | Код core — transitional `selfhost/core/*.gld` + receipts; финальное `compiler/core/` при миграции | `selfhost/core/` есть в `main`: `storage, vector, arena, byte_builder, interner, arith, project_bits, native_tests.gld`; `selfhost/core/receipt.json`, `README.md` (#278, #283, #287, #289, #291) | ✅ |
+| D2 | Handles связаны с owner+revision (не голый ID) | ◐. Handles несут owner+revision у vec, arena, builder, interner (`R2VecHandle`, `R2ArenaHandle`, `StringHandle`). Но C5 DIVERGE: handle — plain struct с публичными полями, forged correct-revision handle принимается (`docs/GOLDA_R2_P8_CONTOUR.md`, C5) | ◐ |
+| D3 | Рост коллекции инвалидирует представления fail-closed | ◐. Рост бьёт revision и даёт stale (C11 agree у vec/builder/interner, `r2_p8_real_driver_tests.rs`). Остаток: C10 DIVERGE (vec overflow retires lifecycle), in-capacity push без bump (DIVERGE vs model, индексы стабильны). Для bitsets и maps — нет | ◐ |
+| D4 | Исчерпание ресурса — явная диагностируемая ошибка, не proof | ◐. E0905 для бюджетов компилятора (#273). Для R2-контейнеров — явные коды статуса (`-75` overflow и т.п.), C8/C9 agree, но не compiler-диагностика и не proof-гарантия; C10 DIVERGE | ◐ |
 | D5 | A2 pins promotion/shift (#270/#271) не регрессируют | Пины смержены: `tests/r1_bit_width_tests.rs`. Условие постоянное | ✅ |
 
 ## 5. Итоги
 
 - Всего строк: 22 (действия 13, критерии выхода 4, решения D-R2 5).
-- ✅: 2 (D5, X-3). ◐: 8. ❌: 12.
-- R2 **не done** и даже не в работе по инкрементам: ни одна R2-строка действия не закрыта полностью.
-- Первые кандидаты на R2-инкременты по ❌ с наибольшим охватом: A3 (127-маски, 12+ файлов) и A1g (typed arenas вместо фиксированных `word_arena`/`ticket_arena`). Для A3 сначала нужен тест на X-3 (`sir_regions.rs:271`, ≥63 параметров).
+- ✅: 3 (D5, X-3, D1). ◐: 14. ❌: 5 (A1d, A1e, A3, A5, X-2).
+- R2 **не done**, но в работе: инкременты в `main` есть (`selfhost/core/`, `tests/r2_*`, #278–#296), и часть действий и решений уже ◐/✅. Ни одна строка действия не ✅ (действия A1–A5 — ◐ или ❌).
+- Первые кандидаты на R2-инкременты по ❌: A3 (127-маски, 12+ файлов), X-2 (пороги), A1d (после merge #284), A1e (worklist-контейнер), A5 (разделение ширин). Пин-тесты, которых не хватает для смены статуса, — предложения в PR body этого среза.
 
 ## 6. R1-хвосты на учёте (не блокируют R2)
 
