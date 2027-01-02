@@ -803,14 +803,29 @@ def main() -> int:
                 size += len(rec) + 1
             if cur:
                 chunks.append(cur)
-            slots = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
-            sent = chunks[:slots]
-            omitted = sum(len(c) for c in chunks[len(sent):])
+            # Reserve one slot for the omission marker when the records cannot all fit, exactly
+            # like the failures slot reserved above: before this, slots==0 left `sent` empty and
+            # the marker had nowhere to be written, so the omission vanished silently - the exact
+            # failure mode the marker exists to prevent. The reserved slot is spent on its own
+            # group only when no chunk fit at all; with chunks sent, the marker rides the last one.
+            avail = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
+            total_records = sum(len(c) for c in chunks)
+            fits_all = sum(len(c) for c in chunks[:avail]) >= total_records
+            sent = chunks[:avail if fits_all else max(0, avail - 1)]
+            omitted = total_records - sum(len(c) for c in sent)
             for i, chunk in enumerate(sent):
                 title = "R2_SCALE_REPEAT_RANGES" if i == 0 else f"R2_SCALE_REPEAT_RANGES_{i + 1}"
                 groups.append((title, chunk))
-            if omitted and sent:
-                groups[-1][1].append(f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)")
+            if omitted:
+                marker = f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)"
+                if sent:
+                    groups[-1][1].append(marker)
+                elif avail >= 1:
+                    groups.append(("R2_SCALE_RANGES_OMITTED", [marker]))
+                else:
+                    # annotate_limit was already exhausted before the ranges: no group slot exists
+                    # to spend, so the marker rides the SUMMARY group, which always emits first.
+                    groups[0][1].append(marker)
         if failures:
             groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0

@@ -28,10 +28,10 @@ fn project_graph_binding(paths: &[u8], nodes: &[int], order: &[int], scratch: &m
 // destinations exist or neither does. This is NOT a claim of an atomic
 // filesystem snapshot or of durability: the tree may still change between the
 // binding pass and the renames, and no fsync is performed.
-fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8], capacity: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
+fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], stack: &mut [int], order: &mut [int], grey: &mut [int], black: &mut [int], scratch: &mut [u8], capacity: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
     let mut state: [int; 8] = [0; 8]
     report[0] = 3
-    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, scratch) {
+    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, grey, black, scratch) {
         Err(error) => {
             if not project_driver_retry(error, capacity, limits) {
                 match project_render_load_error(diagnostic_fd, entry, paths, sources, nodes, &state, scratch, error) {
@@ -143,18 +143,58 @@ fn project_driver_attempt(entry: str, bundle_stage: str, bundle: str, map_stage:
         free_buf(paths_owner)
         return allocation_status[0]
     }
+    // Colour is one bit per node in two dense bitmaps (§4.2 note 2): these two lanes together
+    // cost ceil(node_capacity / 64) words against the node_capacity words the record field costs
+    // today. They are the last owners allocated, so every earlier rollback path stays as it was.
+    let colour_words = project_bits_words_for(node_capacity)
+    if colour_words <= 0 {
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let grey_owner = owned_try_alloc(colour_words, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(grey_owner)
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let black_owner = owned_try_alloc(colour_words, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(black_owner)
+        free_buf(grey_owner)
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
     let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
     let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
     let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
     let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
     let order: &mut [int] = buf_slice(order_owner, node_capacity)
     let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
+    let grey: &mut [int] = buf_slice(grey_owner, colour_words)
+    let black: &mut [int] = buf_slice(black_owner, colour_words)
     let mut local_report: [int; 5] = [0, 0, 0, 0, -1]
-    let code = project_driver_snapshot_io(entry, bundle_stage, bundle, map_stage, map, paths, sources, nodes, stack, order, scratch, capacity, limits, diagnostic_fd, &mut local_report)
+    let code = project_driver_snapshot_io(entry, bundle_stage, bundle, map_stage, map, paths, sources, nodes, stack, order, grey, black, scratch, capacity, limits, diagnostic_fd, &mut local_report)
     // Reify errno constants before retiring conservative scalar observer loans.
     let status = project_budget_negative_status(code)
     // No observer payload is stored into caller memory: only fresh constants.
     for i in 0..4 { report[i] = project_budget_report(local_report[i]) }
+    free_buf(black_owner)
+    free_buf(grey_owner)
     free_buf(scratch_owner)
     free_buf(order_owner)
     free_buf(stack_owner)
