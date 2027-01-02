@@ -266,7 +266,7 @@ def owner_trip_probe(exe: Path, tier: int, form: str, trips: int, budget: float,
     so they are deliberately not ladder cells and never enter the gate table; the bisection that
     owns them publishes its own record with the first refusal line verbatim.
     """
-    source = gen.owner_trip(form, trips)
+    source = gen.owner_trip_a3(trips) if form == "a3" else gen.owner_trip(form, trips)
     with tempfile.TemporaryDirectory(prefix="golda-r2-owner-") as d:
         tmp = Path(d)
         src = tmp / f"owner_{form}.gld"
@@ -723,6 +723,8 @@ def main() -> int:
                     help="owner_trip forms to bisect (comma separated)")
     ap.add_argument("--owner-fact-hi", type=int, default=200,
                     help="refused bracket end, round-trips in main (probed, not assumed)")
+    ap.add_argument("--owner-a3", action="store_true",
+                    help="also bisect the A3-shaped form (two owners rebound through one helper in one main)")
     ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
     ap.add_argument("--head", default=os.environ.get("GIT_HEAD", ""))
     ap.add_argument("--branch-head", default=os.environ.get("GIT_BRANCH_HEAD", ""),
@@ -820,6 +822,13 @@ def main() -> int:
                 if tier:
                     owner_walls.append(locate_owner_fact(exe, int(tier), form, args.owner_fact_hi,
                                                          args.probes, args.budget, env))
+    if args.owner_a3:
+        exe = exes[profiles[0]]
+        for tier in args.owner_fact_tiers.split(","):
+            tier = tier.strip()
+            if tier:
+                owner_walls.append(locate_owner_fact(exe, int(tier), "a3", args.owner_fact_hi,
+                                                     args.probes, args.budget, env))
     summary["owner_fact_walls"] = owner_walls
     failures = gate(table, summary)
     receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head, branch_head=branch_head,

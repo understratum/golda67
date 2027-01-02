@@ -92,6 +92,10 @@ on:
         description: "Owner-fact bracket, refused round-trips (probed)"
         required: false
         default: "200"
+      owner_a3:
+        description: "Also bisect the A3-shaped owner form (two owners rebound in one main)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -116,6 +120,7 @@ jobs:
       OWNER_FACT_TIERS: ${{ inputs.owner_fact_tiers || '0,1,2,3' }}
       OWNER_FACT_FORMS: ${{ inputs.owner_fact_forms || 'one,two' }}
       OWNER_FACT_HI: ${{ inputs.owner_fact_hi || '200' }}
+      OWNER_A3: ${{ inputs.owner_a3 || 'false' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -143,6 +148,9 @@ jobs:
           fi
           if [ "$OWNER_FACT" = "true" ]; then
             EXTRA="$EXTRA --owner-fact --owner-fact-tiers $OWNER_FACT_TIERS --owner-fact-forms $OWNER_FACT_FORMS --owner-fact-hi $OWNER_FACT_HI"
+          fi
+          if [ "$OWNER_A3" = "true" ]; then
+            EXTRA="$EXTRA --owner-a3 --owner-fact-tiers $OWNER_FACT_TIERS --owner-fact-hi $OWNER_FACT_HI"
           fi
           python3 selfhost/tools/r2_scale_contour.py \
             --no-build \

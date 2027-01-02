@@ -136,8 +136,56 @@ def emit(rung: int, shape: str) -> str:
         return dense(rung)
     if shape == "spread":
         return spread(rung)
+    if shape.startswith("fan") and shape.endswith("f") and shape[3:-1].isdigit():
+        return fan_front(rung, int(shape[3:-1]))
     if shape.startswith("fan"):
         return fan(rung, int(shape[3:]))
+
+def fan_front(rung: int, per: int) -> str:
+    """Mirror of fan(per): same object blocks and chain, emitted front-to-back (stage-5 M2b).
+
+    fan() emits back-to-front (ladder last first, main calls ladder00000) because declarations
+    must precede calls (E0012). The mirror reverses both emission order and call direction:
+    ladder00000 emitted first (leaf, returns 0 + 1), each ladder_i calls ladder_{i-1} declared
+    above it, main calls the last function. Object blocks, function count and chain shape are
+    identical to fan(per); only textual emission order (and where the entry point sits) differ,
+    which is exactly the discriminant: if wall follows emission order, the cost is not a
+    property of function count as such.
+    """
+    functions = (rung + per - 1) // per
+    parts = [HEADER.format(rung=rung, shape=f"fan{per}f", objects=rung)]
+    for f in range(functions):
+        parts.append(f"fn ladder{f:05d}() -> int {{\n")
+        start = f * per
+        stop = min(rung, start + per)
+        for index in range(start, stop):
+            parts.append(object_block(index, *object_kind(index)))
+        callee = f"ladder{f - 1:05d}()" if f > 0 else "0"
+        parts.append(f"    return {callee} + 1\n}}\n")
+    parts.append("fn main() -> int {\n    return ladder%05d()\n}\n" % (functions - 1))
+    return "".join(parts)
+
+
+def owner_trip_a3(trips: int) -> str:
+    """A3-shaped owner probe (stage-5 M3): two owners round-tripped by rebinding in one main.
+
+    Unlike the stage-4 minimal forms, each round-trip rebinds the SAME two locals
+    (`a = transit(a)`), so the local count stays at two while owner facts flow through the
+    helper once per trip per owner. Which budget trips first on this shape - owner-fact (128)
+    or something tier-dependent (borrow-solver work) - is the measurement; the identity helper
+    is the decomposed essence of the driver round-trip form (two owners, helper transit,
+    everything else freed as statements).
+    """
+    body = ["    let mut a: OwnedBuf = empty_buf()\n",
+            "    let mut b: OwnedBuf = empty_buf()\n"]
+    for _ in range(trips):
+        body.append("    a = transit(a)\n")
+        body.append("    b = transit(b)\n")
+    body.append("    free_buf(a)\n")
+    body.append("    free_buf(b)\n")
+    return ("fn transit(b: OwnedBuf) -> OwnedBuf {\n    return b\n}\n"
+            "fn main() -> int {\n" + "".join(body) + "    return 0\n}\n")
+
     raise SystemExit(f"unknown shape {shape}")
 
 def fan(rung: int, per: int) -> str:
@@ -249,10 +297,45 @@ def selfcheck_fan() -> list[str]:
     return problems
 
 
+def selfcheck_stage5() -> list[str]:
+    """Invariants of the stage-5 axes: fan_front mirror emission and the A3 owner form."""
+    problems = []
+    text = fan_front(400, 8)
+    if text.count("black_box(") != 400:
+        problems.append("fan8f: objects != 400")
+    if text.count("\nfn ladder") != 50:
+        problems.append("fan8f: functions != 50")
+    pos = [text.index(f"fn ladder{i:05d}") for i in range(50)]
+    if pos != sorted(pos):
+        problems.append("fan8f: emission is not front-to-back")
+    if "return ladder00049()" not in text:
+        problems.append("fan8f: main does not call the last-emitted function")
+    mirror = fan(400, 8)
+    if sorted(mirror.splitlines()) != sorted(text.splitlines()):
+        # Header line carries the shape name; every other line must match the mirror set-wise
+        # except the call targets, so compare object lines only.
+        m_obj = [l for l in mirror.splitlines() if "black_box(" in l]
+        f_obj = [l for l in text.splitlines() if "black_box(" in l]
+        if sorted(m_obj) != sorted(f_obj):
+            problems.append("fan8f: object blocks differ from fan8 mirror")
+    src = owner_trip_a3(3)
+    if src.count("= transit(") != 6:
+        problems.append(f"a3: transit calls={src.count('= transit(')} != 6")
+    if src.count("let mut ") != 2:
+        problems.append("a3: owner locals != 2 (rebinding form must not allocate per trip)")
+    if src.count("a = transit(a)") != 3 or src.count("b = transit(b)") != 3:
+        problems.append("a3: per-owner trip counts wrong")
+    if src.count("free_buf(") != 2:
+        problems.append("a3: final frees != 2")
+    if "= transit(" in owner_trip_a3(0):
+        problems.append("a3(0): zero-trip program contains a transit call")
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rung", type=int, default=127, help="total objects in the generated program")
-    ap.add_argument("--shape", choices=("dense", "spread", "tree", "fan1", "fan8", "fan32"), default="dense")
+    ap.add_argument("--shape", choices=("dense", "spread", "tree", "fan1", "fan8", "fan32", "fan8f"), default="dense")
     ap.add_argument("--out", help="write here instead of stdout")
     ap.add_argument("--check", nargs="*", default=None, metavar="FILE",
                     help="verify each committed fixture equals the generator output for its header rung/shape")
@@ -273,6 +356,11 @@ def main() -> int:
             print("FAN_SELFCHECK_MISMATCH " + ", ".join(fan_problems), file=sys.stderr)
             return 1
         print("FAN_SELFCHECK per=1,8,32,50 objects=400 order=back-to-front OK")
+        stage5_problems = selfcheck_stage5()
+        if stage5_problems:
+            print("STAGE5_SELFCHECK_MISMATCH " + ", ".join(stage5_problems), file=sys.stderr)
+            return 1
+        print("STAGE5_SELFCHECK fan8f mirror order=front-to-back objects=400 a3 rebinding owners=2 OK")
         return 0
 
     if args.report:
