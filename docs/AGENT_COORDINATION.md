@@ -5547,3 +5547,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   merged tree отдельным коммитом,
   --check на merged дереве, пуш с
   поименными checks.
+- 2027-01-02: #284 (A3 maps/sets) СМЕРЖЕН
+  coordinator: merge 88dd7d3, head
+  4fca046 CI 23/23 exact-head. A3 в
+  resync'е сделал ДВА merge-only (main
+  ушёл 059ff63->8e55268 под ним при
+  пересборке /tmp-окружения), receipt
+  обновлён под aba68e7/8e55268; бенчмарк
+  честно оставлен историческим be98faaf
+  с outlier 4.077692x, impl/tests/
+  benchmark байт-идентичны ba84363;
+  финальное дерево: maps 32/32 O0-O3 +
+  stress-проба (вне поставки), cargo
+  maps 2/2, interner 3/3. Head на
+  8e55268 при main 0ff67c9: merge-tree
+  ЧИСТ, инвентарь --check на merged
+  tree current (rows 509, table 357) -
+  прецедент #296/#298. A1d maps/sets
+  теперь в main; конвергенция с B0 -
+  отдельным срезом, директива прежняя.
