@@ -209,67 +209,31 @@ fn wide_add_i128(ah: int, al: u64, bh: int, bl: u64) -> ChkWideI {
 }
 
 // ---- Slice 6: 128/64 division (unsigned and trunc-signed) ----
-// Restoring division over a 128-bit dividend (xh:xl), one bit per step, MSB first.
-// Quotient (qh:ql) and remainder r (< divisor, < 2^64). Same measured primitives as slice 3:
-// u64 `+ - & | ^ ~ ==`, u64_lt, and `(x >> 63) & 1` as the top bit.
-// Split into 4-step leaves and 4-call levels: one function with many struct lets hits the
-// memory-place budget (E0901, measured in PR #293; 8-step leaves fail the O2/O3 replay budget).
+// Long division by word: q_hi, r1 = div(hi, d); then q_lo, r = div from start remainder r1 over lo.
+// Each stage is the slice-3 restoring division (div_u64_core, 8 chunks of 8 steps, measured
+// exact at native O0-O3). The 128-bit state variant (5-field struct, 4-step leaves) failed the
+// native O2/O3 borrow solver work limit (E0901, measured in PR #305 diag), so it is not used.
 
-struct D128 { r: u64, qh: u64, ql: u64, xh: u64, xl: u64 }
-
-// One restoring step over the 128-bit dividend and 128-bit quotient.
-// r < b holds on entry, so 2r + bit < 2^65. A remainder top bit (r >> 63) means
-// 2r + bit >= 2^64 > b: subtract; the wrapped difference is exact (the true result is < b).
-fn div128_step(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
-    let bit = (xh >> 63) & 1
-    let xh2 = xh + xh + ((xl >> 63) & 1)
-    let xl2 = xl + xl
-    let qh2 = qh + qh + ((ql >> 63) & 1)
-    let ql2 = ql + ql
-    let over = (r >> 63) & 1
-    let r2 = r + r + bit
-    if over == 1 {
-        return new D128 { r: r2 - b, qh: qh2, ql: ql2 + 1, xh: xh2, xl: xl2 }
-    }
-    if not u64_lt(r2, b) {
-        return new D128 { r: r2 - b, qh: qh2, ql: ql2 + 1, xh: xh2, xl: xl2 }
-    }
-    return new D128 { r: r2, qh: qh2, ql: ql2, xh: xh2, xl: xl2 }
+// Same 64 restoring steps as div_u64_core, starting from remainder r0 (requires r0 < b).
+fn div_u64_from(r0: u64, a: u64, b: u64) -> DivSt {
+    let c0 = div_s8(r0, (0x0), a, b)
+    let c1 = div_s8(c0.r, c0.q, c0.x, b)
+    let c2 = div_s8(c1.r, c1.q, c1.x, b)
+    let c3 = div_s8(c2.r, c2.q, c2.x, b)
+    let c4 = div_s8(c3.r, c3.q, c3.x, b)
+    let c5 = div_s8(c4.r, c4.q, c4.x, b)
+    let c6 = div_s8(c5.r, c5.q, c5.x, b)
+    let c7 = div_s8(c6.r, c6.q, c6.x, b)
+    return c7
 }
 
-// 4 steps (leaf). An 8-step leaf exceeds the replay state memory budget at native O2/O3
-// (E0901 "replay state memory budget exceeded", measured in PR #305 diag).
-fn div128_s4(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
-    let s0 = div128_step(r, qh, ql, xh, xl, b)
-    let s1 = div128_step(s0.r, s0.qh, s0.ql, s0.xh, s0.xl, b)
-    let s2 = div128_step(s1.r, s1.qh, s1.ql, s1.xh, s1.xl, b)
-    let s3 = div128_step(s2.r, s2.qh, s2.ql, s2.xh, s2.xl, b)
-    return s3
-}
+// 128/64 unsigned restoring division of (hi:lo) by b != 0. Returns quotient (qh, ql), remainder r.
+struct Div128St { qh: u64, ql: u64, r: u64 }
 
-// 16 steps: four leaves.
-fn div128_s16(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
-    let c0 = div128_s4(r, qh, ql, xh, xl, b)
-    let c1 = div128_s4(c0.r, c0.qh, c0.ql, c0.xh, c0.xl, b)
-    let c2 = div128_s4(c1.r, c1.qh, c1.ql, c1.xh, c1.xl, b)
-    let c3 = div128_s4(c2.r, c2.qh, c2.ql, c2.xh, c2.xl, b)
-    return c3
-}
-
-// 64 steps: four 16-step blocks.
-fn div128_s64(r: u64, qh: u64, ql: u64, xh: u64, xl: u64, b: u64) -> D128 {
-    let e0 = div128_s16(r, qh, ql, xh, xl, b)
-    let e1 = div128_s16(e0.r, e0.qh, e0.ql, e0.xh, e0.xl, b)
-    let e2 = div128_s16(e1.r, e1.qh, e1.ql, e1.xh, e1.xl, b)
-    let e3 = div128_s16(e2.r, e2.qh, e2.ql, e2.xh, e2.xl, b)
-    return e3
-}
-
-// 128 steps: two 64-step halves (MSB first). Requires b != 0.
-fn div128_core(hi: u64, lo: u64, b: u64) -> D128 {
-    let h0 = div128_s64((0x0), (0x0), (0x0), hi, lo, b)
-    let h1 = div128_s64(h0.r, h0.qh, h0.ql, h0.xh, h0.xl, b)
-    return h1
+fn div128_core(hi: u64, lo: u64, b: u64) -> Div128St {
+    let h = div_u64_core(hi, b)
+    let l = div_u64_from(h.r, lo, b)
+    return new Div128St { qh: h.q, ql: l.q, r: l.r }
 }
 
 // Unsigned 128/64 receipts: ok = (d != 0); zeros when not ok.
