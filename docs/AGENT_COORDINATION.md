@@ -5423,3 +5423,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (тот же файл) или A2 срезом 5.
   A2 выдан срез 5: native O1/O3 для
   квитанций срезов 2-3 + нит комментария.
+- 2027-01-02: #299 (A4 scalar BitInt)
+  прочитан ЦЕЛИКОМ coordinator, реализация
+  принята: validate-only BitInt-arm в
+  value_type (Int 1..=64 Ok, не-Int Type)
+  и Ty::from_sir BitInt->Int, replay не
+  тронут; скалярная сетка 256 пар
+  ref/vm/replay + memory кросс-чек,
+  internal-only регресс-пины, edge-пины,
+  array-return/literal - измеренные
+  compile E0901; struct-пины НЕ сняты,
+  комментарий пинов честно разделяет
+  struct-return gap и BitInt. Merge-tree
+  vs 059ff63 чист (файл теста автомержится
+  с #298), partition идентичен main.
+  Блокер только инвентарь: на merged tree
+  stale ровно одна строка GRID 15->18
+  (rows 4640 без изменений). A4 выдан:
+  resync на актуальный main, regen
+  инвентаря отдельным коммитом, doc-коммит
+  флипа @overflow/@wrap строк по #285
+  (source_intrinsic_runtime_matrix_
+  spec_exact), нит комментария «22 fields»
+  по пути. После мержа A4 - флип C1 P8.
