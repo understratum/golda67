@@ -8,7 +8,7 @@
 //! Memory effects (IndexAssign writes) are recorded as Observations on the
 //! Scratch and reported by execute_observed/replay_record.
 //! A prepared program is an owned snapshot; later source SIR edits cannot alter it.
-use crate::ast::{BinOp, CompiledProgram, SirExpr, SirStmt, Type, UnaryOp};
+use crate::ast::{BinOp, CompiledProgram, SirExpr, SirStmt, StructDef, Type, UnaryOp};
 use crate::reference_eval::{scalar_word, slice_get_value, Comparison, EvalError, ExecutionRecord, HeapKind, HeapState, Observation, ObservedComparison, Value};
 use std::collections::HashMap;
 
@@ -38,18 +38,29 @@ impl Default for Limits {
     }
 }
 #[derive(Debug, Clone)]
-enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize), Heap, Slice }
+enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize), Heap, Slice, Struct(Vec<Ty>), Sret(String) }
 impl Ty {
-    fn from_sir(t: &Type) -> Self {
+    fn from_sir(t: &Type, structs: &[StructDef]) -> Self {
         match t { Type::Int(_) => Self::Int, Type::BitInt { bits: 1..=64, .. } => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void,
-            Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem)), *len),
+            Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem, structs)), *len),
             Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight => Self::Heap,
+            Type::Struct(name) => match structs.iter().find(|d| &d.name == name) {
+                Some(def) => Self::Struct(def.fields.iter().map(|(_, ft)| Self::from_sir(ft, structs)).collect()),
+                None => Self::Unsupported,
+            },
+            Type::Sret(name) => Self::Sret(name.clone()),
             Type::Slice { .. } => Self::Slice, _ => Self::Unsupported }
     }
     fn check(&self, v: &Value) -> Result<(), EvalError> {
         match (self, v) {
             (Self::Int, Value::Int(_)) | (Self::Bool, Value::Bool(_)) | (Self::Float,Value::FloatBits(_)) | (Self::Void, Value::Void) => Ok(()),
             (Self::Heap, Value::Heap(_)) | (Self::Slice, Value::Slice { .. }) => Ok(()),
+            (Self::Struct(fields), Value::Array(elems)) => {
+                if elems.len() != fields.len() { return Err(EvalError::Type); }
+                for (t, el) in fields.iter().zip(elems.iter()) { t.check(el)?; }
+                Ok(())
+            }
+            (Self::Sret(_), Value::Heap(_)) => Ok(()),
             (Self::Unsupported, _) => Err(EvalError::Unsupported),
             (Self::Array(elem, len), Value::Array(elems)) => {
                 if elems.len() != *len { return Err(EvalError::Type); }
@@ -70,6 +81,7 @@ enum Op {
     BufAlloc { kind:u8 }, BufFree { kind:u8 }, BufWrite, BufReadOr { target:usize }, SliceFromBuf,
     SliceGet { elem_size:u8, signed:bool, bits:u8, is_f32:bool }, SliceSet { elem_size:u8, is_f32:bool },
     SliceSubslice { elem_size:u8 }, BufLen, StrByteAt { string: usize },
+    SretBorrow { slot: usize }, SretStore { field: usize }, FieldLoad { slot: usize, offset: usize },
 }
 #[derive(Debug)]
 struct Instruction { fuel: usize, op: Op }
@@ -92,13 +104,16 @@ pub struct PreparedProgram {
     /// values, so StrByteAt compiles only for StrId-literal bases and
     /// reads this table at run time (total: OOB idx -> -1).
     strings: Vec<Vec<u8>>,
+    /// Nominal struct schemas (name -> field types) for SretStore field
+    /// validation; replay-encoded after the function table.
+    structs: Vec<(String, Vec<Ty>)>,
 }
 #[derive(Default)]
 pub struct Scratch {
     values: Vec<Value>, locals: Vec<Option<Value>>, frames: Vec<Frame>, observations: Vec<Observation>,
     heap: HeapState,
 }
-struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize }
+struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize, sret_pending: Vec<(usize, u64)> }
 
 enum Task<'a> {
     Expr(&'a SirExpr, usize),
@@ -181,6 +196,16 @@ impl<'a> Builder<'a> {
                         SirExpr::StdCall {func,args}=>{
                             use crate::stdlib::StdFn::*;
                             match func {
+                                SretBorrow=>{
+                                    if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    let slot=match &args[0]{SirExpr::Var(s)=>*s,_=>usize::MAX};
+                                    self.emit(Op::SretBorrow{slot})?;
+                                },
+                                SretStore{field}=>{
+                                    if args.len()!=2{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::SretStore{field:*field}))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
                                 AllocBuf|DmaAlloc=>{
                                     if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
                                     self.task(Task::Emit(Op::BufAlloc{kind:if matches!(func,AllocBuf){0}else{1}}))?;
@@ -334,6 +359,13 @@ impl<'a> Builder<'a> {
                             self.task(Task::Emit(Op::Jump(end)))?;
                             self.task(Task::Emit(Op::IndexLoadOr { slot: *base_slot, len: *len, target: else_label }))?;
                             self.task(Task::Expr(idx, next))?;
+                        }
+                        SirExpr::StructLit { fields,.. } => {
+                            self.task(Task::Emit(Op::MakeArray(fields.len())))?;
+                            for f in fields.iter().rev() { self.task(Task::Expr(f, next))?; }
+                        }
+                        SirExpr::FieldLoad { base_slot, offset_slots } => {
+                            self.emit(Op::FieldLoad{slot:*base_slot, offset:*offset_slots})?;
                         }
                         _ => self.emit(Op::Fail(EvalError::Unsupported))?,
                     }
@@ -564,16 +596,16 @@ impl PreparedProgram {
                 let mut params = Vec::new();
                 for slot in live_in_slots {
                     let local = f.locals.get(*slot).ok_or(EvalError::Bounds)?;
-                    params.push((Ty::from_sir(&local.ty), *slot));
+                    params.push((Ty::from_sir(&local.ty, &p.structs), *slot));
                 }
                 functions.push(Function { code, params, ret: Ty::Void, locals: f.locals.len(), hidden });
             } else {
                 let (code, hidden) = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, strings: &p.strings, sir_locals: f.locals.len(), hidden_locals: 0, limits, remaining: &mut remaining }.build(&f.body)?;
-                functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len(), hidden });
+                functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t, &p.structs), *s)).collect(), ret: Ty::from_sir(&f.ret_ty, &p.structs), locals: f.locals.len(), hidden });
             }
         }
         if region.is_some() && !region_used { return Err(EvalError::MissingFunction); }
-        Ok(Self { functions, names, limits, string_count: p.strings.len(), strings: p.strings.iter().map(|s| s.as_bytes().to_vec()).collect() })
+        Ok(Self { functions, names, limits, string_count: p.strings.len(), strings: p.strings.iter().map(|s| s.as_bytes().to_vec()).collect(), structs: p.structs.iter().map(|d| (d.name.clone(), d.fields.iter().map(|(_, t)| Ty::from_sir(t, &p.structs)).collect())).collect() })
     }
     pub fn execute(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> Result<Value, EvalError> {
         self.execute_observed(name, args, fuel, scratch).0
@@ -631,11 +663,12 @@ impl PreparedProgram {
         s.heap.reserve(f.locals);
         for ((ty, slot), value) in f.params.iter().zip(&s.values[values_base..]) {
             ty.check(value)?;
+            if let Ty::Sret(name) = ty { let Value::Heap(id) = value else { return Err(EvalError::Type) }; s.heap.sret_bind(*id, name)?; }
             if *slot >= f.locals { return Err(EvalError::Bounds); }
             s.locals[base + slot] = Some(value.clone());
         }
         s.values.truncate(values_base);
-        s.frames.push(Frame { function, pc: 0, locals_base: base, values_base });
+        s.frames.push(Frame { function, pc: 0, locals_base: base, values_base, sret_pending: Vec::new() });
         Ok(())
     }
     fn run(&self, name: &str, args: &[Value], fuel: &mut usize, s: &mut Scratch) -> Result<Value, EvalError> {
@@ -671,6 +704,32 @@ impl PreparedProgram {
                 Op::Store(slot) => {
                     if *slot >= f.locals + f.hidden { return Err(EvalError::Bounds); }
                     s.locals[frame.locals_base + slot] = Some(pop(&mut s.values, frame.values_base)?);
+                }
+                Op::FieldLoad { slot, offset } => {
+                    if *slot >= f.locals + f.hidden { return Err(EvalError::Bounds); }
+                    let v = s.locals[frame.locals_base + slot].clone().ok_or(EvalError::Uninitialized)?;
+                    let out = match v {
+                        Value::Array(elems) => elems.get(*offset).cloned().ok_or(EvalError::Bounds)?,
+                        Value::Int(n) => Value::Int(n),
+                        _ => return Err(EvalError::Type),
+                    };
+                    push(&mut s.values, out, self.limits.values)?;
+                }
+                Op::SretBorrow { slot } => {
+                    let id = s.heap.sret_alloc()?;
+                    if *slot != usize::MAX { frame.sret_pending.push((*slot, id)); }
+                    push(&mut s.values, Value::Heap(id), self.limits.values)?;
+                }
+                Op::SretStore { field } => {
+                    let value = pop(&mut s.values, frame.values_base)?;
+                    let handle = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(id) = handle else { return Err(EvalError::Type) };
+                    let name = s.heap.sret_name(id)?;
+                    let fields = self.structs.iter().find(|(n, _)| n == &name).map(|(_, f)| f).ok_or(EvalError::Unsupported)?;
+                    let fty = fields.get(*field).ok_or(EvalError::Bounds)?;
+                    fty.check(&value)?;
+                    s.heap.sret_store(id, *field, value)?;
+                    push(&mut s.values, Value::Void, self.limits.values)?;
                 }
                 Op::Drop => { pop(&mut s.values, frame.values_base)?; }
                 Op::Dup => {
@@ -764,6 +823,20 @@ impl PreparedProgram {
                     }
                     s.locals.truncate(base); s.values.truncate(values_base); s.frames.pop();
                     if s.frames.is_empty() { return Ok(value); }
+                    // SRET: materialize callee-written fields into the
+                    // caller frame's pending backing slots (mirrors the
+                    // reference_eval Call arm).
+                    if let Some(caller) = s.frames.last_mut() {
+                        if !caller.sret_pending.is_empty() {
+                            let pending = std::mem::take(&mut caller.sret_pending);
+                            let cbase = caller.locals_base;
+                            for (slot, id) in pending {
+                                let words = s.heap.sret_take(id)?;
+                                if cbase + slot >= s.locals.len() { return Err(EvalError::Bounds); }
+                                s.locals[cbase + slot] = Some(Value::Array(words));
+                            }
+                        }
+                    }
                     push(&mut s.values, value, self.limits.values)?;
                 }
                 Op::BufAlloc { kind } => {
@@ -1017,7 +1090,7 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
 // length before allocation; jump/call/local references are validated.
 // Decoding never panics on malformed input, it returns Err.
 const REPLAY_MAGIC: &[u8; 4] = b"GVMP";
-const REPLAY_VERSION: u8 = 3; // v3: per-function hidden-local count (DivOr temporaries); v2 added string table + Op::StrByteAt(33)
+const REPLAY_VERSION: u8 = 4; // v4: struct schemas + SretBorrow/SretStore/FieldLoad ops (34/35/36), Ty::Struct/Sret tags (8/9); v3: per-function hidden-local count (DivOr temporaries); v2 added string table + Op::StrByteAt(33)
 
 fn w_u8(out: &mut Vec<u8>, v: u8) { out.push(v); }
 fn w_u64(out: &mut Vec<u8>, v: u64) { out.extend_from_slice(&v.to_le_bytes()); }
@@ -1039,6 +1112,8 @@ fn w_ty(out: &mut Vec<u8>, t: &Ty) {
         Ty::Void => w_u8(out, 3), Ty::Unsupported => w_u8(out, 4),
         Ty::Array(elem, len) => { w_u8(out, 5); w_ty(out, elem); w_usize(out, *len); }
         Ty::Heap => w_u8(out, 6), Ty::Slice => w_u8(out, 7),
+        Ty::Struct(fields) => { w_u8(out, 8); w_usize(out, fields.len()); for t in fields { w_ty(out, t); } }
+        Ty::Sret(name) => { w_u8(out, 9); w_usize(out, name.len()); out.extend_from_slice(name.as_bytes()); }
     }
 }
 fn binop_tag(op: BinOp) -> u8 {
@@ -1115,6 +1190,9 @@ fn w_op(out: &mut Vec<u8>, op: &Op) {
         Op::SliceSubslice { elem_size } => { w_u8(out, 31); w_u8(out, *elem_size); }
         Op::BufLen => w_u8(out, 32),
         Op::StrByteAt { string } => { w_u8(out, 33); w_usize(out, *string); }
+        Op::SretBorrow { slot } => { w_u8(out, 34); w_usize(out, *slot); }
+        Op::SretStore { field } => { w_u8(out, 35); w_usize(out, *field); }
+        Op::FieldLoad { slot, offset } => { w_u8(out, 36); w_usize(out, *slot); w_usize(out, *offset); }
     }
 }
 
@@ -1159,6 +1237,8 @@ impl<'a> Cursor<'a> {
             0 => Ty::Int, 1 => Ty::Bool, 2 => Ty::Float, 3 => Ty::Void, 4 => Ty::Unsupported,
             5 => { let elem = Box::new(self.ty(depth + 1)?); let len = self.usize()?; Ty::Array(elem, len) }
             6 => Ty::Heap, 7 => Ty::Slice,
+            8 => { let n = self.usize()?; self.bounded(n, 1_000_000)?; let mut fields = Vec::new(); for _ in 0..n { fields.push(self.ty(depth + 1)?); } Ty::Struct(fields) }
+            9 => { let n = self.usize()?; self.bounded(n, 1_000_000)?; let name = String::from_utf8(self.take(n)?.to_vec()).map_err(|_| EvalError::Unsupported)?; Ty::Sret(name) }
             _ => return Err(EvalError::Unsupported),
         })
     }
@@ -1199,6 +1279,9 @@ impl<'a> Cursor<'a> {
             31 => { let elem_size = self.u8()?; if !matches!(elem_size, 1|2|4|8) { return Err(EvalError::Unsupported); } Op::SliceSubslice { elem_size } }
             32 => Op::BufLen,
             33 => { let string = self.usize()?; Op::StrByteAt { string } }
+            34 => { let slot = self.usize()?; Op::SretBorrow { slot } }
+            35 => { let field = self.usize()?; Op::SretStore { field } }
+            36 => { let slot = self.usize()?; let offset = self.usize()?; Op::FieldLoad { slot, offset } }
             23 => Op::Fail(err_from_tag(self.u8()?)?),
             _ => return Err(EvalError::Unsupported),
         })
@@ -1231,6 +1314,12 @@ impl PreparedProgram {
             for (t, slot) in &f.params { w_ty(&mut out, t); w_usize(&mut out, *slot); }
             w_usize(&mut out, f.code.len());
             for ins in &f.code { w_usize(&mut out, ins.fuel); w_op(&mut out, &ins.op); }
+        }
+        w_usize(&mut out, self.structs.len());
+        for (name, fields) in &self.structs {
+            w_usize(&mut out, name.len()); out.extend_from_slice(name.as_bytes());
+            w_usize(&mut out, fields.len());
+            for t in fields { w_ty(&mut out, t); }
         }
         out
     }
@@ -1299,6 +1388,19 @@ impl PreparedProgram {
             }
             functions.push(Function { code, params, ret, locals, hidden });
         }
+        let struct_count = c.usize()?;
+        c.bounded(struct_count, 1_000_000)?;
+        let mut structs: Vec<(String, Vec<Ty>)> = Vec::new();
+        for _ in 0..struct_count {
+            let name_len = c.usize()?;
+            c.bounded(name_len, 1_000_000)?;
+            let name = String::from_utf8(c.take(name_len)?.to_vec()).map_err(|_| EvalError::Unsupported)?;
+            let field_count = c.usize()?;
+            c.bounded(field_count, 1_000_000)?;
+            let mut fields = Vec::new();
+            for _ in 0..field_count { fields.push(c.ty(0)?); }
+            structs.push((name, fields));
+        }
         if c.pos != bytes.len() { return Err(EvalError::Unsupported); }
         for f in &functions {
             for ins in &f.code {
@@ -1327,10 +1429,16 @@ impl PreparedProgram {
                     Op::StrByteAt { string } => {
                         if *string >= strings.len() { return Err(EvalError::Bounds); }
                     }
+                    Op::FieldLoad { slot, .. } => {
+                        if *slot >= f.locals { return Err(EvalError::Bounds); }
+                    }
+                    Op::SretBorrow { slot } => {
+                        if *slot != usize::MAX && *slot >= f.locals { return Err(EvalError::Bounds); }
+                    }
                     _ => {}
                 }
             }
         }
-        Ok(Self { functions, names, limits, string_count, strings })
+        Ok(Self { functions, names, limits, string_count, strings, structs })
     }
 }
