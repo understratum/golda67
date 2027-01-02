@@ -5618,3 +5618,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   семантики (B1/B2A) и транзакционности;
   реализация - только после конвергенции
   maps A3, по сигналу coordinator.
+- 2027-01-02: УТОЧНЕНИЕ coordinator для A3
+  (конвергенция maps, вопрос по probe):
+  запрет §4.0 «owner в поля структуры» -
+  это (а) MapMetadata: без owner-полей
+  ВСЕГДА, только shape (builder/vec state +
+  header 5..7); (б) resize-in-place поля
+  (E0201) и read-only/borrow доступ через
+  поле (E0202/E0901). Отдельный MapResult
+  с двумя OwnedBuf РАЗРЕШЁН как transit-
+  return по прецеденту interner result-
+  структур (#287/#295): поля только
+  переносят owners вызывающему и тотчас
+  извлекаются в локалы; операции принимают
+  owners отдельными by-value параметрами,
+  MapResult параметром не ходит. Условие:
+  probe расширяется до полного цикла
+  (grow ОБОИХ owners, failed-grow
+  транзакционность, remove/free обоих,
+  stale/foreign после rebind) на O0-O3;
+  красное на любом тире = стоп + кейс
+  coordinator'у, fallback - парные
+  single-owner transit-results. Тихого
+  редизайна нет.
