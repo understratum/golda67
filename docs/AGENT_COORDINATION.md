@@ -5469,3 +5469,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   формулировать (гейт в CI есть с #282;
   урок - regen на merged tree до мержа).
   Шаг 3 (Worklist) - после мержа #297.
+- 2027-01-02: #294 (A1 ledger resync)
+  СМЕРЖЕН coordinator: merge 8e55268,
+  head 7a64357 CI 22/22 exact-head
+  (r2-scale-static-gates зелён);
+  head на 988c69b при main 059ff63 -
+  merge-tree чист, merged vs main -
+  только GOLDA_R2_ACCEPTANCE.md,
+  инвентарь --check на merged tree
+  current. Пересчёт статусов из строк
+  coordinator: ✅3 (D1, D5, X-3),
+  ◐14, ❌5 = 22, сходится с §5.
+  Нит (не блокер, прецедент #296):
+  в строках A1i/A4 знаковые wide
+  wide_mul_i64/wide_add_i128
+  (arith.gld:190-202) приписаны #296;
+  git log -S: введены коммитом 7804566
+  (#293, A2 срез 3). Строки кода верны,
+  неверен только номер PR - правит A1
+  при следующем касании ledger'а.
