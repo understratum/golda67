@@ -1,0 +1,4604 @@
+{
+  "counts": {
+    "budget": 89,
+    "mask": 63,
+    "mask_unbounded": 38,
+    "table": 342
+  },
+  "fingerprint": "acbf1e01137d79e0",
+  "headline": {
+    "budget_by_zone": {
+      "b0": 85,
+      "tests": 4
+    },
+    "capacity16_by_zone": {
+      "b0": 32,
+      "tests": 31
+    },
+    "capacity_hist": {
+      "16": 63,
+      "32": 23,
+      "64": 27,
+      "128": 10,
+      "144": 32,
+      "256": 15,
+      "512": 15,
+      "4096": 30
+    },
+    "fixed_collections_at_16": 63,
+    "mask_by_zone": {
+      "b0": 59,
+      "tests": 4
+    },
+    "mask_sites": 63,
+    "mask_sites_unproven": 38,
+    "mask_word_domains": [
+      8,
+      32,
+      64,
+      128
+    ],
+    "named_budgets": [
+      "SIMD origin-transfer budget exceeded",
+      "aggregate field fact budget exceeded",
+      "aggregate field snapshot budget exceeded",
+      "aggregate snapshot memory budget exceeded",
+      "allocation payload-state budget exceeded",
+      "borrow-state memory budget exceeded",
+      "combined borrow/byte-state memory budget exceeded",
+      "compile-time resource budget exceeded",
+      "dynamic interprocedural heap-state budget exceeded",
+      "effect summary work limit exceeded",
+      "fresh allocation object budget exceeded",
+      "graph construction budget exceeded",
+      "initialized-byte fact budget exceeded",
+      "memory-place budget exceeded",
+      "named type nesting limit exceeded",
+      "nominal local payload-state budget exceeded",
+      "nominal local storage field budget exceeded",
+      "nominal stack identity budget exceeded",
+      "nominal stack identity memory budget exceeded",
+      "origin parameter budget exceeded",
+      "origin solver work limit exceeded",
+      "origin storage-fact budget exceeded",
+      "owner-fact budget exceeded",
+      "parameter-contract work budget exceeded"
+    ],
+    "table_by_zone": {
+      "b0": 137,
+      "tests": 205
+    },
+    "widest_object_domain": 128,
+    "zones": {
+      "b0": "src/, runtime/, selfhost/",
+      "tests": "tests/ fixtures, not shipped limits"
+    }
+  },
+  "mask_domains": [
+    8,
+    32,
+    64,
+    128
+  ],
+  "method": "Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are fixed-width word sites (`1u128 << i`, `u64::MAX << i`, index shifts) recorded with the word width = the object domain and whether a bound was found within 3 lines; table rows are fixed-size arrays and usize consts = object capacity; budget rows are diagnostics whose text contains budget/limit + exceeded, recorded with every numeric guard on the site or the line above. Numbers are capacities and widths, not measurements of runtime cost. The runtime side is the contour harness selfhost/tools/r2_scale_contour.py (CI job r2-scale-contour), which turns these capacities into observed outcomes on the 127/1k/16k/64k ladder from selfhost/tools/r2_scale_gen.py; the gate of record for unproven fixed-width indices is selfhost/tools/r2_wrap_gates.py with selfhost/r2/wrap-gates.json.",
+  "rows": [
+    {
+      "bounded_evidence": false,
+      "code": "self.emit(&[0x48,0xBA]); self.emit(&(1u64<<62).to_le_bytes());",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/codegen_x86_64.rs",
+      "group": "rust",
+      "line": 7836
+    },
+    {
+      "bounded_evidence": false,
+      "code": "bm[(b >> 6) as usize] |= 1u64 << (b & 63);",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/comptime_mega.rs",
+      "group": "rust",
+      "line": 550
+    },
+    {
+      "bounded_evidence": false,
+      "code": "scale: (1u64 << k) as u8,",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/egraph.rs",
+      "group": "rust",
+      "line": 735
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if x.is_nan(){return if y.is_nan(){a|(1u64<<51)}else{b};}",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/fp_policy.rs",
+      "group": "rust",
+      "line": 7
+    },
+    {
+      "bounded_evidence": true,
+      "code": "v & (((1u64 << bits) - 1) as i64)",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1141
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let mask = ((1u64 << bits) - 1) as i64;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1152
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mask = ((1u64 << n) - 1) as i64;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1192
+    },
+    {
+      "bounded_evidence": false,
+      "code": "SirExpr::Int((1u64 << n) as i64),",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1210
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let sign = SirExpr::Int((1u64 << (n - 1)) as i64);",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1224
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mask = (1u64 << n) - 1;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1240
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let mask = ((1u64 << *bits) - 1) as i64;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 1273
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mask = (1u64 << plan.table_bits) - 1;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/frontend_v10_intrinsics.rs",
+      "group": "rust",
+      "line": 367
+    },
+    {
+      "bounded_evidence": false,
+      "code": "(1u64 << (64 - hi_u.leading_zeros())) - 1",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/hw_safety.rs",
+      "group": "rust",
+      "line": 467
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if idx == bytes.len() && digits > 0 && (0..=15).contains(&frac_digits) && mant <= (1u64 << 53) {",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/lexer.rs",
+      "group": "rust",
+      "line": 1190
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let scale = 1u8 << (sib >> 6);",
+      "domain": 8,
+      "family": "mask",
+      "file": "src/lir_x86_64.rs",
+      "group": "rust",
+      "line": 317
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let mask=if width>=8{u64::MAX}else{(1u64<<(width*8))-1};",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/memory_oracle.rs",
+      "group": "rust",
+      "line": 154
+    },
+    {
+      "bounded_evidence": false,
+      "code": "SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid(\"slice store requires view\"));};let i=get(1)?.word()?;if i<",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/memory_oracle.rs",
+      "group": "rust",
+      "line": 327
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(unit-1);",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/oracle_vm.rs",
+      "group": "rust",
+      "line": 998
+    },
+    {
+      "bounded_evidence": false,
+      "code": "mask |= 1u64 << (v as u32);",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/pgo_branch.rs",
+      "group": "rust",
+      "line": 28
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mask = if elem_size >= 8 { u64::MAX } else { (1u64 << (elem_size * 8)) - 1 };",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/reference_eval.rs",
+      "group": "rust",
+      "line": 150
+    },
+    {
+      "bounded_evidence": true,
+      "code": "fn mask(start:usize,end:usize)->u64{let lo=u64::MAX<<(start%64);let hi=if end%64==0{u64::MAX}else{(1u64<<(end%64))-1};lo&hi}",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_byte_masks.rs",
+      "group": "rust",
+      "line": 15
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if f.complete&(1u128<<object)!=0{continue;}",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_byte_masks.rs",
+      "group": "rust",
+      "line": 31
+    },
+    {
+      "bounded_evidence": false,
+      "code": "for (object,range) in self.ranges.iter().enumerate(){if objects&(1u128<<object)!=0{if let Some((base,len))=range{if *len!=0{let end=base+len;for word ",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_byte_masks.rs",
+      "group": "rust",
+      "line": 64
+    },
+    {
+      "bounded_evidence": false,
+      "code": "for (object,range) in self.ranges.iter().enumerate(){if keep&(1u128<<object)==0{if let Some((base,len))=range{if *len!=0{let end=base+len;for word in ",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_byte_masks.rs",
+      "group": "rust",
+      "line": 68
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if check && (b..b+n).any(|bit|self.owner_words[bit]&&facts.owners[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,\"resource lifetime: overwriting",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 459
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if (base..base+count).any(|bit|self.owner_words[bit]&&facts.owners[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,format!(\"resource lifetime: li",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 477
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if facts.initialized[bit/64]&(1u64<<(bit%64))==0 {",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 482
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let mask=(u64::MAX << low) & (u64::MAX >> (64-high));",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 519
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let mask=(u64::MAX << low) & (u64::MAX >> (64-high));",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 530
+    },
+    {
+      "bounded_evidence": true,
+      "code": "for bit in base..base+count {if wanted {reference[bit/64]|=1u64<<(bit%64);}else{reference[bit/64]&=!(1u64<<(bit%64));}}",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_init.rs",
+      "group": "rust",
+      "line": 598
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if let Some(id)=def {bits[id/64]&=!(1u64<<(id%64));}",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 259
+    },
+    {
+      "bounded_evidence": true,
+      "code": "for id in use_ids {bits[id/64]|=1u64<<(id%64);}",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 260
+    },
+    {
+      "bounded_evidence": false,
+      "code": "}}self.write(state,1u128<<cell,value,check)?;",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 368
+    },
+    {
+      "bounded_evidence": false,
+      "code": "for (index,a) in words.into_iter().enumerate(){self.write_field(state,1u128<<i,index,a,check)?;}",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1227
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let writes=if memory_result.is_some(){loan_memory.as_ref().map_or(write_places,|m|m.dirty.iter().enumerate().filter(|(_,dirty)|**dirty).fold(0,|bits,(",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1289
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let owner=1u128<<count;count+=1;owners[i]|=owner;owner_fields[i].push((offset,owner));",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1383
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let bit=1u128<<cells;cells+=1;Ok(bit)",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1389
+    },
+    {
+      "bounded_evidence": true,
+      "code": "drop(new_place);while cells<128{allocation_pool|=1u128<<cells;cells+=1;}",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1409
+    },
+    {
+      "bounded_evidence": true,
+      "code": "for step in 0..4{let op=code%6;code/=6;let dst=if alias{0}else{step%2};let other=if alias{0}else{1-dst};let object=1u128<<(dst+1);",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_loan_memory.rs",
+      "group": "rust",
+      "line": 90
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let value=if op==2{m.load(1u128<<(other+1),Some(0),Some(8))}else{Argument {loans:u128::from(borrowed),..Argument::default()}};",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_loan_memory.rs",
+      "group": "rust",
+      "line": 92
+    },
+    {
+      "bounded_evidence": false,
+      "code": "for cell in 0..2{for word in 0..2{assert_eq!(m.load(1u128<<(cell+1),Some(word as u64*8),Some(8)).loans!=0,reference[cell][word],\"seed={seed} alias={al",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_loan_memory.rs",
+      "group": "rust",
+      "line": 96
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if let Some(memory)=&out.memory{loop{let mut more=reachable;for(i,c)in memory.cells.iter().enumerate(){if reachable&(1u128<<i)!=0{more|=c.summary.obje",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 187
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if let Some(memory)=&mut out.memory{memory.stack.clear();for(i,c)in memory.cells.iter_mut().enumerate(){if reachable&(1u128<<i)==0{*c=crate::sir_loan_",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 206
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if let Some(memory)=&cycle.memory{if let Some(target)=&mut caller.memory{for(i,c)in memory.cells.iter().enumerate(){if effects&(1u128<<i)!=0{target.ce",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 419
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if let Some(memory)=&memory{let mut projected=memory.clone();projected.stack.clear();for(i,c)in projected.cells.iter_mut().enumerate(){if (cycle.reach",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 460
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if mask&(1u128<<(2*i+1))!=0{result|=self.facts[a].value;}",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 192
+    },
+    {
+      "bounded_evidence": false,
+      "code": "if mask&(1u128<<(2*i+2))!=0{result|=self.facts[a].memory;}",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 193
+    },
+    {
+      "bounded_evidence": false,
+      "code": "for (i,(_,_,s)) in f.params.iter().enumerate(){let n=locals[*s];a.facts[n]=Fact {value:1u128<<(2*i+1),memory:1u128<<(2*i+2)};for &word in &words[*s]{i",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 271
+    },
+    {
+      "bounded_evidence": false,
+      "code": "((i(0)? as u64) | (1u64 << (i(1)? & 63))) as i64,",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/stdlib.rs",
+      "group": "rust",
+      "line": 1394
+    },
+    {
+      "bounded_evidence": false,
+      "code": "((i(0)? as u64) & !(1u64 << (i(1)? & 63))) as i64,",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/stdlib.rs",
+      "group": "rust",
+      "line": 1397
+    },
+    {
+      "bounded_evidence": false,
+      "code": "((i(0)? as u64) ^ (1u64 << (i(1)? & 63))) as i64,",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/stdlib.rs",
+      "group": "rust",
+      "line": 1400
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let m_full: u32 = ((1u32 << (8 + l)) + (1u32 << l)) / u32::from(d);",
+      "domain": 32,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 1404
+    },
+    {
+      "bounded_evidence": false,
+      "code": "mask |= 1u64 << (t as u32);",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 1456
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let m_u64 = (1u64 << 63) + 1;",
+      "domain": 64,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 2943
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let two63: u128 = 1u128 << 63;",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 2947
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let m128 = ((1u128 << (64 + s)) + d as u128 - 1) / d as u128; // ceil(2^(64+s)/d)",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 3003
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if m128 < (1u128 << 64) {",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 3004
+    },
+    {
+      "bounded_evidence": true,
+      "code": "let e = (m as u128) * (d as u128) - (1u128 << (64 + s)); // m*d - 2^(64+s), in [0, d)",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 3006
+    },
+    {
+      "bounded_evidence": true,
+      "code": "if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {",
+      "domain": 128,
+      "family": "mask",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 3007
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mut body=Vec::new();for index in 0..3{if initial&(1<<index)!=0{body.push(store(0,index as i64));}}",
+      "domain": 64,
+      "family": "mask",
+      "file": "tests/interprocedural_byte_contract_tests.rs",
+      "group": "rust",
+      "line": 284
+    },
+    {
+      "bounded_evidence": false,
+      "code": "let mut initialized=[false;3];for(index,bit)in initialized.iter_mut().enumerate(){*bit=initial&(1<<index)!=0;}",
+      "domain": 64,
+      "family": "mask",
+      "file": "tests/interprocedural_byte_contract_tests.rs",
+      "group": "rust",
+      "line": 286
+    },
+    {
+      "bounded_evidence": false,
+      "code": "assert!(!check_magic_triple_unsigned(d as u64, 1u64 << (64 - k), 0), \"pow2 unsigned admitted: d={d}\");",
+      "domain": 64,
+      "family": "mask",
+      "file": "tests/magic_triple_verifier_tests.rs",
+      "group": "rust",
+      "line": 45
+    },
+    {
+      "bounded_evidence": true,
+      "code": "//! (`1u128 << (2*i+1)`, `1u128 << (2*i+2)`, `src/sir_regions.rs`). The measured",
+      "domain": 128,
+      "family": "mask",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 5
+    },
+    {
+      "capacity": 8192,
+      "code": "let mut bytes: [u8; 8192] = [u8(0); 8192]",
+      "family": "table",
+      "file": "runtime/host/bulk_copy_probe.gld",
+      "group": "gld",
+      "line": 11,
+      "name": "bytes"
+    },
+    {
+      "capacity": 16,
+      "code": "let bytes: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "runtime/host/clock_decode.gld",
+      "group": "gld",
+      "line": 34,
+      "name": "bytes"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut bytes: [u8; 4096] = [u8(0); 4096]",
+      "family": "table",
+      "file": "runtime/host/directory_probe.gld",
+      "group": "gld",
+      "line": 10,
+      "name": "bytes"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut bytes: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "runtime/host/linux_clock.gld",
+      "group": "gld",
+      "line": 7,
+      "name": "bytes"
+    },
+    {
+      "capacity": 48,
+      "code": "let mut bytes: [u8; 48] = [u8(0); 48]",
+      "family": "table",
+      "file": "runtime/host/linux_directory.gld",
+      "group": "gld",
+      "line": 64,
+      "name": "bytes"
+    },
+    {
+      "capacity": 24,
+      "code": "let mut bytes: [u8; 24] = [u8(65); 24]",
+      "family": "table",
+      "file": "runtime/host/linux_directory.gld",
+      "group": "gld",
+      "line": 81,
+      "name": "bytes"
+    },
+    {
+      "capacity": 176,
+      "code": "let mut storage: [u8; 176] = [u8(0); 176]",
+      "family": "table",
+      "file": "runtime/host/linux_elf64_artifact.gld",
+      "group": "gld",
+      "line": 17,
+      "name": "storage"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut bytes: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "runtime/host/linux_metadata.gld",
+      "group": "gld",
+      "line": 42,
+      "name": "bytes"
+    },
+    {
+      "capacity": 143,
+      "code": "let short: [u8; 143] = [u8(0); 143]",
+      "family": "table",
+      "file": "runtime/host/linux_metadata.gld",
+      "group": "gld",
+      "line": 59,
+      "name": "short"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut bytes: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "runtime/host/linux_random_io.gld",
+      "group": "gld",
+      "line": 24,
+      "name": "bytes"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut bytes: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "runtime/host/process_probe.gld",
+      "group": "gld",
+      "line": 5,
+      "name": "bytes"
+    },
+    {
+      "capacity": 262144,
+      "code": "let mut bytes: [u8; 262144] = [u8(0); 262144]",
+      "family": "table",
+      "file": "runtime/host/source_read_probe.gld",
+      "group": "gld",
+      "line": 6,
+      "name": "bytes"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut bytes:[u8;32]=[u8(0);32]",
+      "family": "table",
+      "file": "runtime/host/windows_directory.gld",
+      "group": "gld",
+      "line": 60,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut bytes: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "runtime/host/windows_metadata.gld",
+      "group": "gld",
+      "line": 40,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut bytes: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "runtime/host/windows_metadata.gld",
+      "group": "gld",
+      "line": 69,
+      "name": "bytes"
+    },
+    {
+      "capacity": 72,
+      "code": "let mut bytes: [u8;72] = [u8(0);72]",
+      "family": "table",
+      "file": "runtime/host/windows_path.gld",
+      "group": "gld",
+      "line": 40,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut bytes: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "runtime/host/windows_path.gld",
+      "group": "gld",
+      "line": 99,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut record: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 778,
+      "name": "record"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut copy: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1101,
+      "name": "copy"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut stage: [u8; 4096] = [u8(0); 4096]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1193,
+      "name": "stage"
+    },
+    {
+      "capacity": 390,
+      "code": "let mut stage: [u8; 390] = [u8(0); 390]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1227,
+      "name": "stage"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut bytes: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1344,
+      "name": "bytes"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut bytes: [u8; 512] = [u8(0); 512]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1384,
+      "name": "bytes"
+    },
+    {
+      "capacity": 28,
+      "code": "let mut record: [u8; 28] = [u8(0); 28]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1759,
+      "name": "record"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut record: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 1966,
+      "name": "record"
+    },
+    {
+      "capacity": 514,
+      "code": "let mut frame:[u8;514]=[u8(0);514]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2294,
+      "name": "frame"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut reply:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2311,
+      "name": "reply"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut packet:[u8;512]=[u8(0);512]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2352,
+      "name": "packet"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut reply:[u8;512]=[u8(0);512]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2367,
+      "name": "reply"
+    },
+    {
+      "capacity": 253,
+      "code": "let mut alias:[u8;253]=[u8(0);253]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2383,
+      "name": "alias"
+    },
+    {
+      "capacity": 253,
+      "code": "let mut current:[u8;253]=[u8(0);253]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2384,
+      "name": "current"
+    },
+    {
+      "capacity": 16,
+      "code": "let path:[u8;16]=[u8(47),u8(101),u8(116),u8(99),u8(47),u8(114),u8(101),u8(115),u8(111),u8(108),u8(118),u8(46),u8(99),u8(111),u8(110),u8(102)]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2525,
+      "name": "path"
+    },
+    {
+      "capacity": 4097,
+      "code": "let mut buf:[u8;4097]=[u8(0);4097]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2528,
+      "name": "buf"
+    },
+    {
+      "capacity": 253,
+      "code": "let mut candidate:[u8;253]=[u8(0);253]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2671,
+      "name": "candidate"
+    },
+    {
+      "capacity": 16385,
+      "code": "let mut buf:[u8;16385]=[u8(0);16385]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2816,
+      "name": "buf"
+    },
+    {
+      "capacity": 255,
+      "code": "let mut copy: [u8;255] = [u8(0);255]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2859,
+      "name": "copy"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut pcopy: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 2907,
+      "name": "pcopy"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut bytes: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 3429,
+      "name": "bytes"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut snapshot: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 3449,
+      "name": "snapshot"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut bytes: [u8; 32] = [u8(0); 32]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 3606,
+      "name": "bytes"
+    },
+    {
+      "capacity": 112,
+      "code": "let mut bytes: [u8; 112] = [u8(0); 112]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4021,
+      "name": "bytes"
+    },
+    {
+      "capacity": 56,
+      "code": "let mut bytes: [u8; 56] = [u8(0); 56]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4310,
+      "name": "bytes"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut bytes: [u8; 256] = [u8(0); 256]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4461,
+      "name": "bytes"
+    },
+    {
+      "capacity": 120,
+      "code": "let mut bytes: [u8; 120] = [u8(0); 120]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4545,
+      "name": "bytes"
+    },
+    {
+      "capacity": 416,
+      "code": "let mut record: [u8; 416] = [u8(0); 416]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4880,
+      "name": "record"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut info: [u8; 128] = [u8(0); 128]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 4963,
+      "name": "info"
+    },
+    {
+      "capacity": 56,
+      "code": "let mut record: [u8; 56] = [u8(0); 56]",
+      "family": "table",
+      "file": "runtime/std_os_linux.gld",
+      "group": "gld",
+      "line": 5083,
+      "name": "record"
+    },
+    {
+      "capacity": 300,
+      "code": "let mut input: [u8; 300] = [u8(0); 300]",
+      "family": "table",
+      "file": "selfhost/core/interner.gld",
+      "group": "gld",
+      "line": 480,
+      "name": "input"
+    },
+    {
+      "capacity": 257,
+      "code": "let mut expected: [int; 257] = [0; 257]",
+      "family": "table",
+      "file": "selfhost/core/native_tests.gld",
+      "group": "gld",
+      "line": 214,
+      "name": "expected"
+    },
+    {
+      "capacity": 65,
+      "code": "let mut expected: [int; 65] = [0; 65]",
+      "family": "table",
+      "file": "selfhost/core/native_tests.gld",
+      "group": "gld",
+      "line": 243,
+      "name": "expected"
+    },
+    {
+      "capacity": 8192,
+      "code": "let mut storage: [u8; 8192] = [u8(0); 8192]",
+      "family": "table",
+      "file": "selfhost/driver/artifact_copy.gld",
+      "group": "gld",
+      "line": 10,
+      "name": "storage"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut record: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "selfhost/driver/project_binding.gld",
+      "group": "gld",
+      "line": 137,
+      "name": "record"
+    },
+    {
+      "capacity": 96,
+      "code": "let mut raw: [u8; 96] = [u8(0); 96]",
+      "family": "table",
+      "file": "selfhost/driver/project_binding.gld",
+      "group": "gld",
+      "line": 201,
+      "name": "raw"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut table: [int; 16] = [0; 16]",
+      "family": "table",
+      "file": "selfhost/driver/project_binding.gld",
+      "group": "gld",
+      "line": 215,
+      "name": "table"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut raw: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_binding.gld",
+      "group": "gld",
+      "line": 265,
+      "name": "raw"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut raw: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "selfhost/driver/project_binding.gld",
+      "group": "gld",
+      "line": 318,
+      "name": "raw"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut paths: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 7,
+      "name": "paths"
+    },
+    {
+      "capacity": 262144,
+      "code": "let mut sources: [u8; 262144] = [u8(0); 262144]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 8,
+      "name": "sources"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut nodes: [int; 512] = [0; 512]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 9,
+      "name": "nodes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut stack: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 11,
+      "name": "stack"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut order: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 12,
+      "name": "order"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut scratch: [u8; 4096] = [u8(0); 4096]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle.gld",
+      "group": "gld",
+      "line": 13,
+      "name": "scratch"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut paths: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 24,
+      "name": "paths"
+    },
+    {
+      "capacity": 262144,
+      "code": "let mut sources: [u8; 262144] = [u8(0); 262144]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 25,
+      "name": "sources"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut nodes: [int; 512] = [0; 512]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 26,
+      "name": "nodes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut stack: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 28,
+      "name": "stack"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut order: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 29,
+      "name": "order"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut scratch: [u8; 4096] = [u8(0); 4096]",
+      "family": "table",
+      "file": "selfhost/driver/project_bundle_diagnostic.gld",
+      "group": "gld",
+      "line": 30,
+      "name": "scratch"
+    },
+    {
+      "capacity": 20,
+      "code": "let mut digits: [u8; 20] = [u8(0); 20]",
+      "family": "table",
+      "file": "selfhost/driver/project_diagnostic.gld",
+      "group": "gld",
+      "line": 3,
+      "name": "digits"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut arguments: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "selfhost/driver/project_driver.gld",
+      "group": "gld",
+      "line": 59,
+      "name": "arguments"
+    },
+    {
+      "capacity": 8192,
+      "code": "let mut scratch: [u8; 8192] = [u8(0); 8192]",
+      "family": "table",
+      "file": "selfhost/driver/project_driver_run.gld",
+      "group": "gld",
+      "line": 48,
+      "name": "scratch"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut metadata: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "selfhost/driver/project_loader.gld",
+      "group": "gld",
+      "line": 16,
+      "name": "metadata"
+    },
+    {
+      "capacity": 24,
+      "code": "let bytes: [u8; 24] = [u8(0); 24]",
+      "family": "table",
+      "file": "selfhost/driver/project_map_artifact.gld",
+      "group": "gld",
+      "line": 117,
+      "name": "bytes"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut bytes: [u8; 512] = [u8(0); 512]",
+      "family": "table",
+      "file": "selfhost/driver/project_scan.gld",
+      "group": "gld",
+      "line": 162,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut bytes: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "selfhost/driver/project_scan.gld",
+      "group": "gld",
+      "line": 186,
+      "name": "bytes"
+    },
+    {
+      "capacity": 20,
+      "code": "let mut digits: [u8; 20] = [u8(0); 20]",
+      "family": "table",
+      "file": "selfhost/driver/project_source_diagnostic.gld",
+      "group": "gld",
+      "line": 13,
+      "name": "digits"
+    },
+    {
+      "capacity": 16,
+      "code": "let nodes: [int; 16] = [1, 1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 1, 1, 1, 0, 2]",
+      "family": "table",
+      "file": "selfhost/driver/project_source_map.gld",
+      "group": "gld",
+      "line": 174,
+      "name": "nodes"
+    },
+    {
+      "capacity": 2050,
+      "code": "let mut bytes:[u8;2050]=[u8(71);2050]",
+      "family": "table",
+      "file": "selfhost/r1/windows/directory_probe.gld",
+      "group": "gld",
+      "line": 22,
+      "name": "bytes"
+    },
+    {
+      "capacity": 66,
+      "code": "let mut raw: [u8; 66] = [u8(71);66]",
+      "family": "table",
+      "file": "selfhost/r1/windows/metadata_probe.gld",
+      "group": "gld",
+      "line": 27,
+      "name": "raw"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut bytes: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "selfhost/r1/windows/process_probe.gld",
+      "group": "gld",
+      "line": 5,
+      "name": "bytes"
+    },
+    {
+      "capacity": 20,
+      "code": "let mut digits: [u8; 20] = [u8(0); 20]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_diagnostic.gld",
+      "group": "gld",
+      "line": 19,
+      "name": "digits"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut arguments: [u8; 65536] = [u8(0); 65536]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_driver.gld",
+      "group": "gld",
+      "line": 57,
+      "name": "arguments"
+    },
+    {
+      "capacity": 8192,
+      "code": "let mut scratch: [u8; 8192] = [u8(0); 8192]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_driver_run.gld",
+      "group": "gld",
+      "line": 51,
+      "name": "scratch"
+    },
+    {
+      "capacity": 24,
+      "code": "let bytes: [u8; 24] = [u8(0); 24]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_map_artifact.gld",
+      "group": "gld",
+      "line": 117,
+      "name": "bytes"
+    },
+    {
+      "capacity": 32768,
+      "code": "let mut bytes: [u8; 32768] = [u8(0); 32768]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_scan.gld",
+      "group": "gld",
+      "line": 165,
+      "name": "bytes"
+    },
+    {
+      "capacity": 32768,
+      "code": "let mut parent_bytes: [u8; 32768] = [u8(0); 32768]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_scan.gld",
+      "group": "gld",
+      "line": 174,
+      "name": "parent_bytes"
+    },
+    {
+      "capacity": 32768,
+      "code": "let mut child_bytes: [u8; 32768] = [u8(0); 32768]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_scan.gld",
+      "group": "gld",
+      "line": 175,
+      "name": "child_bytes"
+    },
+    {
+      "capacity": 20,
+      "code": "let mut digits: [u8; 20] = [u8(0); 20]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_source_diagnostic.gld",
+      "group": "gld",
+      "line": 14,
+      "name": "digits"
+    },
+    {
+      "capacity": 16,
+      "code": "let nodes: [int; 16] = [1, 1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 1, 1, 1, 0, 2]",
+      "family": "table",
+      "file": "selfhost/r1/windows/windows_project_source_map.gld",
+      "group": "gld",
+      "line": 174,
+      "name": "nodes"
+    },
+    {
+      "capacity": 32,
+      "code": "let powers: [int;32] = [1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,",
+      "family": "table",
+      "file": "selfhost/tests/windows/parity_record.gld",
+      "group": "gld",
+      "line": 82,
+      "name": "powers"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut buffer: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "selfhost/tests/windows/parity_record.gld",
+      "group": "gld",
+      "line": 302,
+      "name": "buffer"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut bytes: [u8;256] = [u8(0);256]",
+      "family": "table",
+      "file": "selfhost/tests/windows/parity_record.gld",
+      "group": "gld",
+      "line": 350,
+      "name": "bytes"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut bytes: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "selfhost/tests/windows/parity_record.gld",
+      "group": "gld",
+      "line": 421,
+      "name": "bytes"
+    },
+    {
+      "capacity": 256,
+      "code": "let empty: [u8;256] = [u8(0);256]",
+      "family": "table",
+      "file": "selfhost/tests/windows/parity_record.gld",
+      "group": "gld",
+      "line": 477,
+      "name": "empty"
+    },
+    {
+      "capacity": 256,
+      "code": "//!   +0x4020 io handle    : [ handle ; 256 ]  (task handle per pollfd slot)",
+      "family": "table",
+      "file": "src/async_scheduler_x86.rs",
+      "group": "rust",
+      "line": 15,
+      "name": "handle"
+    },
+    {
+      "capacity": 16,
+      "code": "const PAR_TEMP_QWORDS: usize = 16;",
+      "family": "table",
+      "file": "src/codegen_x86_64.rs",
+      "group": "rust",
+      "line": 97,
+      "name": "PAR_TEMP_QWORDS"
+    },
+    {
+      "capacity": 64,
+      "code": "const K: [u32; 64] = [",
+      "family": "table",
+      "file": "src/frontend.rs",
+      "group": "rust",
+      "line": 728,
+      "name": "K"
+    },
+    {
+      "capacity": 512,
+      "code": "bytes: [u8; 512],",
+      "family": "table",
+      "file": "src/frontend_v10_intrinsics.rs",
+      "group": "rust",
+      "line": 53,
+      "name": "bytes"
+    },
+    {
+      "capacity": 512,
+      "code": "const MAX_FUTAMURA_CFG_STATES: usize = 512;",
+      "family": "table",
+      "file": "src/futamura.rs",
+      "group": "rust",
+      "line": 30,
+      "name": "MAX_FUTAMURA_CFG_STATES"
+    },
+    {
+      "capacity": 512,
+      "code": "pub const INVOCATION_MAX_NESTING_DEPTH: usize = 512;",
+      "family": "table",
+      "file": "src/input_budgets.rs",
+      "group": "rust",
+      "line": 24,
+      "name": "INVOCATION_MAX_NESTING_DEPTH"
+    },
+    {
+      "capacity": 1024,
+      "code": "pub const IMPORT_MAX_MODULES: usize = 1024;",
+      "family": "table",
+      "file": "src/input_budgets.rs",
+      "group": "rust",
+      "line": 46,
+      "name": "IMPORT_MAX_MODULES"
+    },
+    {
+      "capacity": 64,
+      "code": "pub const IMPORT_MAX_DEPTH: usize = 64;",
+      "family": "table",
+      "file": "src/input_budgets.rs",
+      "group": "rust",
+      "line": 47,
+      "name": "IMPORT_MAX_DEPTH"
+    },
+    {
+      "capacity": 64,
+      "code": "pub const FUZZER_DEFAULT_PROGRAMS: usize = 64;",
+      "family": "table",
+      "file": "src/input_budgets.rs",
+      "group": "rust",
+      "line": 58,
+      "name": "FUZZER_DEFAULT_PROGRAMS"
+    },
+    {
+      "capacity": 128,
+      "code": "const MAX_DEPTH: usize = 128;",
+      "family": "table",
+      "file": "src/lazy_syntax.rs",
+      "group": "rust",
+      "line": 8,
+      "name": "MAX_DEPTH"
+    },
+    {
+      "capacity": 16,
+      "code": "const POW10: [f64; 16] = [",
+      "family": "table",
+      "file": "src/lexer.rs",
+      "group": "rust",
+      "line": 1192,
+      "name": "POW10"
+    },
+    {
+      "capacity": 64,
+      "code": "pub(crate) const PAR_MAX_WORKERS: usize = 64;",
+      "family": "table",
+      "file": "src/par_threads_x86.rs",
+      "group": "rust",
+      "line": 33,
+      "name": "PAR_MAX_WORKERS"
+    },
+    {
+      "capacity": 16,
+      "code": "pub(crate) const PAR_RECORD_STRIDE: usize = 16;",
+      "family": "table",
+      "file": "src/par_threads_x86.rs",
+      "group": "rust",
+      "line": 37,
+      "name": "PAR_RECORD_STRIDE"
+    },
+    {
+      "capacity": 34,
+      "code": "const IMPORT_COUNT: usize = 34;",
+      "family": "table",
+      "file": "src/pe64.rs",
+      "group": "rust",
+      "line": 56,
+      "name": "IMPORT_COUNT"
+    },
+    {
+      "capacity": 8192,
+      "code": "const READ_BUFFER_SIZE: usize = 8192;",
+      "family": "table",
+      "file": "src/process_budget.rs",
+      "group": "rust",
+      "line": 18,
+      "name": "READ_BUFFER_SIZE"
+    },
+    {
+      "capacity": 22,
+      "code": "const POOL: [i64; 22] = [",
+      "family": "table",
+      "file": "src/reference_eval.rs",
+      "group": "rust",
+      "line": 772,
+      "name": "POOL"
+    },
+    {
+      "capacity": 512,
+      "code": "const MAX_OPS:usize=512;",
+      "family": "table",
+      "file": "src/sir_param_contracts.rs",
+      "group": "rust",
+      "line": 7,
+      "name": "MAX_OPS"
+    },
+    {
+      "capacity": 16,
+      "code": "struct ArrayList { items: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2120,
+      "name": "items"
+    },
+    {
+      "capacity": 16,
+      "code": "struct MultiArrayList { keys: [int; 16], vals: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2124,
+      "name": "keys"
+    },
+    {
+      "capacity": 16,
+      "code": "struct MultiArrayList { keys: [int; 16], vals: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2124,
+      "name": "vals"
+    },
+    {
+      "capacity": 16,
+      "code": "struct HashMap { keys: [int; 16], vals: [int; 16], states: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2220,
+      "name": "states"
+    },
+    {
+      "capacity": 16,
+      "code": "struct StringHashMap { hashes: [int; 16], vals: [int; 16], states: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2224,
+      "name": "hashes"
+    },
+    {
+      "capacity": 16,
+      "code": "struct Deque { buf: [int; 16], head: int, len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2422,
+      "name": "buf"
+    },
+    {
+      "capacity": 16,
+      "code": "struct PriorityQueue { heap: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2424,
+      "name": "heap"
+    },
+    {
+      "capacity": 16,
+      "code": "struct SinglyLinkedList { vals: [int; 16], next_idx: [int; 16], head: int, free_top: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2426,
+      "name": "next_idx"
+    },
+    {
+      "capacity": 16,
+      "code": "struct DoublyLinkedList { vals: [int; 16], prev_idx: [int; 16], next_idx: [int; 16], head: int, tail: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2427,
+      "name": "prev_idx"
+    },
+    {
+      "capacity": 16,
+      "code": "struct Treap { keys: [int; 16], prios: [int; 16], left: [int; 16], right: [int; 16], root: int, len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2428,
+      "name": "prios"
+    },
+    {
+      "capacity": 16,
+      "code": "struct Treap { keys: [int; 16], prios: [int; 16], left: [int; 16], right: [int; 16], root: int, len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2428,
+      "name": "left"
+    },
+    {
+      "capacity": 16,
+      "code": "struct Treap { keys: [int; 16], prios: [int; 16], left: [int; 16], right: [int; 16], root: int, len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2428,
+      "name": "right"
+    },
+    {
+      "capacity": 16,
+      "code": "struct EnumArray { values: [int; 16] }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 2555,
+      "name": "values"
+    },
+    {
+      "capacity": 16,
+      "code": "struct Histogram { buckets: [int; 16], total: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 5335,
+      "name": "buckets"
+    },
+    {
+      "capacity": 16,
+      "code": "struct DisjointSet { parent: [int; 16], size: [int; 16] }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 5686,
+      "name": "parent"
+    },
+    {
+      "capacity": 16,
+      "code": "struct DisjointSet { parent: [int; 16], size: [int; 16] }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 5686,
+      "name": "size"
+    },
+    {
+      "capacity": 16,
+      "code": "struct FenwickTree { tree: [int; 16], len: int }",
+      "family": "table",
+      "file": "src/std_catalog.rs",
+      "group": "rust",
+      "line": 5687,
+      "name": "tree"
+    },
+    {
+      "capacity": 32,
+      "code": "const TEST_VECTORS: [i64; 32] = [",
+      "family": "table",
+      "file": "src/stoke.rs",
+      "group": "rust",
+      "line": 215,
+      "name": "TEST_VECTORS"
+    },
+    {
+      "capacity": 256,
+      "code": "const DENSE_MAX_VALUES: usize = 256;",
+      "family": "table",
+      "file": "src/superopt.rs",
+      "group": "rust",
+      "line": 3269,
+      "name": "DENSE_MAX_VALUES"
+    },
+    {
+      "capacity": 16,
+      "code": "const DENSE_MAX_SEGMENT: usize = 16;",
+      "family": "table",
+      "file": "src/superopt.rs",
+      "group": "rust",
+      "line": 3271,
+      "name": "DENSE_MAX_SEGMENT"
+    },
+    {
+      "capacity": 2048,
+      "code": "const FUNCTION_CACHE_ENTRY_CAP: usize = 2048;",
+      "family": "table",
+      "file": "src/tiers.rs",
+      "group": "rust",
+      "line": 26,
+      "name": "FUNCTION_CACHE_ENTRY_CAP"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut arr: [int; 16] = [0; 16];",
+      "family": "table",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 1537,
+      "name": "arr"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut brr: [int; 16] = [2; 16];",
+      "family": "table",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 1538,
+      "name": "brr"
+    },
+    {
+      "capacity": 32,
+      "code": "pub const EXPR_CAPSULE_CASES: usize = 32;",
+      "family": "table",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 2648,
+      "name": "EXPR_CAPSULE_CASES"
+    },
+    {
+      "capacity": 24,
+      "code": "pub(crate) const EXPR_CAPSULE_CORPUS: [i64; 24] = [",
+      "family": "table",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 2652,
+      "name": "EXPR_CAPSULE_CORPUS"
+    },
+    {
+      "capacity": 64,
+      "code": "const LEA_NORM_CAP: usize = 64;",
+      "family": "table",
+      "file": "src/trust.rs",
+      "group": "rust",
+      "line": 4056,
+      "name": "LEA_NORM_CAP"
+    },
+    {
+      "capacity": 31,
+      "code": "let mut src=String::from(\"fn main()->int {\\nlet mut state:[int;31]=[0;31]\\nlet mut data:[int;8]=[0;8]\\nassert(std.heap.buddy_pool_init(&mut state,8)==",
+      "family": "table",
+      "file": "tests/allocator_policy_tests.rs",
+      "group": "rust",
+      "line": 165,
+      "name": "state"
+    },
+    {
+      "capacity": 19,
+      "code": "let mut src=String::from(\"fn main()->int{\\nlet mut s:[int;19]=[0;19]\\nlet data:[int;32]=[0;32]\\nassert(std.heap.ticket_arena_init(&mut s,32,4)==0)\\n\")",
+      "family": "table",
+      "file": "tests/allocator_policy_tests.rs",
+      "group": "rust",
+      "line": 230,
+      "name": "s"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut src=String::from(\"fn main()->int{\\nlet mut s:[int;19]=[0;19]\\nlet data:[int;32]=[0;32]\\nassert(std.heap.ticket_arena_init(&mut s,32,4)==0)\\n\")",
+      "family": "table",
+      "file": "tests/allocator_policy_tests.rs",
+      "group": "rust",
+      "line": 230,
+      "name": "data"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut storage:[int;40]=[0;40]",
+      "family": "table",
+      "file": "tests/allocator_runtime_tests.rs",
+      "group": "rust",
+      "line": 147,
+      "name": "storage"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut argv:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 47,
+      "name": "argv"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut scratch:[u8;512]=[u8(0);512]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 102,
+      "name": "scratch"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut image:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 129,
+      "name": "image"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut paths:[u8;4096]=[u8(90);4096]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 130,
+      "name": "paths"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut sources:[u8;4096]=[u8(90);4096]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 131,
+      "name": "sources"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut nodes:[int;128]=[90;128]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 132,
+      "name": "nodes"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut order:[int;16]=[90;16]",
+      "family": "table",
+      "file": "tests/artifact_runtime_tests.rs",
+      "group": "rust",
+      "line": 133,
+      "name": "order"
+    },
+    {
+      "capacity": 16,
+      "code": "for expr in [\"host_clock_read()\",\"host_clock_read(1)\",\"host_clock_read(1,&mut bytes,0)\",\"host_clock_read(true,&mut bytes)\",\"host_clock_read(1,&bytes)\"",
+      "family": "table",
+      "file": "tests/clock_runtime_tests.rs",
+      "group": "rust",
+      "line": 13,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut storage:[u8;64]=[u8(90);64]",
+      "family": "table",
+      "file": "tests/clock_runtime_tests.rs",
+      "group": "rust",
+      "line": 70,
+      "name": "storage"
+    },
+    {
+      "capacity": 32,
+      "code": "let source=\"fn main()->int{let mut bytes:[u8;32]=[u8(90);32]\\nlet result=host_clock_read(1,&mut bytes)\\nassert(result==-38)\\nfor i in 0..32{assert(byt",
+      "family": "table",
+      "file": "tests/clock_runtime_tests.rs",
+      "group": "rust",
+      "line": 118,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut values: [int; 64] = [0; 64]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1648,
+      "name": "values"
+    },
+    {
+      "capacity": 17,
+      "code": "let mut odd: [int; 17] = [0; 17]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1652,
+      "name": "odd"
+    },
+    {
+      "capacity": 100,
+      "code": "let mut a100: [int; 100] = [0; 100]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1759,
+      "name": "a100"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut bytes: [u8; 128] = [u8(3); 128]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1840,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut ids: [u23; 64] = [u23(1000); 64]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1846,
+      "name": "ids"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut vals: [f32; 16] = [f32(1.5); 16]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 1852,
+      "name": "vals"
+    },
+    {
+      "capacity": 26,
+      "code": "const GCD_PROG: [int; 26] = [",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 3007,
+      "name": "GCD_PROG"
+    },
+    {
+      "capacity": 29,
+      "code": "const PROG_A: [int; 29] = [",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 3303,
+      "name": "PROG_A"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut buf: [u8; 32] = [0; 32]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 4853,
+      "name": "buf"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut buf: [u8; 16] = [0; 16]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 4941,
+      "name": "buf"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut rbuf: [u8; 64] = [u8(0); 64]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7269,
+      "name": "rbuf"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut sbuf: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7273,
+      "name": "sbuf"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut sbuf2: [u8; 32] = [u8(0); 32]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7326,
+      "name": "sbuf2"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut bbuf: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7357,
+      "name": "bbuf"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut dbuf0: [u8; 256] = [u8(0); 256]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7373,
+      "name": "dbuf0"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut dbuf: [u8; 256] = [u8(0); 256]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7377,
+      "name": "dbuf"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut lbuf: [u8; 32] = [u8(0); 32]",
+      "family": "table",
+      "file": "tests/compiler_tests.rs",
+      "group": "rust",
+      "line": 7402,
+      "name": "lbuf"
+    },
+    {
+      "capacity": 24,
+      "code": "assert!(compile(&format!(\"fn main()->int {{let mut bytes:[u8;24]=[u8(0);24]\\nreturn {expr}}}\"),OptTier::O0,TargetOs::LinuxX86_64).is_err(),\"{expr}\");",
+      "family": "table",
+      "file": "tests/directory_runtime_tests.rs",
+      "group": "rust",
+      "line": 13,
+      "name": "bytes"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut bytes:[u8;128]=[u8(90);128]",
+      "family": "table",
+      "file": "tests/directory_runtime_tests.rs",
+      "group": "rust",
+      "line": 91,
+      "name": "bytes"
+    },
+    {
+      "capacity": 65537,
+      "code": "let mut oversized:[u8;65537]=[u8(0);65537]",
+      "family": "table",
+      "file": "tests/directory_runtime_tests.rs",
+      "group": "rust",
+      "line": 104,
+      "name": "oversized"
+    },
+    {
+      "capacity": 48,
+      "code": "let tmp=Temp::new();for(n,(bytes,at,used))in cases.into_iter().enumerate(){let expected=reference(&bytes,at,used);let literal=bytes.iter().map(|b|form",
+      "family": "table",
+      "file": "tests/directory_runtime_tests.rs",
+      "group": "rust",
+      "line": 153,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let d:[u8;64]=[u8(97);64]",
+      "family": "table",
+      "file": "tests/dns_tests.rs",
+      "group": "rust",
+      "line": 184,
+      "name": "d"
+    },
+    {
+      "capacity": 254,
+      "code": "let e:[u8;254]=[u8(97);254]",
+      "family": "table",
+      "file": "tests/dns_tests.rs",
+      "group": "rust",
+      "line": 185,
+      "name": "e"
+    },
+    {
+      "capacity": 128,
+      "code": "let a: [int; 128] = [1; 128]",
+      "family": "table",
+      "file": "tests/full_array_reduction_tests.rs",
+      "group": "rust",
+      "line": 429,
+      "name": "a"
+    },
+    {
+      "capacity": 16,
+      "code": "let src=\"fn main() -> int { let mut bytes:[u8;16]=[u8(0);16]\\nlet data: &mut [u8]=&mut bytes\\nreturn host_read(0,data,0,16) }\";",
+      "family": "table",
+      "file": "tests/host_bulk_tests.rs",
+      "group": "rust",
+      "line": 33,
+      "name": "bytes"
+    },
+    {
+      "capacity": 262144,
+      "code": "let src=format!(\"{wrappers}\\nfn main() -> int {{ let bytes:[u8;262144]=[u8(65);262144]\\nlet result=host_write_all(1,&bytes,0,262144)\\nassert(result.is",
+      "family": "table",
+      "file": "tests/host_bulk_tests.rs",
+      "group": "rust",
+      "line": 154,
+      "name": "bytes"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut out:[u8;40]=[u8(88);40]",
+      "family": "table",
+      "file": "tests/ip_address_parse_tests.rs",
+      "group": "rust",
+      "line": 36,
+      "name": "out"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut out2:[u8;40]=[u8(88);40]",
+      "family": "table",
+      "file": "tests/ip_address_parse_tests.rs",
+      "group": "rust",
+      "line": 42,
+      "name": "out2"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut buffer:[u8;40]=[u8(0);40]",
+      "family": "table",
+      "file": "tests/ip_address_parse_tests.rs",
+      "group": "rust",
+      "line": 62,
+      "name": "buffer"
+    },
+    {
+      "capacity": 32,
+      "code": "let values:[int;32]=[{vals}]",
+      "family": "table",
+      "file": "tests/ip_address_parse_tests.rs",
+      "group": "rust",
+      "line": 73,
+      "name": "values"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut data:[u8;4096]=[u8(170);4096]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 390,
+      "name": "data"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut pat:[u8;256]=[u8(0);256]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 479,
+      "name": "pat"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut got:[u8;256]=[u8(0);256]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 494,
+      "name": "got"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut got2:[u8;256]=[u8(0);256]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 537,
+      "name": "got2"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut pat:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 601,
+      "name": "pat"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut got:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 620,
+      "name": "got"
+    },
+    {
+      "capacity": 100,
+      "code": "let mut pat:[u8;100]=[u8(77);100]",
+      "family": "table",
+      "file": "tests/linux_alloc_time_stage10_tests.rs",
+      "group": "rust",
+      "line": 1015,
+      "name": "pat"
+    },
+    {
+      "capacity": 390,
+      "code": "\"fn main()->int {{ let p:[u8;5]=[u8(76),u8(105),u8(110),u8(117),u8(120)]\\nlet mut out:[u8;390]=[u8(0);390]\\nlet result={expression}\\nreturn 0 }}\");",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 49,
+      "name": "out"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut gbuf: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 258,
+      "name": "gbuf"
+    },
+    {
+      "capacity": 4097,
+      "code": "let mut huge: [u8;4097] = [u8(170);4097]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 295,
+      "name": "huge"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut full: [u8;4096] = [u8(0);4096]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 310,
+      "name": "full"
+    },
+    {
+      "capacity": 390,
+      "code": "let mut ubuf: [u8;390] = [u8(0);390]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 333,
+      "name": "ubuf"
+    },
+    {
+      "capacity": 389,
+      "code": "let mut tiny: [u8;389] = [u8(170);389]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 370,
+      "name": "tiny"
+    },
+    {
+      "capacity": 500,
+      "code": "let mut big: [u8;500] = [u8(170);500]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 376,
+      "name": "big"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut tiny: [u8;64] = [u8(65);64]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 402,
+      "name": "tiny"
+    },
+    {
+      "capacity": 65,
+      "code": "let mut slot: [u8;65] = [u8(0);65]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 407,
+      "name": "slot"
+    },
+    {
+      "capacity": 130,
+      "code": "let mut half: [u8;130] = [u8(0);130]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 411,
+      "name": "half"
+    },
+    {
+      "capacity": 389,
+      "code": "let mut small: [u8;389] = [u8(0);389]",
+      "family": "table",
+      "file": "tests/linux_cwd_uname_tests.rs",
+      "group": "rust",
+      "line": 485,
+      "name": "small"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut none:[u8;32]=[u8(7);32]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 24,
+      "name": "none"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut out:[u8;64]=[u8(0);64]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 27,
+      "name": "out"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut b:[u8;64]=[u8(0);64]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 57,
+      "name": "b"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut b32:[u8;32]=[u8(0);32]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 73,
+      "name": "b32"
+    },
+    {
+      "capacity": 31,
+      "code": "let mut short:[u8;31]=[u8(0);31]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 74,
+      "name": "short"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut b:[u8;32]=[u8(0);32]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 218,
+      "name": "b"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut neg:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 229,
+      "name": "neg"
+    },
+    {
+      "capacity": 20,
+      "code": "let mut short:[u8;20]=[u8(0);20]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 233,
+      "name": "short"
+    },
+    {
+      "capacity": 160,
+      "code": "let mut cmd:[u8;160]=[u8(0);160]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 381,
+      "name": "cmd"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut argv:[u8;128]=[u8(0);128]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 392,
+      "name": "argv"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut g:[u8;32]=[u8(170);32]",
+      "family": "table",
+      "file": "tests/linux_epoll_timerfd_tests.rs",
+      "group": "rust",
+      "line": 453,
+      "name": "g"
+    },
+    {
+      "capacity": 144,
+      "code": "let source = format!(\"fn main()->int {{ let p:[u8;1]=[u8(65)]\\nlet mut out:[u8;144]=[u8(0);144]\\nlet result={expression}\\nreturn 0 }}\");",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 14,
+      "name": "out"
+    },
+    {
+      "capacity": 4096,
+      "code": "let long:[u8;4096]=[u8(65);4096]",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 39,
+      "name": "long"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut failed:[u8;144]=[u8(91);144]",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 40,
+      "name": "failed"
+    },
+    {
+      "capacity": 143,
+      "code": "let mut short:[u8;143]=[u8(88);143]",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 46,
+      "name": "short"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut record:[u8;144]=[u8(91);144]",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 74,
+      "name": "record"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut stat:[u8;144]=[u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 117,
+      "name": "stat"
+    },
+    {
+      "capacity": 144,
+      "code": "let source=format!(\"fn main()->int {{ let p:[u8;1]=[u8(1)]\\nlet mut words:[int;144]=[0;144]\\nlet r={expression}\\nreturn 0 }}\");",
+      "family": "table",
+      "file": "tests/linux_file_stage4_tests.rs",
+      "group": "rust",
+      "line": 183,
+      "name": "words"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut out: [u8;32] = [u8(170);32]",
+      "family": "table",
+      "file": "tests/linux_getrandom_tests.rs",
+      "group": "rust",
+      "line": 202,
+      "name": "out"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut b: [u8;32] = [u8(170);32]",
+      "family": "table",
+      "file": "tests/linux_getrandom_tests.rs",
+      "group": "rust",
+      "line": 212,
+      "name": "b"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut c: [u8;32] = [u8(170);32]",
+      "family": "table",
+      "file": "tests/linux_getrandom_tests.rs",
+      "group": "rust",
+      "line": 220,
+      "name": "c"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut a: [u8;32] = [u8(170);32]",
+      "family": "table",
+      "file": "tests/linux_getrandom_tests.rs",
+      "group": "rust",
+      "line": 243,
+      "name": "a"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut wrong: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 71,
+      "name": "wrong"
+    },
+    {
+      "capacity": 262144,
+      "code": "let mut out: [u8;262144] = [u8(0);262144]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 211,
+      "name": "out"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut raw: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 246,
+      "name": "raw"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut raw: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 270,
+      "name": "raw"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut short: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 273,
+      "name": "short"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut exact: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 276,
+      "name": "exact"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut abuf: [u8;512] = [u8(0);512]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 295,
+      "name": "abuf"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut b16: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 717,
+      "name": "b16"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut b144: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 720,
+      "name": "b144"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut b40: [u8;40] = [u8(0);40]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 729,
+      "name": "b40"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut b16b: [u8;16] = [u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 734,
+      "name": "b16b"
+    },
+    {
+      "capacity": 40,
+      "code": "let mut b40b: [u8;40] = [u8(0);40]",
+      "family": "table",
+      "file": "tests/linux_identity_tests.rs",
+      "group": "rust",
+      "line": 737,
+      "name": "b40b"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut data:[u8;512]=[u8(99);512]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 28,
+      "name": "data"
+    },
+    {
+      "capacity": 48,
+      "code": "let mut b:[u8;48]=[u8(0);48]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 54,
+      "name": "b"
+    },
+    {
+      "capacity": 272,
+      "code": "let pre=\"let h=new Inotify {value:0}; let path:[u8;1]=[u8(65)]; let w=new InotifyWatch {value:0,source:0}; let mut b:[u8;272]=[u8(0);272]; \";",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 78,
+      "name": "b"
+    },
+    {
+      "capacity": 4095,
+      "code": "let allowed:[u8;4095]=[u8(65);4095]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 102,
+      "name": "allowed"
+    },
+    {
+      "capacity": 4096,
+      "code": "let long:[u8;4096]=[u8(65);4096]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 104,
+      "name": "long"
+    },
+    {
+      "capacity": 271,
+      "code": "let mut short:[u8;271]=[u8(7);271]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 106,
+      "name": "short"
+    },
+    {
+      "capacity": 1024,
+      "code": "let mut data:[u8;1024]=[u8(0);1024]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 142,
+      "name": "data"
+    },
+    {
+      "capacity": 272,
+      "code": "let mut data:[u8;272]=[u8(0);272]",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 179,
+      "name": "data"
+    },
+    {
+      "capacity": 66,
+      "code": "let mut bytes:[u8;66]=[u8(0);66]; let mut done=0",
+      "family": "table",
+      "file": "tests/linux_inotify_stage8_tests.rs",
+      "group": "rust",
+      "line": 281,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut out: [u8;64] = [u8(0);64]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 258,
+      "name": "out"
+    },
+    {
+      "capacity": 4096,
+      "code": "let long: [u8;4096] = [u8(65);4096]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 279,
+      "name": "long"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut r1: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 330,
+      "name": "r1"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut r2: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 331,
+      "name": "r2"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut r3: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 347,
+      "name": "r3"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut longb: [u8;32] = [u8(123);32]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 496,
+      "name": "longb"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut r: [u8;144] = [u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_links_tests.rs",
+      "group": "rust",
+      "line": 562,
+      "name": "r"
+    },
+    {
+      "capacity": 4096,
+      "code": "let long: [u8; 4096] = [u8(97); 4096]",
+      "family": "table",
+      "file": "tests/linux_paths_meta_tests.rs",
+      "group": "rust",
+      "line": 233,
+      "name": "long"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut argv:[u8;32]=[u8(90);32]",
+      "family": "table",
+      "file": "tests/linux_process_stage5_tests.rs",
+      "group": "rust",
+      "line": 23,
+      "name": "argv"
+    },
+    {
+      "capacity": 4097,
+      "code": "let mut many:[u8;4097]=[u8(0);4097]",
+      "family": "table",
+      "file": "tests/linux_process_stage5_tests.rs",
+      "group": "rust",
+      "line": 56,
+      "name": "many"
+    },
+    {
+      "capacity": 65537,
+      "code": "let mut large:[u8;65537]=[u8(65);65537]",
+      "family": "table",
+      "file": "tests/linux_process_stage5_tests.rs",
+      "group": "rust",
+      "line": 59,
+      "name": "large"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut rec:[u8;144]=[u8(0);144]",
+      "family": "table",
+      "file": "tests/linux_process_time_stage14_tests.rs",
+      "group": "rust",
+      "line": 369,
+      "name": "rec"
+    },
+    {
+      "capacity": 4096,
+      "code": "let big:[u8;4096]=[u8(97);4096]",
+      "family": "table",
+      "file": "tests/linux_process_time_stage14_tests.rs",
+      "group": "rust",
+      "line": 725,
+      "name": "big"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut buf: [u8; 128] = [u8(0); 128]",
+      "family": "table",
+      "file": "tests/linux_signal_wait_sched_tests.rs",
+      "group": "rust",
+      "line": 290,
+      "name": "buf"
+    },
+    {
+      "capacity": 28,
+      "code": "let mut b:[u8;28]=[u8(77);28]",
+      "family": "table",
+      "file": "tests/linux_socket_address_tests.rs",
+      "group": "rust",
+      "line": 29,
+      "name": "b"
+    },
+    {
+      "capacity": 250,
+      "code": "let long:[u8;250]=[u8(65);250]",
+      "family": "table",
+      "file": "tests/linux_specialized_stage8_tests.rs",
+      "group": "rust",
+      "line": 68,
+      "name": "long"
+    },
+    {
+      "capacity": 249,
+      "code": "let max:[u8;249]=[u8(65);249]; assert(test_name(&max)==0)",
+      "family": "table",
+      "file": "tests/linux_specialized_stage8_tests.rs",
+      "group": "rust",
+      "line": 165,
+      "name": "max"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut b: [u8; 32] = [u8(171); 32]",
+      "family": "table",
+      "file": "tests/linux_sysinfo_sched_tests.rs",
+      "group": "rust",
+      "line": 806,
+      "name": "b"
+    },
+    {
+      "capacity": 112,
+      "code": "let mut b: [u8; 112] = [u8(171); 112]",
+      "family": "table",
+      "file": "tests/linux_sysinfo_sched_tests.rs",
+      "group": "rust",
+      "line": 1047,
+      "name": "b"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut output:[u8;16]=[u8(91);16]",
+      "family": "table",
+      "file": "tests/linux_time_stage6_tests.rs",
+      "group": "rust",
+      "line": 83,
+      "name": "output"
+    },
+    {
+      "capacity": 65,
+      "code": "let fds:[int;65]=[2000000000;65]",
+      "family": "table",
+      "file": "tests/linux_time_stage6_tests.rs",
+      "group": "rust",
+      "line": 110,
+      "name": "fds"
+    },
+    {
+      "capacity": 65,
+      "code": "let interests:[PollInterest;65]=[PollInterest::Readable;65]",
+      "family": "table",
+      "file": "tests/linux_time_stage6_tests.rs",
+      "group": "rust",
+      "line": 111,
+      "name": "interests"
+    },
+    {
+      "capacity": 65,
+      "code": "let mut out:[int;65]=[77;65]",
+      "family": "table",
+      "file": "tests/linux_time_stage6_tests.rs",
+      "group": "rust",
+      "line": 112,
+      "name": "out"
+    },
+    {
+      "capacity": 28,
+      "code": "let mut addr:[u8;28]=[u8(0);28]",
+      "family": "table",
+      "file": "tests/linux_udp_addressed_tests.rs",
+      "group": "rust",
+      "line": 82,
+      "name": "addr"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut pat:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_vector_io_stage13_tests.rs",
+      "group": "rust",
+      "line": 388,
+      "name": "pat"
+    },
+    {
+      "capacity": 32,
+      "code": "let mut whole:[u8;32]=[u8(0);32]",
+      "family": "table",
+      "file": "tests/linux_vector_io_stage13_tests.rs",
+      "group": "rust",
+      "line": 448,
+      "name": "whole"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut got:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_vector_io_stage13_tests.rs",
+      "group": "rust",
+      "line": 584,
+      "name": "got"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut one:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_vector_io_stage13_tests.rs",
+      "group": "rust",
+      "line": 636,
+      "name": "one"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut two:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_vector_io_stage13_tests.rs",
+      "group": "rust",
+      "line": 668,
+      "name": "two"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut listed:[u8;256]=[u8(0);256]",
+      "family": "table",
+      "file": "tests/linux_xattr_msg_tests.rs",
+      "group": "rust",
+      "line": 119,
+      "name": "listed"
+    },
+    {
+      "capacity": 300,
+      "code": "let mut longname:[u8;300]=[u8(97);300]",
+      "family": "table",
+      "file": "tests/linux_xattr_msg_tests.rs",
+      "group": "rust",
+      "line": 132,
+      "name": "longname"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut rb2:[u8;16]=[u8(0);16]",
+      "family": "table",
+      "file": "tests/linux_xattr_msg_tests.rs",
+      "group": "rust",
+      "line": 177,
+      "name": "rb2"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut listed:[u8;256]=[u8(0);256]",
+      "family": "table",
+      "file": "tests/linux_xattr_stage8_tests.rs",
+      "group": "rust",
+      "line": 54,
+      "name": "listed"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut out:[u8;16]=[u8(99);16]",
+      "family": "table",
+      "file": "tests/linux_xattr_stage8_tests.rs",
+      "group": "rust",
+      "line": 157,
+      "name": "out"
+    },
+    {
+      "capacity": 256,
+      "code": "let long:[u8;256]=[u8(65);256]; let data:[u8;1]=[u8(3)]",
+      "family": "table",
+      "file": "tests/linux_xattr_stage8_tests.rs",
+      "group": "rust",
+      "line": 198,
+      "name": "long"
+    },
+    {
+      "capacity": 144,
+      "code": "for expr in [\"host_lstat()\",\"host_lstat(\\\"x\\\")\",\"host_lstat(1,&mut bytes)\",\"host_lstat(\\\"x\\\",&bytes)\",\"host_lstat(\\\"x\\\",&mut bytes,0)\"]{assert!(compil",
+      "family": "table",
+      "file": "tests/metadata_runtime_tests.rs",
+      "group": "rust",
+      "line": 11,
+      "name": "bytes"
+    },
+    {
+      "capacity": 160,
+      "code": "let mut bytes:[u8;160]=[u8(65);160]",
+      "family": "table",
+      "file": "tests/metadata_runtime_tests.rs",
+      "group": "rust",
+      "line": 60,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut other:[u8;144]=[u8(65);144]",
+      "family": "table",
+      "file": "tests/metadata_runtime_tests.rs",
+      "group": "rust",
+      "line": 75,
+      "name": "other"
+    },
+    {
+      "capacity": 16,
+      "code": "let specials: [u64; 16] = [",
+      "family": "table",
+      "file": "tests/p6_oracle_coverage_tests.rs",
+      "group": "rust",
+      "line": 227,
+      "name": "specials"
+    },
+    {
+      "capacity": 64,
+      "code": "const SRC: &str = \"fn f(n: int) -> int { let mut a: [int; 64] = [0; 64]\\nlet mut s = 0\\nfor i in 0..64 { a[i] = i * 31 - n\\ns = s + a[i] }\\nlet b = al",
+      "family": "table",
+      "file": "tests/p6_prepared_reuse_tests.rs",
+      "group": "rust",
+      "line": 13,
+      "name": "a"
+    },
+    {
+      "capacity": 64,
+      "code": "let src = \"fn f(n: int) -> int { let mut values: [int; 64] = [0; 64]\\nfor i in 0..64 { values[i] = i + n }\\nlet mut total = 0\\nfor i in 0..n { let q =",
+      "family": "table",
+      "file": "tests/p7_integration_tests.rs",
+      "group": "rust",
+      "line": 1791,
+      "name": "values"
+    },
+    {
+      "capacity": 8192,
+      "code": "build(r#\"fn main()->int {let mut bytes:[u8;8192]=[u8(0);8192]",
+      "family": "table",
+      "file": "tests/process_runtime_tests.rs",
+      "group": "rust",
+      "line": 119,
+      "name": "bytes"
+    },
+    {
+      "capacity": 65537,
+      "code": "let mut bytes:[u8;65537]=[u8(0);65537]",
+      "family": "table",
+      "file": "tests/process_runtime_tests.rs",
+      "group": "rust",
+      "line": 133,
+      "name": "bytes"
+    },
+    {
+      "capacity": 65536,
+      "code": "let mut maximum:[u8;65536]=[u8(65);65536]",
+      "family": "table",
+      "file": "tests/process_runtime_tests.rs",
+      "group": "rust",
+      "line": 139,
+      "name": "maximum"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut paths:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 44,
+      "name": "paths"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut sources:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 45,
+      "name": "sources"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut nodes:[int;128]=[0;128]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 46,
+      "name": "nodes"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut stack:[int;16]=[0;16]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 48,
+      "name": "stack"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut order:[int;16]=[0;16]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 49,
+      "name": "order"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut scratch:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_diagnostic_runtime_tests.rs",
+      "group": "rust",
+      "line": 50,
+      "name": "scratch"
+    },
+    {
+      "capacity": 1024,
+      "code": "let mut data:[u8;1024]=[u8(0);1024]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 32,
+      "name": "data"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut record: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 113,
+      "name": "record"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut raw: [u8; 4096] = [u8(0); 4096]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 123,
+      "name": "raw"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut raw: [u8; 512] = [u8(0); 512]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 140,
+      "name": "raw"
+    },
+    {
+      "capacity": 256,
+      "code": "let mut sraw: [u8; 256] = [u8(0); 256]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 157,
+      "name": "sraw"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut table: [int; 16] = [0; 16]",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 159,
+      "name": "table"
+    },
+    {
+      "capacity": 21,
+      "code": "const CODES: [i64; 21] = [0, 7, -7, 27, -27, 36, -36, 61, -61, 75, -75, 17, -17, 12, -12, 4095, -4095, 4096, -4096, 999999, -999999];",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 423,
+      "name": "CODES"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut paths:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_loader_runtime_tests.rs",
+      "group": "rust",
+      "line": 110,
+      "name": "paths"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut sources:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_loader_runtime_tests.rs",
+      "group": "rust",
+      "line": 111,
+      "name": "sources"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut nodes:[int;64]=[0;64]",
+      "family": "table",
+      "file": "tests/project_loader_runtime_tests.rs",
+      "group": "rust",
+      "line": 112,
+      "name": "nodes"
+    },
+    {
+      "capacity": 1024,
+      "code": "let mut scratch:[u8;1024]=[u8(0);1024]",
+      "family": "table",
+      "file": "tests/project_loader_runtime_tests.rs",
+      "group": "rust",
+      "line": 116,
+      "name": "scratch"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut paths:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 24,
+      "name": "paths"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut sources:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 25,
+      "name": "sources"
+    },
+    {
+      "capacity": 128,
+      "code": "let mut nodes:[int;128]=[0;128]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 26,
+      "name": "nodes"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut stack:[int;16]=[0;16]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 28,
+      "name": "stack"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut order:[int;16]=[0;16]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 29,
+      "name": "order"
+    },
+    {
+      "capacity": 4096,
+      "code": "let mut scratch:[u8;4096]=[u8(0);4096]",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 30,
+      "name": "scratch"
+    },
+    {
+      "capacity": 16,
+      "code": "let prelude=\"fn main()->int{let paths:[u8;2]=[u8(97),u8(98)]\\nlet sources:[u8;2]=[u8(65),u8(66)]\\nlet mut nodes:[int;16]=[1,1,0,1,0,1,0,2,1,2,1,1,1,1,",
+      "family": "table",
+      "file": "tests/project_source_map_tests.rs",
+      "group": "rust",
+      "line": 82,
+      "name": "nodes"
+    },
+    {
+      "capacity": 16,
+      "code": "const GRID: [u64; 16] = [",
+      "family": "table",
+      "file": "tests/r2_arith_u64_tests.rs",
+      "group": "rust",
+      "line": 15,
+      "name": "GRID"
+    },
+    {
+      "capacity": 144,
+      "code": "for expr in [\"host_seek(0,0)\",\"host_seek(0,0,true)\",\"host_seek(\\\"x\\\",0,0)\",\"host_truncate(0)\",\"host_truncate(0,true)\",\"host_fstat(0,&bytes)\",\"host_fst",
+      "family": "table",
+      "file": "tests/random_io_runtime_tests.rs",
+      "group": "rust",
+      "line": 13,
+      "name": "bytes"
+    },
+    {
+      "capacity": 160,
+      "code": "let mut bytes:[u8;160]=[u8(65);160]",
+      "family": "table",
+      "file": "tests/random_io_runtime_tests.rs",
+      "group": "rust",
+      "line": 161,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut other:[u8;144]=[u8(90);144]",
+      "family": "table",
+      "file": "tests/random_io_runtime_tests.rs",
+      "group": "rust",
+      "line": 174,
+      "name": "other"
+    },
+    {
+      "capacity": 30,
+      "code": "let source=format!(\"{header}fn main()->int {{\\nlet a=std.mem.freelist_allocator()\\nlet mut backing:[int;30]=[0;30]\\nlet s=&mut backing\\nassert(std.mem",
+      "family": "table",
+      "file": "tests/region_ticket_provenance_tests.rs",
+      "group": "rust",
+      "line": 42,
+      "name": "backing"
+    },
+    {
+      "capacity": 330,
+      "code": "let source=\"fn main()->int {\\nlet a=std.mem.freelist_allocator()\\nlet mut backing:[int;330]=[0;330]\\nlet s=&mut backing\\nassert(std.mem.region_init(a,",
+      "family": "table",
+      "file": "tests/region_ticket_provenance_tests.rs",
+      "group": "rust",
+      "line": 55,
+      "name": "backing"
+    },
+    {
+      "capacity": 16,
+      "code": "let source=\"fn main()->int {\\nlet a=std.mem.fixed_pool_allocator(1)\\nlet mut x:[int;10]=[0;10]\\nlet s=&mut x\\nassert(std.mem.pool_init(a,s.slice(0,5),",
+      "family": "table",
+      "file": "tests/slice_call_alias_tests.rs",
+      "group": "rust",
+      "line": 72,
+      "name": "clock"
+    },
+    {
+      "capacity": 256,
+      "code": "let values=(0..256).map(|n|format!(\"u8({n})\")).collect::<Vec<_>>().join(\",\");let source=format!(\"fn main()->int{{let bytes:[u8;256]=[{values}]\\nlet te",
+      "family": "table",
+      "file": "tests/source_io_runtime_tests.rs",
+      "group": "rust",
+      "line": 49,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut out: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "tests/std_os_linux_tests.rs",
+      "group": "rust",
+      "line": 285,
+      "name": "out"
+    },
+    {
+      "capacity": 512,
+      "code": "let mut dirbuf: [u8; 512] = [u8(0); 512]",
+      "family": "table",
+      "file": "tests/std_os_linux_tests.rs",
+      "group": "rust",
+      "line": 289,
+      "name": "dirbuf"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut stat: [u8; 144] = [u8(0); 144]",
+      "family": "table",
+      "file": "tests/std_os_linux_tests.rs",
+      "group": "rust",
+      "line": 433,
+      "name": "stat"
+    },
+    {
+      "capacity": 16,
+      "code": "let mut received: [u8; 16] = [u8(0); 16]",
+      "family": "table",
+      "file": "tests/std_os_linux_tests.rs",
+      "group": "rust",
+      "line": 846,
+      "name": "received"
+    },
+    {
+      "capacity": 1026,
+      "code": "(\"bounds\",source(r#\"let mut data:[u8;1026]=[u8(71);1026]",
+      "family": "table",
+      "file": "tests/windows_directory_tests.rs",
+      "group": "rust",
+      "line": 17,
+      "name": "data"
+    },
+    {
+      "capacity": 1024,
+      "code": "let mut data:[u8;1024]=[u8(71);1024]",
+      "family": "table",
+      "file": "tests/windows_directory_tests.rs",
+      "group": "rust",
+      "line": 44,
+      "name": "data"
+    },
+    {
+      "capacity": 72,
+      "code": "for body in [\"let mut bytes:[u8;72]\\nreturn host_read_dir(256,&mut bytes)\",\"let bytes:[u8;72]=[u8(0);72]\\nreturn host_read_dir(256,&bytes)\",\"let mut b",
+      "family": "table",
+      "file": "tests/windows_directory_tests.rs",
+      "group": "rust",
+      "line": 140,
+      "name": "bytes"
+    },
+    {
+      "capacity": 253,
+      "code": "(\"slots\",source(r#\"let mut fds:[int;253]=[0;253]",
+      "family": "table",
+      "file": "tests/windows_file_tests.rs",
+      "group": "rust",
+      "line": 35,
+      "name": "fds"
+    },
+    {
+      "capacity": 1024,
+      "code": "(\"chunks\",source(r#\"let data:[u8;1024]=[u8(90);1024]",
+      "family": "table",
+      "file": "tests/windows_file_tests.rs",
+      "group": "rust",
+      "line": 44,
+      "name": "data"
+    },
+    {
+      "capacity": 1024,
+      "code": "let mut out:[u8;1024]=[u8(71);1024]",
+      "family": "table",
+      "file": "tests/windows_file_tests.rs",
+      "group": "rust",
+      "line": 50,
+      "name": "out"
+    },
+    {
+      "capacity": 65537,
+      "code": "(\"cap\",source(\"let mut data:[u8;65537]=[u8(71);65537]\\nassert(host_write(1,&data,0,65537)==65536)\\nassert(host_read(0,&mut data,0,65537)==65536)\\nasse",
+      "family": "table",
+      "file": "tests/windows_file_tests.rs",
+      "group": "rust",
+      "line": 75,
+      "name": "data"
+    },
+    {
+      "capacity": 66,
+      "code": "(\"bounds\",source(r#\"let mut data:[u8;66]=[u8(71);66]",
+      "family": "table",
+      "file": "tests/windows_metadata_tests.rs",
+      "group": "rust",
+      "line": 18,
+      "name": "data"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut raw:[u8;64]=[u8(0);64]",
+      "family": "table",
+      "file": "tests/windows_metadata_tests.rs",
+      "group": "rust",
+      "line": 40,
+      "name": "raw"
+    },
+    {
+      "capacity": 64,
+      "code": "let mut data:[u8;64]=[u8(71);64]",
+      "family": "table",
+      "file": "tests/windows_metadata_tests.rs",
+      "group": "rust",
+      "line": 50,
+      "name": "data"
+    },
+    {
+      "capacity": 144,
+      "code": "for expr in [\"host_fstat(3,&mut bytes)\",\"host_seek(3,0,0)\",\"host_truncate(3,0)\"]{for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64]{golda::",
+      "family": "table",
+      "file": "tests/windows_metadata_tests.rs",
+      "group": "rust",
+      "line": 88,
+      "name": "bytes"
+    },
+    {
+      "capacity": 74,
+      "code": "(\"bounds\",source(r#\"let mut data:[u8;74]=[u8(71);74]",
+      "family": "table",
+      "file": "tests/windows_path_tests.rs",
+      "group": "rust",
+      "line": 18,
+      "name": "data"
+    },
+    {
+      "capacity": 74,
+      "code": "let mut raw:[u8;74]=[u8(71);74]",
+      "family": "table",
+      "file": "tests/windows_path_tests.rs",
+      "group": "rust",
+      "line": 44,
+      "name": "raw"
+    },
+    {
+      "capacity": 72,
+      "code": "for body in [\"let mut bytes:[u8;72]\\nreturn host_lstat(\\\"x\\\",&mut bytes)\",\"let bytes:[u8;72]=[u8(0);72]\\nreturn host_lstat(\\\"x\\\",&bytes)\",\"let mut byt",
+      "family": "table",
+      "file": "tests/windows_path_tests.rs",
+      "group": "rust",
+      "line": 117,
+      "name": "bytes"
+    },
+    {
+      "capacity": 144,
+      "code": "for expr in [\"host_rename(\\\"a\\\",\\\"b\\\")\",\"host_chmod(\\\"x\\\",448)\"]{assert_eq!(golda::compile_source_with_options(&source(&format!(\"let mut bytes:[u8;144",
+      "family": "table",
+      "file": "tests/windows_path_tests.rs",
+      "group": "rust",
+      "line": 118,
+      "name": "bytes"
+    },
+    {
+      "capacity": 64,
+      "code": "(\"success\",source_append(r#\"let mut argv:[u8;64]=[u8(0);64]",
+      "family": "table",
+      "file": "tests/windows_process_tests.rs",
+      "group": "rust",
+      "line": 25,
+      "name": "argv"
+    },
+    {
+      "capacity": 65537,
+      "code": "(\"argv_long\",source(r#\"let mut argv:[u8;65537]=[u8(65);65537]",
+      "family": "table",
+      "file": "tests/windows_process_tests.rs",
+      "group": "rust",
+      "line": 43,
+      "name": "argv"
+    },
+    {
+      "capacity": 8192,
+      "code": "(\"argv_many\",source(r#\"let mut argv:[u8;8192]=[u8(0);8192]",
+      "family": "table",
+      "file": "tests/windows_process_tests.rs",
+      "group": "rust",
+      "line": 45,
+      "name": "argv"
+    },
+    {
+      "capacity": 70000,
+      "code": "(\"cmd_long\",source(r#\"let mut argv:[u8;70000]=[u8(65);70000]",
+      "family": "table",
+      "file": "tests/windows_process_tests.rs",
+      "group": "rust",
+      "line": 50,
+      "name": "argv"
+    },
+    {
+      "capacity": 144,
+      "code": "let mut rec:[u8;144]=[u8(0);144]",
+      "family": "table",
+      "file": "tests/zz_stage14_debug.rs",
+      "group": "rust",
+      "line": 128,
+      "name": "rec"
+    },
+    {
+      "code": "\"compile-time resource budget exceeded\",",
+      "diagnostic": "compile-time resource budget exceeded",
+      "family": "budget",
+      "file": "src/input_budgets.rs",
+      "group": "rust",
+      "line": 153,
+      "values": []
+    },
+    {
+      "code": "if bytes.checked_add(n).map_or(true,|n|n>1_000_000){return Err(Self::error(f,\"initialized-byte fact budget exceeded\"));}",
+      "diagnostic": "initialized-byte fact budget exceeded",
+      "family": "budget",
+      "file": "src/sir_byte_masks.rs",
+      "group": "rust",
+      "line": 21,
+      "values": []
+    },
+    {
+      "code": "fuel=fuel.checked_sub(1).ok_or_else(||error(\"summary edge-work budget exceeded\"))?;",
+      "diagnostic": "summary edge-work budget exceeded",
+      "family": "budget",
+      "file": "src/sir_effects.rs",
+      "group": "rust",
+      "line": 58,
+      "values": []
+    },
+    {
+      "code": "fuel=fuel.checked_sub(1).ok_or_else(||error(\"summary traversal budget exceeded\"))?;",
+      "diagnostic": "summary traversal budget exceeded",
+      "family": "budget",
+      "file": "src/sir_effects.rs",
+      "group": "rust",
+      "line": 75,
+      "values": []
+    },
+    {
+      "code": "fuel=fuel.checked_sub(1).ok_or_else(||error(\"summary traversal budget exceeded\"))?;",
+      "diagnostic": "summary traversal budget exceeded",
+      "family": "budget",
+      "file": "src/sir_effects.rs",
+      "group": "rust",
+      "line": 96,
+      "values": []
+    },
+    {
+      "code": "return Err(parallel_error(span, \"purity analysis work/depth limit exceeded\"));",
+      "diagnostic": "purity analysis work/depth limit exceeded",
+      "family": "budget",
+      "file": "src/sir_effects.rs",
+      "group": "rust",
+      "line": 297,
+      "values": [
+        256
+      ]
+    },
+    {
+      "code": "return Err(parallel_error(crate::span::Span::new(0, 0), \"effect summary work limit exceeded\"));",
+      "diagnostic": "effect summary work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_effects.rs",
+      "group": "rust",
+      "line": 447,
+      "values": []
+    },
+    {
+      "code": "budget=budget.checked_sub(n).ok_or_else(||err(\"type metadata work limit exceeded\"))?;Ok(())",
+      "diagnostic": "type metadata work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_layout.rs",
+      "group": "rust",
+      "line": 108,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth{return Err(err(\"type metadata nesting limit exceeded\"));}",
+      "diagnostic": "type metadata nesting limit exceeded",
+      "family": "budget",
+      "file": "src/sir_layout.rs",
+      "group": "rust",
+      "line": 136,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth{return Err(err(\"named type nesting limit exceeded\"));}",
+      "diagnostic": "named type nesting limit exceeded",
+      "family": "budget",
+      "file": "src/sir_layout.rs",
+      "group": "rust",
+      "line": 183,
+      "values": []
+    },
+    {
+      "code": "if tasks.len()>limits.max_nodes{return Err(err(\"type metadata pending-work limit exceeded\"));}",
+      "diagnostic": "type metadata pending-work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_layout.rs",
+      "group": "rust",
+      "line": 198,
+      "values": []
+    },
+    {
+      "code": "if heap_bytes>self.heap_budget{return Err(error(self.f,\"dynamic interprocedural heap-state budget exceeded\"));}",
+      "diagnostic": "dynamic interprocedural heap-state budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1214,
+      "values": []
+    },
+    {
+      "code": "if count>=128{return Err(error(f,\"owner-fact budget exceeded (128)\"));}",
+      "diagnostic": "owner-fact budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1382,
+      "values": [
+        128
+      ]
+    },
+    {
+      "code": "if cells>=128{return Err(error(f,\"memory-place budget exceeded (127 local/temp objects)\"));}",
+      "diagnostic": "memory-place budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1388,
+      "values": [
+        128
+      ]
+    },
+    {
+      "code": "if field_count>262_144{return Err(error(f,\"aggregate field fact budget exceeded\"));}",
+      "diagnostic": "aggregate field fact budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1421,
+      "values": [
+        262
+      ]
+    },
+    {
+      "code": "if bytes.map_or(true,|n|n>64*1024*1024){return Err(error(f,\"borrow-state memory budget exceeded\"));}",
+      "diagnostic": "borrow-state memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1428,
+      "values": [
+        64,
+        67108864
+      ]
+    },
+    {
+      "code": "if bytes.map_or(true,|n|n>64*1024*1024){return Err(error(f,\"combined borrow/byte-state memory budget exceeded\"));}",
+      "diagnostic": "combined borrow/byte-state memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_lifetime.rs",
+      "group": "rust",
+      "line": 1432,
+      "values": [
+        64,
+        67108864
+      ]
+    },
+    {
+      "code": "if fuel==0{return Err(err(f,\"graph construction budget exceeded\"));}",
+      "diagnostic": "graph construction budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 96,
+      "values": []
+    },
+    {
+      "code": "fn spend(&mut self,f:&SirFunc,n:usize)->Result<(),Diagnostic>{vb::charge_work(n,f.span)?;*self.fuel=self.fuel.checked_sub(n).ok_or_else(||err(f,\"repla",
+      "diagnostic": "replay work budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 229,
+      "values": []
+    },
+    {
+      "code": "if fields.len()>4096{return Err(err(f,\"aggregate field snapshot budget exceeded\"));}",
+      "diagnostic": "aggregate field snapshot budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 234,
+      "values": [
+        4096
+      ]
+    },
+    {
+      "code": "if self.aggregates.len()>=4096||self.aggregate_bytes.checked_add(cost).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cac",
+      "diagnostic": "aggregate snapshot memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 237,
+      "values": [
+        32,
+        4096,
+        33554432
+      ]
+    },
+    {
+      "code": "if self.cycles.len()>=256||self.state_bytes.checked_add(self.cache_bytes).and_then(|n|n.checked_add(self.aggregate_bytes)).and_then(|n|n.checked_add(s",
+      "diagnostic": "recursive payload relation budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 407,
+      "values": [
+        32,
+        256,
+        33554432
+      ]
+    },
+    {
+      "code": "if memory.and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_add(self.aggregate_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).m",
+      "diagnostic": "replay state memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 429,
+      "values": [
+        32,
+        33554432
+      ]
+    },
+    {
+      "code": "if fields.len()>4096{return Err(err(g.f,\"aggregate field snapshot budget exceeded\"));}self.spend(g.f,fields.len())?;let mut values=Vec::with_capacity(",
+      "diagnostic": "aggregate field snapshot budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 513,
+      "values": [
+        4096
+      ]
+    },
+    {
+      "code": "let Type::Struct(schema)=&g.f.locals[slot].ty else{return Ok(None);};let count=self.contracts.structs[schema.as_str()].fields.len();if count>4096{retu",
+      "diagnostic": "nominal local storage field budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 585,
+      "values": [
+        4096
+      ]
+    },
+    {
+      "code": "let next=self.storage_ids.len();if next>=4096{return Err(err(g.f,\"nominal stack identity budget exceeded\"));}",
+      "diagnostic": "nominal stack identity budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 592,
+      "values": [
+        4096
+      ]
+    },
+    {
+      "code": "if self.aggregate_bytes.checked_add(cost).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.chec",
+      "diagnostic": "nominal stack identity memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 594,
+      "values": [
+        32,
+        4096,
+        33554432
+      ]
+    },
+    {
+      "code": "if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_a",
+      "diagnostic": "nominal local payload-state budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 599,
+      "values": [
+        32,
+        33554432
+      ]
+    },
+    {
+      "code": "let free=memory.spare&!memory.may_live;if free==0{return Err(err(g.f,\"resize allocation object budget exceeded\"));}",
+      "diagnostic": "resize allocation object budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 611,
+      "values": []
+    },
+    {
+      "code": "let free=memory.spare&!memory.may_live;if free==0{return Err(err(g.f,\"fresh allocation object budget exceeded\"));}",
+      "diagnostic": "fresh allocation object budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 629,
+      "values": []
+    },
+    {
+      "code": "if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_a",
+      "diagnostic": "allocation payload-state budget exceeded",
+      "family": "budget",
+      "file": "src/sir_memory_contracts.rs",
+      "group": "rust",
+      "line": 636,
+      "values": [
+        32,
+        33554432
+      ]
+    },
+    {
+      "code": "fn error()->Diagnostic{Diagnostic::error(\"E0901\",\"parameter-contract work budget exceeded\",crate::span::Span::new(0,0),\"unproved interprocedural param",
+      "diagnostic": "parameter-contract work budget exceeded",
+      "family": "budget",
+      "file": "src/sir_param_contracts.rs",
+      "group": "rust",
+      "line": 12,
+      "values": []
+    },
+    {
+      "code": "while let Some(s)=todo.pop(){vb::charge_node(crate::span::Span::new(0,0)).map_err(|_| \"range graph work budget exceeded\")?;*fuel=fuel.checked_sub(1).o",
+      "diagnostic": "range graph work budget exceeded",
+      "family": "budget",
+      "file": "src/sir_ranges.rs",
+      "group": "rust",
+      "line": 41,
+      "values": []
+    },
+    {
+      "code": "if self.mask_words>1_000_000{return Err(\"range widening mask budget exceeded\");}",
+      "diagnostic": "range widening mask budget exceeded",
+      "family": "budget",
+      "file": "src/sir_ranges.rs",
+      "group": "rust",
+      "line": 61,
+      "values": []
+    },
+    {
+      "code": "fn spend(&mut self,n:usize)->Result<(),Diagnostic>{vb::charge_work(n,self.f.span)?;self.fuel=self.fuel.checked_sub(n).ok_or_else(||self.error(\"range w",
+      "diagnostic": "range work budget exceeded",
+      "family": "budget",
+      "file": "src/sir_ranges.rs",
+      "group": "rust",
+      "line": 130,
+      "values": []
+    },
+    {
+      "code": "if words.checked_mul(std::mem::size_of::<I>()).map_or(true,|n|n>16*1024*1024){return Err(self.error(\"range scratch memory budget exceeded\"));}",
+      "diagnostic": "range scratch memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_ranges.rs",
+      "group": "rust",
+      "line": 134,
+      "values": [
+        16,
+        16777216
+      ]
+    },
+    {
+      "code": "if per_node.and_then(|n|n.checked_mul(b.nodes.len()+2)).and_then(|n|masks.and_then(|k|n.checked_add(k))).map_or(true,|n|n>64*1024*1024){return Err(c.e",
+      "diagnostic": "range state memory budget exceeded",
+      "family": "budget",
+      "file": "src/sir_ranges.rs",
+      "group": "rust",
+      "line": 340,
+      "values": [
+        64,
+        67108864
+      ]
+    },
+    {
+      "code": "if work.map_or(true,|n|n>262_144){return Err(error(f,\"SIMD origin-transfer budget exceeded\"));}",
+      "diagnostic": "SIMD origin-transfer budget exceeded",
+      "family": "budget",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 143,
+      "values": [
+        262
+      ]
+    },
+    {
+      "code": "fuel=fuel.checked_sub(1).ok_or_else(||error(&p.funcs[0],\"origin solver work limit exceeded\"))?;queued[i]=false;",
+      "diagnostic": "origin solver work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 170,
+      "values": []
+    },
+    {
+      "code": "return Err(Diagnostic::error(\"E0901\",\"origin storage-fact budget exceeded\",span,\"region analysis resource limit\"));",
+      "diagnostic": "origin storage-fact budget exceeded",
+      "family": "budget",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 219,
+      "values": [
+        262
+      ]
+    },
+    {
+      "code": "if f.params.len()>63{return Err(error(f,\"origin parameter budget exceeded (63)\"));}",
+      "diagnostic": "origin parameter budget exceeded",
+      "family": "budget",
+      "file": "src/sir_regions.rs",
+      "group": "rust",
+      "line": 260,
+      "values": [
+        63
+      ]
+    },
+    {
+      "code": "macro_rules! spend {()=>{vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped optimizer scan work limit",
+      "diagnostic": "scoped optimizer scan work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 46,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped worker work limit exceeded\"))?;",
+      "diagnostic": "scoped worker work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 119,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped worker work limit exceeded\"))?;",
+      "diagnostic": "scoped worker work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 134,
+      "values": []
+    },
+    {
+      "code": "macro_rules! add {($task:expr)=>{{if todo.len()>=*left{return Err(error(\"scoped worker work limit exceeded\"));}todo.push($task);}};}",
+      "diagnostic": "scoped worker work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 143,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped worker work limit exceeded\"))?;",
+      "diagnostic": "scoped worker work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 146,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth{return Err(error(\"scoped worker depth limit exceeded\"));}",
+      "diagnostic": "scoped worker depth limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 149,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth{return Err(error(\"scoped worker depth limit exceeded\"));}",
+      "diagnostic": "scoped worker depth limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 174,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped operand work limit exceeded\"))?;",
+      "diagnostic": "scoped operand work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 244,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped operand work limit exceeded\"))?;",
+      "diagnostic": "scoped operand work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 248,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;let Some(n)=left.checked_sub(1) else{return Err(error(\"scoped status slice work limit exceeded\"));};",
+      "diagnostic": "scoped status slice work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 302,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(symbol.len(),crate::span::Span::new(0,0))?;*left=left.checked_sub(symbol.len()).ok_or_else(||error(\"scoped worker symbol work limit ex",
+      "diagnostic": "scoped worker symbol work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 381,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(work,crate::span::Span::new(0,0))?;*left=left.checked_sub(work).ok_or_else(||error(\"scoped run work limit exceeded\"))?;",
+      "diagnostic": "scoped run work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 388,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;*left=left.checked_sub(1).ok_or_else(||error(\"scoped metadata work limit exceeded\"))?;",
+      "diagnostic": "scoped metadata work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 408,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth {return Err(error(\"scoped metadata depth limit exceeded\"));}",
+      "diagnostic": "scoped metadata depth limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 409,
+      "values": []
+    },
+    {
+      "code": "macro_rules! add {($t:expr)=>{{if todo.len()>=limits.max_nodes{return Err(error(\"scoped-futex preflight work limit exceeded\"));}todo.push(($t,current)",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 505,
+      "values": []
+    },
+    {
+      "code": "if p.funcs.len()>limits.max_nodes {return Err(error(\"scoped-futex preflight work limit exceeded\"));}",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 506,
+      "values": []
+    },
+    {
+      "code": "let work=f.name.len().checked_add(1).ok_or_else(||error(\"scoped call directory work limit exceeded\"))?;",
+      "diagnostic": "scoped call directory work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 512,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(work,crate::span::Span::new(0,0))?;left=left.checked_sub(work).ok_or_else(||error(\"scoped call directory work limit exceeded\"))?;",
+      "diagnostic": "scoped call directory work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 513,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(p.structs.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(p.structs.len()).ok_or_else(||error(\"scoped metadata work limit ex",
+      "diagnostic": "scoped metadata work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 518,
+      "values": []
+    },
+    {
+      "code": ".ok_or_else(||error(\"scoped-futex preflight work limit exceeded\"))?;",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 531,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(f.name.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(f.name.len()).ok_or_else(||error(\"scoped worker name work limit excee",
+      "diagnostic": "scoped worker name work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 536,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped-futex preflight work limit exceeded\"))?;",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 560,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(func_name.len(),crate::span::Span::new(0,0))?;left=left.checked_sub(func_name.len()).ok_or_else(||error(\"scoped call name work limit e",
+      "diagnostic": "scoped call name work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 575,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped call graph work limit exceeded\"))?;",
+      "diagnostic": "scoped call graph work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 580,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped-futex preflight work limit exceeded\"))?;",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 648,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped-futex preflight work limit exceeded\"))?;",
+      "diagnostic": "scoped-futex preflight work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 653,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped call graph work limit exceeded\"))?;",
+      "diagnostic": "scoped call graph work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 670,
+      "values": []
+    },
+    {
+      "code": "vb::charge_work(1,crate::span::Span::new(0,0))?;left=left.checked_sub(1).ok_or_else(||error(\"scoped call graph work limit exceeded\"))?;",
+      "diagnostic": "scoped call graph work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_scope_confinement.rs",
+      "group": "rust",
+      "line": 673,
+      "values": []
+    },
+    {
+      "code": "return Err(budget_error(&p.funcs[0],BudgetErrorKind::AstNodes,\"verification function-count limit exceeded\"));",
+      "diagnostic": "verification function-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 217,
+      "values": []
+    },
+    {
+      "code": "if f.locals.len()>limits.max_nodes { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification local-count limit exceeded\")); }",
+      "diagnostic": "verification local-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 243,
+      "values": []
+    },
+    {
+      "code": "if f.body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification work limit exceeded\")); }",
+      "diagnostic": "verification work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 259,
+      "values": []
+    },
+    {
+      "code": "if tasks.len()>limits.max_nodes.saturating_mul(3) { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification pending-work limit exceeded\")); ",
+      "diagnostic": "verification pending-work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 264,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,\"verification depth/work limit exceeded\")); }",
+      "diagnostic": "verification depth/work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 272,
+      "values": []
+    },
+    {
+      "code": "if remaining<2 || depth>=limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,\"verification depth/work limit exceeded\")); }",
+      "diagnostic": "verification depth/work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 283,
+      "values": []
+    },
+    {
+      "code": "if n>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification child-count limit exceeded\")); }",
+      "diagnostic": "verification child-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 292,
+      "values": []
+    },
+    {
+      "code": "if depth>limits.max_depth || remaining==0 { return Err(budget_error(f,BudgetErrorKind::NestingDepth,\"verification depth/work limit exceeded\")); }",
+      "diagnostic": "verification depth/work limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 453,
+      "values": []
+    },
+    {
+      "code": "if then_body.len().saturating_add(else_body.len())>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification branch-count limit ex",
+      "diagnostic": "verification branch-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 474,
+      "values": []
+    },
+    {
+      "code": "if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification body-count limit exceeded\")); }",
+      "diagnostic": "verification body-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 479,
+      "values": []
+    },
+    {
+      "code": "if body.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification body-count limit exceeded\")); }",
+      "diagnostic": "verification body-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 486,
+      "values": []
+    },
+    {
+      "code": "if count>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification switch-count limit exceeded\")); }",
+      "diagnostic": "verification switch-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 495,
+      "values": []
+    },
+    {
+      "code": "if blocks.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification CFG-count limit exceeded\")); }",
+      "diagnostic": "verification CFG-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 514,
+      "values": []
+    },
+    {
+      "code": "if count.map_or(true,|n|n>remaining) { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification CFG body-count limit exceeded\")); }",
+      "diagnostic": "verification CFG body-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 517,
+      "values": []
+    },
+    {
+      "code": "if b.stmts.len()>remaining { return Err(budget_error(f,BudgetErrorKind::AstNodes,\"verification CFG body-count limit exceeded\")); }",
+      "diagnostic": "verification CFG body-count limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 520,
+      "values": []
+    },
+    {
+      "code": "if remaining==0 || depth>limits.max_depth { return Err(budget_error(f,BudgetErrorKind::NestingDepth,\"verification CFG work/depth limit exceeded\")); }",
+      "diagnostic": "verification CFG work/depth limit exceeded",
+      "family": "budget",
+      "file": "src/sir_verify.rs",
+      "group": "rust",
+      "line": 528,
+      "values": []
+    },
+    {
+      "code": "//!   (\"origin parameter budget exceeded (63)\"); no silent wrap, no panic.",
+      "diagnostic": "origin parameter budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 10,
+      "values": [
+        64
+      ]
+    },
+    {
+      "code": "return if e.contains(\"E0901\") && e.contains(\"origin parameter budget exceeded (63)\") {",
+      "diagnostic": "origin parameter budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 51,
+      "values": []
+    },
+    {
+      "code": "echo \\\"error[E0901]: resource lifetime in \\\\`ladder\\\\`: memory-place budget exceeded\\\" >&2; exit 1; fi ;;\\n\\",
+      "diagnostic": "memory-place budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_scale_gates_tests.rs",
+      "group": "rust",
+      "line": 146,
+      "values": []
+    },
+    {
+      "code": "echo \\\"error[E0901]: resource lifetime in \\\\`ladder\\\\`: memory-place budget exceeded\\\" >&2; exit 1; fi ;;\\n\\",
+      "diagnostic": "memory-place budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_scale_gates_tests.rs",
+      "group": "rust",
+      "line": 148,
+      "values": []
+    }
+  ],
+  "schema": "golda.r2.limits-inventory.v1",
+  "smallest_table_capacities": [
+    16,
+    17,
+    19,
+    20,
+    21,
+    22,
+    24,
+    26,
+    28,
+    29,
+    30,
+    31
+  ]
+}

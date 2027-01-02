@@ -1,0 +1,100 @@
+name: r2-scale-gates
+
+# R2 slice 1 (agent 7), static half of the scale contour. No Rust toolchain needed: these steps
+# prove that the ladder generator is deterministic and produces valid Golda inputs, that the
+# limits inventory still describes the sources it was taken from, and - the part that matters -
+# that the silent-wrap gate and the contour gates still *fire*. A gate that cannot demonstrate it
+# detects a violation is decoration, so each detector is run against synthetic input here.
+#
+# Fail-closed policy (docs/GOLDA_FULL_REWRITE_PLAN.md, section R2: "гейты fail-closed на молчаливый
+# wrap счётчиков/индексов"): a fixed-width word shifted by an index with no local bound is a
+# violation. selfhost/r2/wrap-gates.json pins the pre-R2 sites as measured debt with a reason; a
+# new un-pinned site, a waiver without a real reason, or a mask family the inventory and the
+# ledger disagree about turns this lane red.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-gates:
+    name: r2-scale-static-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ladder generator is deterministic and reuses the known-good R0 literals
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p gate-logs
+          python3 selfhost/tools/r2_scale_gen.py --selfcheck-fixture
+          python3 selfhost/tools/r2_scale_gen.py --check
+          python3 selfhost/tools/r2_scale_gen.py --report | tee gate-logs/ladder-report.json
+
+      - name: Ladder ledger is fresh
+        shell: bash
+        run: |
+          python3 selfhost/tools/r2_scale_gen.py --write-ledger
+          git diff --exit-code -- selfhost/r2/scale/ladder.json || {
+            echo "::error::selfhost/r2/scale/ladder.json is stale; run: python3 selfhost/tools/r2_scale_gen.py --write-ledger"
+            exit 1
+          }
+
+      - name: Limits inventory matches the sources
+        if: always()
+        shell: bash
+        run: |
+          python3 selfhost/tools/r2_limits_inventory.py --check | tee gate-logs/inventory.txt
+          python3 selfhost/tools/r2_limits_inventory.py --markdown gate-logs/limits.md
+
+      - name: Silent-wrap detector fires
+        if: always()
+        shell: bash
+        run: python3 selfhost/tools/r2_wrap_gates.py --selftest | tee gate-logs/wrap-selftest.txt
+
+      - name: Silent-wrap ledger is closed
+        if: always()
+        shell: bash
+        run: python3 selfhost/tools/r2_wrap_gates.py | tee gate-logs/wrap-gate.txt
+
+      - name: Contour gates fire on fake compilers
+        if: always()
+        shell: bash
+        run: python3 selfhost/tools/r2_scale_contour.py --selftest | tee gate-logs/contour-selftest.txt
+
+      - name: Publish the gate summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## R2 static scale gates"
+            echo
+            echo "Fixed-width mask families in the model, and the silent-wrap debt pinned against them:"
+            echo
+            echo '```'
+            head -3 gate-logs/inventory.txt 2>/dev/null || echo "(no inventory output)"
+            head -2 gate-logs/wrap-gate.txt 2>/dev/null || echo "(no wrap-gate output)"
+            echo "detectors:"
+            tail -2 gate-logs/wrap-selftest.txt 2>/dev/null || echo "(no wrap selftest output)"
+            tail -2 gate-logs/contour-selftest.txt 2>/dev/null || echo "(no contour selftest output)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Every detector above has if: always(), so a broken one is still reported; the job
+          # verdict comes from the steps themselves, not from this formatting step.
+          test -f gate-logs/contour-selftest.txt
+
+      - name: Upload static-gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-scale-static-gates
+          path: gate-logs
+          if-no-files-found: warn

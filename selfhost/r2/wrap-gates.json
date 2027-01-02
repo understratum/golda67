@@ -1,0 +1,316 @@
+{
+  "schema": "golda.r2.wrap-gates.v1",
+  "meaning": "Pinned silent-wrap debt: fixed-width word shifts whose index has no local bound. New un-pinned sites fail CI; this count may only shrink.",
+  "mask_domains": [
+    8,
+    32,
+    64,
+    128
+  ],
+  "scanned_roots": [
+    "src"
+  ],
+  "totals": {
+    "sites": 64,
+    "unproven": 27
+  },
+  "waivers": [
+    {
+      "site": "src/egraph.rs#64#k#94a97434",
+      "file": "src/egraph.rs",
+      "line": 735,
+      "width": 64,
+      "index": "k",
+      "domain": 64,
+      "code": "scale: (1u64 << k) as u8,",
+      "reason": "Pre-R2 B0 site: the shift index has no local bound against the word width, so an oversize input aliases bit 0 instead of diagnosing. Pinned as measured debt; the count may only shrink.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#(n - 1)#b15ca5ab",
+      "file": "src/frontend.rs",
+      "line": 1224,
+      "width": 64,
+      "index": "(n - 1)",
+      "domain": 64,
+      "code": "let sign = SirExpr::Int((1u64 << (n - 1)) as i64);",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#*bits#4d7f3b41",
+      "file": "src/frontend.rs",
+      "line": 1273,
+      "width": 64,
+      "index": "*bits",
+      "domain": 64,
+      "code": "let mask = ((1u64 << *bits) - 1) as i64;",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#bits#00ad24f8",
+      "file": "src/frontend.rs",
+      "line": 1141,
+      "width": 64,
+      "index": "bits",
+      "domain": 64,
+      "code": "v & (((1u64 << bits) - 1) as i64)",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#bits#2e44a19f",
+      "file": "src/frontend.rs",
+      "line": 1152,
+      "width": 64,
+      "index": "bits",
+      "domain": 64,
+      "code": "let mask = ((1u64 << bits) - 1) as i64;",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#n#37722a51",
+      "file": "src/frontend.rs",
+      "line": 1210,
+      "width": 64,
+      "index": "n",
+      "domain": 64,
+      "code": "SirExpr::Int((1u64 << n) as i64),",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#n#9f8a1e45",
+      "file": "src/frontend.rs",
+      "line": 1192,
+      "width": 64,
+      "index": "n",
+      "domain": 64,
+      "code": "let mask = ((1u64 << n) - 1) as i64;",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/frontend.rs#64#n#a0d8336e",
+      "file": "src/frontend.rs",
+      "line": 1240,
+      "width": 64,
+      "index": "n",
+      "domain": 64,
+      "code": "let mask = (1u64 << n) - 1;",
+      "reason": "B0 scalar-set index over a bit run; the run length is a lexer/typing fact rather than a locally proven bound, so it is pinned and re-checked by the R2 gate work.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/lir_x86_64.rs#8#(sib >> 6)#3ed6cb61",
+      "file": "src/lir_x86_64.rs",
+      "line": 317,
+      "width": 8,
+      "index": "(sib >> 6)",
+      "domain": 8,
+      "code": "let scale = 1u8 << (sib >> 6);",
+      "reason": "Pre-R2 B0 site: the shift index has no local bound against the word width, so an oversize input aliases bit 0 instead of diagnosing. Pinned as measured debt; the count may only shrink.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/memory_oracle.rs#64#(8*usize::from(elem_#8e8e9396",
+      "file": "src/memory_oracle.rs",
+      "line": 327,
+      "width": 64,
+      "index": "(8*usize::from(elem_size))",
+      "domain": 64,
+      "code": "SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid(\"slice store requires view\"))",
+      "reason": "B0 oracle mask over width-derived byte counts; the derivation is not locally proven against the word width.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/memory_oracle.rs#64#(width*8)#349c2b02",
+      "file": "src/memory_oracle.rs",
+      "line": 154,
+      "width": 64,
+      "index": "(width*8)",
+      "domain": 64,
+      "code": "let mask=if width>=8{u64::MAX}else{(1u64<<(width*8))-1};",
+      "reason": "B0 oracle mask over width-derived byte counts; the derivation is not locally proven against the word width.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/oracle_vm.rs#64#shift#67994164",
+      "file": "src/oracle_vm.rs",
+      "line": 998,
+      "width": 64,
+      "index": "shift",
+      "domain": 64,
+      "code": "let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(unit-1);",
+      "reason": "Pre-R2 B0 site: the shift index has no local bound against the word width, so an oversize input aliases bit 0 instead of diagnosing. Pinned as measured debt; the count may only shrink.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/pgo_branch.rs#64#(v as u32)#6c2cf776",
+      "file": "src/pgo_branch.rs",
+      "line": 28,
+      "width": 64,
+      "index": "(v as u32)",
+      "domain": 64,
+      "code": "mask |= 1u64 << (v as u32);",
+      "reason": "Pre-R2 B0 site: the shift index has no local bound against the word width, so an oversize input aliases bit 0 instead of diagnosing. Pinned as measured debt; the count may only shrink.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_lifetime.rs#128#cells#baf42d2c",
+      "file": "src/sir_lifetime.rs",
+      "line": 1389,
+      "width": 128,
+      "index": "cells",
+      "domain": 128,
+      "code": "let bit=1u128<<cells;cells+=1;Ok(bit)",
+      "reason": "B0 place/owner mask index enumerates function locals and cells; the 128-object domain is what R2 slice 1 measures and slice 2 replaces. No local bound exists today, so this is pinned debt rather than a silent pass.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_lifetime.rs#128#count#78318b4e",
+      "file": "src/sir_lifetime.rs",
+      "line": 1383,
+      "width": 128,
+      "index": "count",
+      "domain": 128,
+      "code": "let owner=1u128<<count;count+=1;owners[i]|=owner;owner_fields[i].push((offset,owner));",
+      "reason": "B0 place/owner mask index enumerates function locals and cells; the 128-object domain is what R2 slice 1 measures and slice 2 replaces. No local bound exists today, so this is pinned debt rather than a silent pass.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_lifetime.rs#128#i#2ab577d9",
+      "file": "src/sir_lifetime.rs",
+      "line": 1227,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "for (index,a) in words.into_iter().enumerate(){self.write_field(state,1u128<<i,index,a,check)?;}",
+      "reason": "B0 place/owner mask index enumerates function locals and cells; the 128-object domain is what R2 slice 1 measures and slice 2 replaces. No local bound exists today, so this is pinned debt rather than a silent pass.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_lifetime.rs#128#i#fa1fcf88",
+      "file": "src/sir_lifetime.rs",
+      "line": 1289,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "let writes=if memory_result.is_some(){loan_memory.as_ref().map_or(write_places,|m|m.dirty.iter().enumerate().filter(|(_,",
+      "reason": "B0 place/owner mask index enumerates function locals and cells; the 128-object domain is what R2 slice 1 measures and slice 2 replaces. No local bound exists today, so this is pinned debt rather than a silent pass.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_memory_contracts.rs#128#i#1cb55ad8",
+      "file": "src/sir_memory_contracts.rs",
+      "line": 187,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "if let Some(memory)=&out.memory{loop{let mut more=reachable;for(i,c)in memory.cells.iter().enumerate(){if reachable&(1u1",
+      "reason": "B0 memory-cell index enumerates memory.cells, bounded by the 4096-aggregate budget rather than by the word width, so an oversize function can alias cell 0.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_memory_contracts.rs#128#i#2b899663",
+      "file": "src/sir_memory_contracts.rs",
+      "line": 419,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "if let Some(memory)=&cycle.memory{if let Some(target)=&mut caller.memory{for(i,c)in memory.cells.iter().enumerate(){if e",
+      "reason": "B0 memory-cell index enumerates memory.cells, bounded by the 4096-aggregate budget rather than by the word width, so an oversize function can alias cell 0.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_memory_contracts.rs#128#i#854a08e0",
+      "file": "src/sir_memory_contracts.rs",
+      "line": 460,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "if let Some(memory)=&memory{let mut projected=memory.clone();projected.stack.clear();for(i,c)in projected.cells.iter_mut",
+      "reason": "B0 memory-cell index enumerates memory.cells, bounded by the 4096-aggregate budget rather than by the word width, so an oversize function can alias cell 0.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_memory_contracts.rs#128#i#e95b36c9",
+      "file": "src/sir_memory_contracts.rs",
+      "line": 206,
+      "width": 128,
+      "index": "i",
+      "domain": 128,
+      "code": "if let Some(memory)=&mut out.memory{memory.stack.clear();for(i,c)in memory.cells.iter_mut().enumerate(){if reachable&(1u",
+      "reason": "B0 memory-cell index enumerates memory.cells, bounded by the 4096-aggregate budget rather than by the word width, so an oversize function can alias cell 0.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_regions.rs#128#(2*i+1)#60230def",
+      "file": "src/sir_regions.rs",
+      "line": 271,
+      "width": 128,
+      "index": "(2*i+1)",
+      "domain": 128,
+      "code": "for (i,(_,_,s)) in f.params.iter().enumerate(){let n=locals[*s];a.facts[n]=Fact {value:1u128<<(2*i+1),memory:1u128<<(2*i",
+      "reason": "B0 region fact index enumerates parameters (2*i+1 / 2*i+2); the count is bounded by the local count, not by the u128 domain.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_regions.rs#128#(2*i+1)#f1abe2fb",
+      "file": "src/sir_regions.rs",
+      "line": 192,
+      "width": 128,
+      "index": "(2*i+1)",
+      "domain": 128,
+      "code": "if mask&(1u128<<(2*i+1))!=0{result|=self.facts[a].value;}",
+      "reason": "B0 region fact index enumerates parameters (2*i+1 / 2*i+2); the count is bounded by the local count, not by the u128 domain.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_regions.rs#128#(2*i+2)#12f11b4c",
+      "file": "src/sir_regions.rs",
+      "line": 193,
+      "width": 128,
+      "index": "(2*i+2)",
+      "domain": 128,
+      "code": "if mask&(1u128<<(2*i+2))!=0{result|=self.facts[a].memory;}",
+      "reason": "B0 region fact index enumerates parameters (2*i+1 / 2*i+2); the count is bounded by the local count, not by the u128 domain.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/sir_regions.rs#128#(2*i+2)}#60230def",
+      "file": "src/sir_regions.rs",
+      "line": 271,
+      "width": 128,
+      "index": "(2*i+2)}",
+      "domain": 128,
+      "code": "for (i,(_,_,s)) in f.params.iter().enumerate(){let n=locals[*s];a.facts[n]=Fact {value:1u128<<(2*i+1),memory:1u128<<(2*i",
+      "reason": "B0 region fact index enumerates parameters (2*i+1 / 2*i+2); the count is bounded by the local count, not by the u128 domain.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/trust.rs#128#(64 + s)#b5b52405",
+      "file": "src/trust.rs",
+      "line": 3007,
+      "width": 128,
+      "index": "(64 + s)",
+      "domain": 128,
+      "code": "if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {",
+      "reason": "B0 lane/domain mask built from a width expression; no local proof that the expression stays under the word width.",
+      "owner": "A7 / R2 slice 2"
+    },
+    {
+      "site": "src/trust.rs#64#(t as u32)#13e98336",
+      "file": "src/trust.rs",
+      "line": 1456,
+      "width": 64,
+      "index": "(t as u32)",
+      "domain": 64,
+      "code": "mask |= 1u64 << (t as u32);",
+      "reason": "B0 lane/domain mask built from a width expression; no local proof that the expression stays under the word width.",
+      "owner": "A7 / R2 slice 2"
+    }
+  ]
+}
