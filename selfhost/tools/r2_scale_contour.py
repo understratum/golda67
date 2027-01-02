@@ -197,6 +197,65 @@ def locate(exe: Path, verb: str, profile: str, budget: float, env: dict, domain:
                 last_message=row["message"] if row else "",
                 silent=lo > domain)
 
+def locate_tree(exe: Path, verb: str, profile: str, budget: float, env: dict,
+                lo_f: int, hi_f: int, probes: int, results: list[dict]) -> dict:
+    """Bisect the tree shape's wall on the function axis (the E0905 measured in slice 1).
+
+    The tree shape holds TREE_PER_FUNCTION (2) objects per function plus `main`, so F functions
+    is exactly 2*(F-1) objects and the two axes cannot be separated inside this shape alone -
+    that is what the spread control (same object counts, 25x fewer functions) is for. Unlike
+    `locate`, both bracket ends are probed end-to-end before bisecting: the slice-1 run showed
+    8001 functions completing and 32001 refused, but a contour that publishes a bracket it never
+    probed on this tree would be quoting the last run, not measuring this one. Every probe is
+    appended to `results` as an ordinary tree cell, so the same G1-G4 gates judge it, and the
+    first refusal line is carried from the smallest refused probe actually observed.
+    """
+    used = 0
+
+    def probe(f: int) -> dict:
+        nonlocal used
+        rung = 2 * (f - 1)
+        row = measure(exe, dict(rung=rung, shape="tree", verb=verb, profile=profile),
+                      gen.emit(rung, "tree"), budget, env)
+        row["probe"] = True
+        results.append(row)
+        used += 1
+        print(f"R2_SCALE_PROBE verb={verb} profile={profile} probe={used} shape=tree functions={f} "
+              f"objects={rung} rc={row['outcome']} codes={','.join(row['codes']) or '-'} "
+              f"wall_ms={row['wall_ms']} cpu_ms={row['cpu_ms']} peak_kib={row['peak_kib']}", flush=True)
+        return row
+
+    lo_row = probe(lo_f)
+    if lo_row["outcome"] != "0":
+        return dict(verb=verb, profile=profile, shape="tree", bracketed=False,
+                    reason=f"lo bracket {lo_f} functions already refused (outcome {lo_row['outcome']})",
+                    accepted_functions=None, refused_functions=lo_f,
+                    accepted_objects=None, refused_objects=2 * (lo_f - 1), probes=used,
+                    refusal_message=lo_row["message"], refusal_codes=lo_row["codes"])
+    hi_row = probe(hi_f)
+    if hi_row["outcome"] == "0":
+        return dict(verb=verb, profile=profile, shape="tree", bracketed=False,
+                    reason=f"hi bracket {hi_f} functions completed; the wall is above this range",
+                    accepted_functions=hi_f, refused_functions=None,
+                    accepted_objects=2 * (hi_f - 1), refused_objects=None, probes=used,
+                    refusal_message="", refusal_codes=[])
+    refused_row = hi_row
+    lo, hi = lo_f, hi_f
+    while hi - lo > 1 and used < probes:
+        mid = (lo + hi) // 2
+        row = probe(mid)
+        if row["outcome"] == "0":
+            lo = mid
+        else:
+            hi = mid
+            refused_row = row
+    return dict(verb=verb, profile=profile, shape="tree", bracketed=(hi - lo == 1),
+                reason="" if hi - lo == 1 else f"probe budget exhausted with bracket {lo}..{hi} functions",
+                accepted_functions=lo, refused_functions=hi,
+                accepted_objects=2 * (lo - 1), refused_objects=2 * (hi - 1), probes=used,
+                refusal_message=refused_row["message"] if refused_row else "",
+                refusal_codes=refused_row["codes"] if refused_row else [])
+
 
 # ------------------------------------------------------------------ aggregation
 def fit_slope(points):
@@ -236,6 +295,10 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
         values = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
         return statistics.median(values) if values else 0
 
+    def spread_of(rows, key):
+        values = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
+        return (min(values), max(values)) if values else (0, 0)
+
     ladder, flaky = [], []
     for (rung, shape, verb, profile), rows in sorted(by.items()):
         outcomes = {r["outcome"] for r in rows}
@@ -244,6 +307,11 @@ def summarize(table: list[dict], domains: list[int]) -> dict:
                      codes=sorted({c for r in rows for c in r["codes"]}),
                      wall_ms=round(med(rows, "wall_ms"), 1), cpu_ms=round(med(rows, "cpu_ms"), 1),
                      peak_kib=round(med(rows, "peak_kib")), panic=any(r["panic"] for r in rows),
+                     repeats=len(rows),
+                     wall_ms_min=round(spread_of(rows, "wall_ms")[0], 1),
+                     wall_ms_max=round(spread_of(rows, "wall_ms")[1], 1),
+                     peak_kib_min=round(spread_of(rows, "peak_kib")[0]),
+                     peak_kib_max=round(spread_of(rows, "peak_kib")[1]),
                      messages=[r["message"] for r in rows if r["message"]][:1],
                      source_bytes=rows[0].get("source_bytes", 0),
                      probe=any(r.get("probe") for r in rows))
@@ -376,6 +444,21 @@ def markdown(summary: dict, table: list[dict], head: str, budget: float, repeats
                          f"{w['probes']} probes{flag}")
             if w["last_message"]:
                 lines.append(f"  - first refusal said: `{w['last_message'][:120]}`")
+        lines.append("")
+    if summary.get("tree_walls"):
+        lines += ["Tree function-axis wall (bisection over tree functions; 2 objects per function "
+                  "plus main; both bracket ends probed on this tree, not assumed):", ""]
+        for w in summary["tree_walls"]:
+            if w["bracketed"]:
+                lines.append(f"- `{w['verb']}` / `{w['profile']}`: completes at "
+                             f"**{w['accepted_functions']}** functions ({w['accepted_objects']} objects), "
+                             f"first refusal at **{w['refused_functions']}** functions "
+                             f"({w['refused_objects']} objects), {w['probes']} probes")
+            else:
+                lines.append(f"- `{w['verb']}` / `{w['profile']}`: **not bracketed** - {w.get('reason')}, "
+                             f"{w['probes']} probes")
+            if w.get("refusal_message"):
+                lines.append(f"  - first refusal said: `{w['refusal_message'][:120]}`")
         lines.append("")
     if summary["flaky"]:
         lines += ["Flaky cells, outcome differs across repeats and therefore not averaged: "
@@ -537,6 +620,12 @@ def main() -> int:
                          "contour at a stand-in compiler without touching the real target dir")
     ap.add_argument("--probes", type=int, default=14, help="bisection probes per verb/profile to locate the wall")
     ap.add_argument("--bisect-hi", type=int, default=4096, help="upper bound of the wall search (objects)")
+    ap.add_argument("--tree-wall", action="store_true",
+                    help="also bisect the tree shape's function-axis wall (E0905), bracket probed")
+    ap.add_argument("--tree-wall-lo", type=int, default=8001,
+                    help="accepted bracket end, tree functions incl. main (16000 objects)")
+    ap.add_argument("--tree-wall-hi", type=int, default=32001,
+                    help="refused bracket end, tree functions incl. main (64000 objects)")
     ap.add_argument("--no-bisect", action="store_true", help="skip the wall bisection")
     ap.add_argument("--head", default=os.environ.get("GIT_HEAD", ""))
     ap.add_argument("--branch-head", default=os.environ.get("GIT_BRANCH_HEAD", ""),
@@ -615,6 +704,13 @@ def main() -> int:
                                     1, args.bisect_hi, args.probes, table))
     summary = summarize(table, inventory["mask_domains"])
     summary["walls"] = walls
+    tree_walls = []
+    if args.tree_wall:
+        for verb in verbs:
+            for profile in profiles:
+                tree_walls.append(locate_tree(exes[profile], verb, profile, args.budget, env,
+                                              args.tree_wall_lo, args.tree_wall_hi, args.probes, table))
+    summary["tree_walls"] = tree_walls
     failures = gate(table, summary)
     receipt = dict(schema="golda.r2.scale-contour-summary.v1", head=head, branch_head=branch_head,
                    method=("one compiler process per cell; wall time monotonic; cpu and peak RSS from "
@@ -633,6 +729,7 @@ def main() -> int:
                 for w in summary.get("walls", [])],
         gate_failures=len(failures)), sort_keys=True))
     print("R2_SCALE_WALLS " + json.dumps(summary.get("walls", []), sort_keys=True))
+    print("R2_TREE_WALLS " + json.dumps(summary.get("tree_walls", []), sort_keys=True))
     print("R2_SCALE_GROWTH_FIT " + json.dumps(summary["per_object"], sort_keys=True))
     print(f"R2_SCALE_RECEIPTS {out / 'contour.json'} rows={len(table)}")
 
@@ -677,6 +774,43 @@ def main() -> int:
             rows = [e for e in ladder_rows if e["shape"] == shape]
             if rows:
                 groups.append((f"R2_SCALE_CELLS_{shape}", [cell(e) for e in rows]))
+        if summary.get("tree_walls"):
+            groups.append(("R2_SCALE_TREE_WALL", [
+                f"R2_TREE_WALL verb={w['verb']} profile={w['profile']} "
+                f"accepted_functions={w['accepted_functions']} refused_functions={w['refused_functions']} "
+                f"accepted_objects={w['accepted_objects']} refused_objects={w['refused_objects']} "
+                f"probes={w['probes']} bracketed={w['bracketed']} "
+                f"codes={','.join(w.get('refusal_codes') or []) or '-'} "
+                f"said={(w.get('refusal_message') or '-')[:120]}" for w in summary["tree_walls"]]))
+        # GitHub truncates an annotation message at ~4096 chars (measured on slice-2 run
+        # 53287723986, where one uncapped ranges group was cut mid-line and the spread@32000 ranges
+        # were lost). Range records are therefore chunked under a byte budget, and anything that
+        # does not fit the per-step annotation limit is reported as omitted, never dropped silently.
+        range_records = [
+            f"R2_SCALE_REPEAT_RANGE rung={e['rung']} shape={e['shape']} verb={e['verb']} "
+            f"profile={e['profile']} repeats={e['repeats']} outcome={e['outcome']} "
+            f"wall_ms_median={e['wall_ms']} wall_ms_min={e['wall_ms_min']} wall_ms_max={e['wall_ms_max']} "
+            f"peak_kib_median={e['peak_kib']} peak_kib_min={e['peak_kib_min']} "
+            f"peak_kib_max={e['peak_kib_max']}"
+            for e in ladder_rows if e.get("repeats", 1) >= 2]
+        if range_records:
+            chunks, cur, size = [], [], 0
+            for rec in range_records:
+                if size + len(rec) + 1 > 3200 and cur:
+                    chunks.append(cur)
+                    cur, size = [], 0
+                cur.append(rec)
+                size += len(rec) + 1
+            if cur:
+                chunks.append(cur)
+            slots = max(0, args.annotate_limit - len(groups) - (1 if failures else 0))
+            sent = chunks[:slots]
+            omitted = sum(len(c) for c in chunks[len(sent):])
+            for i, chunk in enumerate(sent):
+                title = "R2_SCALE_REPEAT_RANGES" if i == 0 else f"R2_SCALE_REPEAT_RANGES_{i + 1}"
+                groups.append((title, chunk))
+            if omitted and sent:
+                groups[-1][1].append(f"R2_SCALE_RANGES_OMITTED lines={omitted} (annotation budget exhausted)")
         if failures:
             groups.append(("R2_SCALE_GATE_FAILURES", ["R2_SCALE_GATE_FAIL " + f for f in failures]))
         emitted = 0

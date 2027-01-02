@@ -5,7 +5,7 @@
     "mask_unbounded": 38,
     "table": 357
   },
-  "fingerprint": "b8cb4ba95f10ecbf",
+  "fingerprint": "cffe5fc01ab2d0df",
   "headline": {
     "budget_by_zone": {
       "b0": 85,
@@ -13,10 +13,10 @@
     },
     "capacity16_by_zone": {
       "b0": 35,
-      "tests": 32
+      "tests": 31
     },
     "capacity_hist": {
-      "16": 67,
+      "16": 66,
       "32": 24,
       "64": 29,
       "128": 10,
@@ -25,7 +25,7 @@
       "512": 16,
       "4096": 30
     },
-    "fixed_collections_at_16": 67,
+    "fixed_collections_at_16": 66,
     "mask_by_zone": {
       "b0": 59,
       "tests": 4
@@ -1078,7 +1078,7 @@
       "family": "table",
       "file": "selfhost/core/interner.gld",
       "group": "gld",
-      "line": 480,
+      "line": 523,
       "name": "input"
     },
     {
@@ -3575,8 +3575,8 @@
       "name": "GRID"
     },
     {
-      "capacity": 16,
-      "code": "let mut state: [int; 16] = [0; 16]",
+      "capacity": 17,
+      "code": "let mut state: [int; 17] = [0; 17]",
       "family": "table",
       "file": "tests/r2_p8_real_driver_tests.rs",
       "group": "rust",

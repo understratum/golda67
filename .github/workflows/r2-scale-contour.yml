@@ -60,6 +60,22 @@ on:
         description: "Wall seconds per cell before it is recorded as timeout"
         required: false
         default: "240"
+      tree_wall:
+        description: "Also bisect the tree shape function-axis (E0905) wall, bracket probed"
+        required: false
+        default: "false"
+      tree_wall_lo:
+        description: "Tree wall bracket, accepted functions incl. main (8001 = 16000 objects)"
+        required: false
+        default: "8001"
+      tree_wall_hi:
+        description: "Tree wall bracket, refused functions incl. main (32001 = 64000 objects)"
+        required: false
+        default: "32001"
+      probes:
+        description: "Bisection probes per verb/profile for the located walls"
+        required: false
+        default: "14"
 
 permissions:
   contents: read
@@ -76,6 +92,10 @@ jobs:
       PROFILES: ${{ inputs.profiles || 'release' }}
       REPEATS: ${{ inputs.repeats || '2' }}
       BUDGET: ${{ inputs.budget || '150' }}
+      TREE_WALL: ${{ inputs.tree_wall || 'false' }}
+      TREE_WALL_LO: ${{ inputs.tree_wall_lo || '8001' }}
+      TREE_WALL_HI: ${{ inputs.tree_wall_hi || '32001' }}
+      PROBES: ${{ inputs.probes || '14' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -97,6 +117,10 @@ jobs:
           set -o pipefail
           mkdir -p gate-logs tmp_bench/r2
           rc=0
+          EXTRA=""
+          if [ "$TREE_WALL" = "true" ]; then
+            EXTRA="--tree-wall --tree-wall-lo $TREE_WALL_LO --tree-wall-hi $TREE_WALL_HI"
+          fi
           python3 selfhost/tools/r2_scale_contour.py \
             --no-build \
             --head "$(git rev-parse HEAD)" \
@@ -107,6 +131,7 @@ jobs:
             --profiles "$PROFILES" \
             --repeats "$REPEATS" \
             --budget "$BUDGET" \
+            --probes "$PROBES" $EXTRA \
             --output tmp_bench/r2 \
             --annotate 2>&1 | tee gate-logs/r2-scale-contour.txt || rc=$?
           echo "contour_rc=$rc" >> "$GITHUB_ENV"
@@ -125,7 +150,7 @@ jobs:
             fi
             echo "### Key lines"
             echo '```'
-            grep -E '^(R2_SCALE_VERDICT|R2_SCALE_SPARSE_DENSE_INPUTS|R2_SCALE_RECEIPTS|R2_SCALE_CONTOUR|R2_SCALE_GATE_FAIL)' \
+            grep -E '^(R2_SCALE_VERDICT|R2_SCALE_SPARSE_DENSE_INPUTS|R2_SCALE_RECEIPTS|R2_SCALE_CONTOUR|R2_SCALE_GATE_FAIL|R2_TREE_WALLS)' \
               gate-logs/r2-scale-contour.txt 2>/dev/null | head -40 || echo "(none)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

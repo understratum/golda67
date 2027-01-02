@@ -112,16 +112,21 @@ its limitations.  It is not a full-build or all-target certification.
 
 `interner.gld` is a Golda byte-string interner backed by one packed R2
 `byte_builder` owner.  Each record contains an eight-byte little-endian length
-followed by exactly that many payload bytes.  The caller owns a 16-word metadata
-state: eight interner words followed by the builder's eight-word state.  There
-is no caller-owned byte slice, hidden allocator, or second storage owner.  The
+followed by exactly that many payload bytes.  The caller owns a 17-word metadata
+state: eight interner words, the builder's eight-word state in words 8 through
+15, and a persistent lifetime epoch in word 16.  The builder slice remains
+exactly eight words (`[8, 16)`); it does not include the epoch.  There is no
+caller-owned byte slice, hidden allocator, or second storage owner.  The
 single-owner representation also avoids Golda's unsupported nested linear
 aggregate result forms; it does not imply a Vec or maps/sets convergence.
 
 ### API and ownership
 
-- `Id { owner_id, index }` is a nominal, stable ID.  It is distinct from every
-  other Golda struct type, including structs with the same fields.
+- `Id { owner_id, epoch, index }` is a nominal, stable ID within one interner
+  lifetime.  It is distinct from every other Golda struct type, including
+  structs with the same fields.  `epoch` is a lifetime generation, not the
+  insertion/handle `revision` in metadata word 1.  `id_eq` compares owner, epoch,
+  and index.
 - `StringHandle { owner_id, revision, index }` is the access handle.  A root
   handle has `index == -1` and is accepted only by `intern` as write authority.
 - `init` and `init_with_capacity` initialize the metadata and return
@@ -140,6 +145,17 @@ aggregate result forms; it does not imply a Vec or maps/sets convergence.
   initialization or any other operation, including error results, must be
   rebound and eventually consumed; an initialization failure returns an empty,
   freeable owner.
+
+A fresh initialization starts at lifetime epoch 1.  The free/reinitialization
+transition advances that persistent epoch once: `free_interner` retires the old
+lifecycle, and the next `init`/`init_with_capacity` installs the checked next
+epoch.  Ordinary insertion and foundation growth change only the insertion
+revision in `state[1]`; they do not change the epoch or invalidate stable IDs.
+`handle_for_id` validates in the exact order **owner → bounds → epoch**.  Thus a
+foreign owner returns `-18`, an invalid index returns `-22` (including B1 before
+a fresh entry), and a stale epoch returns `-116`; `resolve_id` inherits the same
+check.  Epoch overflow returns `-75` before any metadata write, leaving existing
+LIVE metadata and its owner intact, analogously to revision overflow.
 
 The public `Id`, handle, insertion, and resolution meanings are preserved:
 IDs remain nominal and stable, handles carry owner/revision authority, duplicate
@@ -168,17 +184,22 @@ inconsistency retires the interner instead of publishing partial metadata.
 Every scan validates the complete record table before exposing a result:
 record headers, payload extents, checked length decoding, count bounds, and the
 final used-byte extent are checked.  Errors retain the interner meanings `-18`
-foreign owner, `-116` stale revision, `-22` invalid state/handle/bounds, `-12`
-resource exhaustion, and `-75` checked overflow.  The transitional lookup scans
-records; no maps/sets convergence or asymptotic maps claim is included.
+foreign owner, `-116` stale revision or lifetime epoch, `-22` invalid
+state/handle/bounds, `-12` resource exhaustion, and `-75` checked overflow.  The
+transitional lookup scans records; no maps/sets convergence or asymptotic maps
+claim is included.
 
 ### Safety boundary and tests
 
-Handle-mediated reads and writes fail closed on owner/revision/index mismatch.
-This file exposes no raw `StringView.data` slice.  A copied view descriptor is
-not a capability by itself; callers must reacquire it after structural mutation,
-and `view_byte` performs the validation again.  This is not a claim of complete
-D3 scope-capability enforcement for arbitrary raw slices outside this API.
+Handle-mediated reads and writes fail closed on owner/revision/index mismatch,
+and ID-mediated resolution additionally checks the lifetime epoch.  This file
+exposes no raw `StringView.data` slice.  A copied view descriptor is not a
+capability by itself; callers must reacquire it after structural mutation, and
+`view_byte` performs the validation again.  Epoch does **not** make public
+struct fields unforgeable: a caller can forge an `Id` with the current owner,
+epoch, and index (the C5 forgeability class remains).  This is not a claim of
+complete D3 scope-capability enforcement for arbitrary raw slices outside this
+API or an adversarial capability boundary.
 
 Run the suite at every tier with:
 
@@ -192,18 +213,22 @@ golda check -O1 selfhost/core/interner.gld
 golda check -O2 selfhost/core/interner.gld
 golda check -O3 selfhost/core/interner.gld
 cargo test --offline --test interner_core_tests
+cargo test --offline --test r2_p8_real_driver_tests
 cargo test --offline --test input_budget_tests
 ```
 
-The ten Golda tests cover identical and binary-string deduplication, empty
+The eleven Golda tests cover identical and binary-string deduplication, empty
 strings, foundation growth with stable IDs, stale reads and writes, foreign
 owners, malformed metadata, binary view reads, multi-byte record lengths and
-packed boundaries, revision overflow, and allocation refusal.  The Rust
-integration harness runs the suite at O0, O1, O2, and O3, checks the nominal-ID
-compile failure, and performs import-aware compile/translation validation
-through `compile_file_with_options` at every tier.  The CLI `check` path uses
-the same local-import bundling as the file APIs; its import-aware checks and the
-`input_budget_tests` regression are recorded in `receipt.json`.  Local import
+packed boundaries, stale-epoch rejection and epoch-aware equality, checked
+revision/epoch overflow, and allocation refusal.  The Rust integration harness
+runs the suite at O0, O1, O2, and O3, checks the nominal-ID compile failure, and
+performs import-aware compile/translation validation through
+`compile_file_with_options` at every tier.  The real-driver integration harness
+also runs its native interner traces, including the epoch-overflow transaction,
+at O0, O1, O2, and O3.  The CLI `check` path uses the same local-import bundling
+as the file APIs; its import-aware checks and the `input_budget_tests`
+regression are recorded in `receipt.json`.  Local import
 bundling also accepts hyphenated absolute paths, with a regression covering that
 case.  Exact commands, hashes, and targeted limitations are recorded there.
 This is not a full R2/compiler completion claim, and no maps/sets convergence is
