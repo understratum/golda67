@@ -5357,3 +5357,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   остальной CI чист). A6 выдан regen
   отдельным коммитом в тот же PR;
   SCALE_BASELINE - территория A7 (этап 3).
+- 2027-01-02: #298 (A2 срез 4, draft,
+  head 4d1954c) прочитан ЦЕЛИКОМ
+  coordinator: memory_oracle exact на
+  ВСЕХ полях u64/wide-квитанций срезов
+  2-3 (ok=256 mismatch=0 unsupported=0
+  по каждому; пины в r2_arith_u64_tests),
+  doc-формулировка про A4 исправлена.
+  Падения slice 4 были унаследованным
+  дрейфом main на 922f038 (устранён
+  #296). Merge-tree vs 988c69b чист,
+  инвентарь --check на merged tree:
+  current; partition идентичен main.
+  Нит doc: проза пишет «22 программы» при
+  фактических 20 полях (таблица = 20) -
+  исправить 22->20 в resync-коммите.
+  A2 выдан resync на 988c69b + undraft;
+  мерж после зелёного CI (порядок с #295 -
+  любой, второй resync'ится).
