@@ -231,6 +231,24 @@ def load_ledger() -> dict:
     return json.loads(LEDGER.read_text())
 
 
+def selfcheck_fan() -> list[str]:
+    """Invariants of the fan axis (stage-4 M2): object count, function count, emission order."""
+    problems = []
+    for per in (1, 8, 32, 50):
+        text = fan(400, per)
+        functions = (400 + per - 1) // per
+        objects = text.count("black_box(")
+        if objects != 400:
+            problems.append(f"fan{per}: objects={objects} != 400")
+        found = text.count("\nfn ladder")
+        if found != functions:
+            problems.append(f"fan{per}: functions={found} != {functions}")
+        first = text.index("fn ladder")
+        if f"fn ladder{functions - 1:05d}" not in text[first:first + 24]:
+            problems.append(f"fan{per}: emission is not back-to-front")
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rung", type=int, default=127, help="total objects in the generated program")
@@ -256,24 +274,6 @@ def main() -> int:
             return 1
         print("FAN_SELFCHECK per=1,8,32,50 objects=400 order=back-to-front OK")
         return 0
-
-def selfcheck_fan() -> list[str]:
-    """Invariants of the fan axis (stage-4 M2): object count, function count, emission order."""
-    problems = []
-    for per in (1, 8, 32, 50):
-        text = fan(400, per)
-        functions = (400 + per - 1) // per
-        objects = text.count("black_box(")
-        if objects != 400:
-            problems.append(f"fan{per}: objects={objects} != 400")
-        found = text.count("\nfn ladder")
-        if found != functions:
-            problems.append(f"fan{per}: functions={found} != {functions}")
-        first = text.index("fn ladder")
-        if f"fn ladder{functions - 1:05d}" not in text[first:first + 24]:
-            problems.append(f"fan{per}: emission is not back-to-front")
-    return problems
-
 
     if args.report:
         rows = [stats(r, s, emit(r, s)) for r in LADDER for s in SHAPES]
