@@ -5669,3 +5669,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   выбирает coordinator по месту привязки
   E0901. Step0 5e62e18 пушить вместе с
   результатом делённого probe.
+- 2027-01-02: #300 (A2 срез 5) СМЕРЖЕН
+  coordinator: merge a6a54b5, head
+  1210a06, latest-per-name 22/22
+  exact-head. Native-сетка receipts
+  (c_n: chk add/sub/mul u64, wide_mul_u64,
+  wide_add_u128; d_n: chk_div/mod_u64 +
+  знаковые wide_mul_i64/wide_add_i128 -
+  сверено coordinator по grid-коду)
+  теперь O0-O3 против того же Rust-
+  эталона; ожидания не менялись,
+  расхождений O1/O3 нет, тирных пинов не
+  добавлено. Комментарий 22->20 - та же
+  правка, что A4 в #299, автомерж чист.
+  Флейк: первый прогон doc-head 1210a06
+  упал full-full-c2-rest-a + rc-chunks;
+  rerun того же head зелёный, код-head
+  8c1ff8b зелён с первого раза; причина
+  НЕ диагностирована - зарегистрирована
+  как флейк, не находка среза. Merge-tree
+  vs 1f4ced4 чист, инвентарь --check на
+  merged tree current. Серия A2 срезов
+  1-5 закрыта; struct-return gap движков
+  остаётся долгом движковой зоны (A4
+  после C1), пины не сняты.
