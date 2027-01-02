@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! R2 Phase B (Agent 4): P8 contour against the REAL core APIs
-//! (storage/vector/byte_builder/arena #283, interner #280, arith
+//! (storage/vector/byte_builder/arena #283, interner #287, arith
 //! #278), replacing the slice-1 StubDriver placeholder. The Rust
 //! reference model (tests/support/r2_p8_model.rs, from #279) stays
 //! the oracle; parity is claimed only where a run below measured
@@ -343,112 +343,336 @@ fn main() {
 
 const INTERNER_MAIN: &str = r#"
 import "interner.gld"
-fn view_byte(r: Result[StringView, int]) -> int {
-    return match r { Ok(v) => v.data[0], Err(e) => -1000 + e }
-}
 fn main() {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    println(init(&mut state, 7))
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
     let ab: [u8; 2] = [u8(97), u8(98)]
     let ac: [u8; 2] = [u8(97), u8(99)]
     let root0 = root_handle(&state).unwrap_or(fallback_handle())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &ab, root0)
-    println(id_error(a))
-    let aid = a.unwrap_or(fallback_id())
-    println(aid.index)
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    println(a.id.index)
     let root1 = root_handle(&state).unwrap_or(fallback_handle())
-    let a2 = intern((&mut storage).slice(0, 16), &mut state, &ab, root1)
-    println(id_error(a2))
+    let a2 = intern(a.storage, &mut state, &ab, root1)
+    println(a2.error)
     println(state[3])
+    println(state[1])
     let root2 = root_handle(&state).unwrap_or(fallback_handle())
-    let b = intern((&mut storage).slice(0, 16), &mut state, &ac, root2)
-    println(id_error(b))
-    let bid = b.unwrap_or(fallback_id())
-    println(bid.index)
-    let stale_root = intern((&mut storage).slice(0, 16), &mut state, &ab, root2)
-    println(id_error(stale_root))
+    let b = intern(a2.storage, &mut state, &ac, root2)
+    println(b.error)
+    println(b.id.index)
+    println(state[1])
+    let stale = intern(b.storage, &mut state, &ab, root2)
+    println(stale.error)
+    println(state[1])
+    println(free_interner(stale.storage, &mut state))
 }
 "#;
 
-// Interner part A2 (resolve/forge/raw-view); part A1 above carries
-// init/dedup/stale-root. Split because one main exceeds the O2
-// memory-place budget (E0901, measured). Setup is replayed.
+// Interner part A2 (resolve/forge/foreign/oob on the #287 API);
+// part A1 above carries init/dedup/stale-root. Split because one
+// main risks the O2 memory-place budget (E0901, measured on the
+// old API). Setup is replayed. Owner chaining follows the core
+// test idiom: fresh result bindings, .storage fields passed on
+// (rebinding a consumed `storage` variable is E0201, measured).
 const INTERNER_MAIN_A2: &str = r#"
 import "interner.gld"
-fn view_byte(r: Result[StringView, int]) -> int {
-    return match r { Ok(v) => v.data[0], Err(e) => -1000 + e }
-}
 fn main() {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    println(init(&mut state, 7))
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
     let ab: [u8; 2] = [u8(97), u8(98)]
     let root0 = root_handle(&state).unwrap_or(fallback_handle())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &ab, root0)
-    println(id_error(a))
-    let aid = a.unwrap_or(fallback_id())
-    println(view_byte(resolve_id(&storage, &state, aid)))
-    let fh = StringHandle::{ owner_id: 7, revision: state[1], index: 0 }
-    println(view_byte(resolve(&storage, &state, fh)))
-    let foreign = Id::{ owner_id: 8, index: 0 }
-    println(view_byte(resolve_id(&storage, &state, foreign)))
-    let oob = Id::{ owner_id: 7, index: 9 }
-    println(view_byte(resolve_id(&storage, &state, oob)))
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let r = resolve_id(a.storage, &mut state, a.id)
+    println(r.error)
+    let br = view_byte(r.storage, &mut state, r.view, 0)
+    println(br.error)
+    println(br.value)
+    println(free_interner(br.storage, &mut state))
 }
 "#;
 
-// Interner part A3 (raw-view mutation): separate program for the
+// Interner part A2F (forged correct-revision handle, #287).
+// Separate program: combined resolve+forge drivers exceed the
 // O2 memory-place budget (measured E0901 at 127 objects).
+const INTERNER_MAIN_A2F: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let fh = StringHandle::{ owner_id: 7, revision: state[1], index: 0 }
+    let r2 = resolve(a.storage, &mut state, fh)
+    println(r2.error)
+    let br2 = view_byte(r2.storage, &mut state, r2.view, 0)
+    println(br2.error)
+    println(br2.value)
+    println(free_interner(br2.storage, &mut state))
+}
+"#;
+
+// Interner part A2B (foreign/oob resolve codes, #287). Separate
+// program: A2 combined exceeds the O2 memory-place budget
+// (measured E0901 at 127 objects on the #287 API). Setup replayed.
+const INTERNER_MAIN_A2B: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let foreign = Id::{ owner_id: 8, index: 0 }
+    let r3 = resolve_id(a.storage, &mut state, foreign)
+    println(r3.error)
+    println(free_interner(r3.storage, &mut state))
+}
+"#;
+
+// Interner part A2O (oob resolve code, #287). Separate program:
+// foreign+oob combined hit the O2 borrow-solver work limit
+// (measured). Setup replayed.
+const INTERNER_MAIN_A2O: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let oob = Id::{ owner_id: 7, index: 9 }
+    let r4 = resolve_id(a.storage, &mut state, oob)
+    println(r4.error)
+    println(free_interner(r4.storage, &mut state))
+}
+"#;
+
+// Interner part A3 (descriptor revalidation after structural
+// mutation, #287): the old descriptor must fail closed after a
+// new entry bumps the revision -- there is no raw slice to read a
+// mutated byte through anymore.
+const INTERNER_MAIN_A3A: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let r = resolve_id(a.storage, &mut state, a.id)
+    println(r.error)
+    let br = view_byte(r.storage, &mut state, r.view, 0)
+    println(br.error)
+    println(br.value)
+    println(free_interner(br.storage, &mut state))
+}
+"#;
+
+// Interner part A3 (stale descriptor after structural mutation,
+// #287): after a new entry bumps the revision, view_byte on the
+// old descriptor fails closed (-116, value -1) -- there is no raw
+// slice to read a mutated byte through anymore. Separate program
+// (O2 memory-place budget, measured); setup replayed.
 const INTERNER_MAIN_A3: &str = r#"
 import "interner.gld"
-fn view_byte(r: Result[StringView, int]) -> int {
-    return match r { Ok(v) => v.data[0], Err(e) => -1000 + e }
-}
 fn main() {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    println(init(&mut state, 7))
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
     let ab: [u8; 2] = [u8(97), u8(98)]
+    let ac: [u8; 2] = [u8(97), u8(99)]
     let root0 = root_handle(&state).unwrap_or(fallback_handle())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &ab, root0)
-    println(id_error(a))
-    let aid = a.unwrap_or(fallback_id())
-    let v = resolve_id(&storage, &state, aid)
-    storage[0] = u8(122)
-    println(view_byte(v))
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let view = StringView::{ owner_id: 7, revision: state[1], index: 0, offset: state[4], length: 2 }
+    let root1 = root_handle(&state).unwrap_or(fallback_handle())
+    let b = intern(a.storage, &mut state, &ac, root1)
+    println(b.error)
+    let br2 = view_byte(b.storage, &mut state, view, 0)
+    println(br2.error)
+    println(br2.value)
+    println(free_interner(br2.storage, &mut state))
 }
 "#;
 
-// Interner part B (reinit ABA + revision overflow) is a separate
-// program: the single-main driver exceeds the O2 memory-place
-// budget (E0901, 127 objects -- measured). Setup is replayed.
-const INTERNER_MAIN_B: &str = r#"
+// Interner part A3C (fresh re-resolve after structural mutation):
+// resolve_id mints a current descriptor again and reads fine.
+const INTERNER_MAIN_A3C: &str = r#"
 import "interner.gld"
-fn view_byte(r: Result[StringView, int]) -> int {
-    return match r { Ok(v) => v.data[0], Err(e) => -1000 + e }
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let ac: [u8; 2] = [u8(97), u8(99)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let aid = a.id
+    let root1 = root_handle(&state).unwrap_or(fallback_handle())
+    let b = intern(a.storage, &mut state, &ac, root1)
+    println(b.error)
+    let r2 = resolve_id(b.storage, &mut state, aid)
+    println(r2.error)
+    println(r2.view.offset)
+    println(r2.view.length)
+    println(free_interner(r2.storage, &mut state))
+}
+"#;
+
+// Interner part LIVE (init on a live state, #287): a second
+// init_with_capacity on the same 16-word state is refused with
+// -22 and leaves revision/count (and the live owner) untouched;
+// the refused empty owner is consumed with free_buf.
+const INTERNER_MAIN_LIVE: &str = r#"
+import "interner.gld"
+fn refused_init(state: &mut [int]) -> int {
+    let r = init_with_capacity(state, 7, 16)
+    let e = r.error
+    free_buf(r.storage)
+    return e
 }
 fn main() {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    println(init(&mut state, 7))
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
     let ab: [u8; 2] = [u8(97), u8(98)]
     let root0 = root_handle(&state).unwrap_or(fallback_handle())
-    let a = intern((&mut storage).slice(0, 16), &mut state, &ab, root0)
-    println(id_error(a))
-    let aid = a.unwrap_or(fallback_id())
-    println(init(&mut state, 7))
-    let xy: [u8; 2] = [u8(120), u8(121)]
-    let root3 = root_handle(&state).unwrap_or(fallback_handle())
-    let b2 = intern((&mut storage).slice(0, 16), &mut state, &xy, root3)
-    println(id_error(b2))
-    println(view_byte(resolve_id(&storage, &state, aid)))
-    state[1] = 9223372036854775807
-    let cd: [u8; 2] = [u8(99), u8(100)]
-    let root4 = root_handle(&state).unwrap_or(fallback_handle())
-    let c = intern((&mut storage).slice(0, 16), &mut state, &cd, root4)
-    println(id_error(c))
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    println(refused_init(&mut state))
+    println(state[1])
     println(state[3])
+    let r = resolve_id(a.storage, &mut state, a.id)
+    println(r.error)
+    let br = view_byte(r.storage, &mut state, r.view, 0)
+    println(br.error)
+    println(br.value)
+    println(free_interner(br.storage, &mut state))
+}
+"#;
+
+// Interner part B (free -> reinit same owner id, #287): free
+// retains the revision, reinit bumps it, so the old root and old
+// StringHandle go stale; the old Id (no revision field) is
+// re-resolved against the new epoch. Separate program: one main
+// risks the O2 memory-place budget. Setup is replayed.
+const INTERNER_MAIN_B1: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let aid = a.id
+    let old_root = root_handle(&state).unwrap_or(fallback_handle())
+    println(free_interner(a.storage, &mut state))
+    let reinitialized = init_with_capacity(&mut state, 7, 16)
+    println(reinitialized.error)
+    println(state[1])
+    let stale = intern(reinitialized.storage, &mut state, &ab, old_root)
+    println(stale.error)
+    let r = resolve_id(stale.storage, &mut state, aid)
+    println(r.error)
+    println(free_interner(r.storage, &mut state))
+}
+"#;
+
+// Interner part B2a (old Id against the new epoch, #287): after
+// free+reinit and a fresh entry at index 0, the revision-less Id
+// resolves the NEW string. Separate program (O2 budget).
+const INTERNER_MAIN_B2A: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let xy: [u8; 3] = [u8(120), u8(121), u8(122)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let aid = a.id
+    println(free_interner(a.storage, &mut state))
+    let reinitialized = init_with_capacity(&mut state, 7, 16)
+    println(reinitialized.error)
+    let root1 = root_handle(&state).unwrap_or(fallback_handle())
+    let b2 = intern(reinitialized.storage, &mut state, &xy, root1)
+    println(b2.error)
+    let r2 = resolve_id(b2.storage, &mut state, aid)
+    println(r2.error)
+    println(r2.view.length)
+    println(free_interner(r2.storage, &mut state))
+}
+"#;
+
+// Interner part B2b (old StringHandle against the new epoch,
+// #287): the revision-carrying handle goes stale after
+// free+reinit+entry. Separate program (O2 budget).
+const INTERNER_MAIN_B2B: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let xy: [u8; 2] = [u8(120), u8(121)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root0)
+    println(a.error)
+    let old_handle = handle_for_id(&state, a.id).unwrap_or(fallback_handle())
+    println(free_interner(a.storage, &mut state))
+    let reinitialized = init_with_capacity(&mut state, 7, 16)
+    println(reinitialized.error)
+    let root1 = root_handle(&state).unwrap_or(fallback_handle())
+    let b2 = intern(reinitialized.storage, &mut state, &xy, root1)
+    println(b2.error)
+    let r3 = resolve(b2.storage, &mut state, old_handle)
+    println(r3.error)
+    println(free_interner(r3.storage, &mut state))
+}
+"#;
+
+// Interner part C (revision overflow, #287): at revision MAX a new
+// entry fails with -75 before any write; count/used/revision are
+// unchanged and the owner stays usable (free returns 0).
+const INTERNER_MAIN_C: &str = r#"
+import "interner.gld"
+fn main() {
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    println(initialized.error)
+    let one: [u8; 1] = [u8(65)]
+    let two: [u8; 1] = [u8(66)]
+    let root0 = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &one, root0)
+    println(a.error)
+    println(state[3])
+    println(state[2])
+    state[1] = 9223372036854775807
+    let root1 = root_handle(&state).unwrap_or(fallback_handle())
+    let f = intern(a.storage, &mut state, &two, root1)
+    println(f.error)
+    println(state[3])
+    println(state[2])
+    println(state[1])
+    println(free_interner(f.storage, &mut state))
 }
 "#;
 
@@ -557,55 +781,169 @@ fn native_traces_match_measured_core() {
         assert_eq!(got, want, "arena_main {tier:?}");
 
         // --- Interner: dedup keeps revision/count (agree); new
-        // entry bumps revision -> old root stale -116 (C11 agree);
-        // resolve_id stable across growth (agree); forged correct-
-        // rev handle accepted (C5); foreign -18 / oob -22 explicit
-        // (C8 agree); raw StringView.data MUTATES after resolve
-        // (122='z': C5/D3 DIVERGE, receipt-known limitation);
-        // reinit resets revision to 0 with NO tombstone: old Id
-        // resolves the NEW string "xy" (120='x') -- ABA
-        // resurrection (C1/C2 DIVERGE); revision MAX -> -75 with
-        // count unchanged (C10 agree).
+        // entry bumps revision -> old root stale -116 (C11 agree,
+        // #287 result API); dedup keeps revision/count (agree).
         let got = native_trace(&stage, "interner_main", INTERNER_MAIN, tier);
         let want = strings(&[
-            "0", // init
+            "0", // init_with_capacity ok
             "0", // intern ab ok
             "0", // aid.index
             "0", // intern ab again ok (dedup)
             "1", // count still 1
-            "0", // intern ac ok
+            "1", // revision still 1 (dedup does not bump)
+            "0", // intern ac ok (new entry)
             "1", // bid.index
+            "2", // revision bumped by new entry
             "-116", // intern with pre-bump root: stale revision
+            "2", // revision unchanged by failed intern
+            "0", // free_interner rc
         ]);
         assert_eq!(got, want, "interner_main {tier:?}");
         let got = native_trace(&stage, "interner_main_a2", INTERNER_MAIN_A2, tier);
         let want = strings(&[
             "0", // init (setup replay)
             "0", // intern ab ok (setup replay)
-            "97", // resolve aid: 'a' stable
-            "97", // forged correct-rev handle resolves (C5)
-            "-1018", // foreign owner: -1000 + (-18)
-            "-1022", // oob index: -1000 + (-22)
+            "0", // resolve_id ok
+            "0", "97", // view_byte: 'a' stable across growth
+            "0", // free rc
         ]);
         assert_eq!(got, want, "interner_main_a2 {tier:?}");
-        let got = native_trace(&stage, "interner_main_a3", INTERNER_MAIN_A3, tier);
+        let got = native_trace(&stage, "interner_main_a2f", INTERNER_MAIN_A2F, tier);
         let want = strings(&[
             "0", // init (setup replay)
             "0", // intern ab ok (setup replay)
-            "122", // raw view after storage mutation: 'z' (C5 DIVERGE)
+            "0", // forged correct-revision resolve ok
+            "0", "97", // forged handle reads (C5: public struct fields)
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_a2f {tier:?}");
+        let got = native_trace(&stage, "interner_main_a2b", INTERNER_MAIN_A2B, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay)
+            "-18", // foreign owner Id: explicit foreign code
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_a2b {tier:?}");
+        let got = native_trace(&stage, "interner_main_a2o", INTERNER_MAIN_A2O, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay)
+            "-22", // oob index Id: bounds code
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_a2o {tier:?}");
+        // Descriptor after structural mutation (#287): no raw
+        // slice exists; the stale descriptor fails closed (-116)
+        // instead of observing a mutated byte. Re-resolving via
+        // the stable Id mints a current descriptor again (agree).
+        let got = native_trace(&stage, "interner_main_a3a", INTERNER_MAIN_A3A, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay)
+            "0", // resolve_id ok
+            "0", "97", // view_byte before mutation: 'a'
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_a3a {tier:?}");
+        let got = native_trace(&stage, "interner_main_a3", INTERNER_MAIN_A3, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay; descriptor fields mirror resolve_id output)
+            "0", // intern ac ok (structural append, revision bump)
+            "-116", "-1", // pre-mutation descriptor view_byte: STALE, no byte
+            "0", // free rc
         ]);
         assert_eq!(got, want, "interner_main_a3 {tier:?}");
-        let got = native_trace(&stage, "interner_main_b", INTERNER_MAIN_B, tier);
+        let got = native_trace(&stage, "interner_main_a3c", INTERNER_MAIN_A3C, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay)
+            "0", // intern ac ok (structural append)
+            "0", // resolve_id again ok (fresh descriptor minted)
+            "8", // descriptor offset (first record payload)
+            "2", // descriptor length
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_a3c {tier:?}");
+        // Init on LIVE state (#287): refused -22, revision/count
+        // unchanged, original owner still resolves (agree C8).
+        let got = native_trace(&stage, "interner_main_live", INTERNER_MAIN_LIVE, tier);
+        let want = strings(&[
+            "0", // init ok
+            "0", // intern ab ok
+            "-22", // second init_with_capacity on LIVE state: refused
+            "1", // revision unchanged
+            "1", // count unchanged
+            "0", // resolve_id still ok on the original owner
+            "0", "97", // view_byte still reads 'a'
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_live {tier:?}");
+        // Free -> reinit same owner id (#287): reinit bumps the
+        // retained revision, so old root and old StringHandle go
+        // stale (-116: agree C1/C2 for handles). The old Id has
+        // no revision epoch: before any new entry it is -22
+        // (count=0), after a new entry at index 0 it resolves
+        // the NEW string "xy" (120='x') -- Id-level ABA still
+        // alive (DIVERGE C1 for Id, measured).
+        let got = native_trace(&stage, "interner_main_b1", INTERNER_MAIN_B1, tier);
         let want = strings(&[
             "0", // init
             "0", // intern ab ok
-            "0", // reinit (no free/tombstone in interner API)
-            "0", // intern xy ok
-            "120", // OLD aid resolves NEW string 'x' (C1/C2 DIVERGE)
+            "0", // free_interner rc
+            "0", // reinit same owner id ok
+            "2", // revision after reinit (free retained 1, init bumped)
+            "-116", // old root intern: STALE (agree #287)
+            "-22", // old Id resolve before new entry: count=0 bounds
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_b1 {tier:?}");
+        // B2A is pinned at O0 only: the full rotation+resolve
+        // driver exceeds the O2 borrow-solver work limit
+        // (measured E0901 at O2; helper extraction and
+        // resolve-only variants measured the same). The ABA
+        // verdict itself is tier-independent core behavior.
+        if tier == OptTier::O0 {
+            let got = native_trace(&stage, "interner_main_b2a", INTERNER_MAIN_B2A, tier);
+            let want = strings(&[
+                "0", // init (setup replay)
+                "0", // intern ab ok (setup replay, length 2)
+                "0", // free rc
+                "0", // reinit same owner id ok
+                "0", // intern xy ok (new epoch, length 3)
+                "0", // old Id resolve_id ok (mints current-revision handle)
+                "3", // descriptor length of NEW record, not old "ab" (2): Id ABA alive
+                "0", // free rc
+            ]);
+            assert_eq!(got, want, "interner_main_b2a {tier:?}");
+        }
+        let got = native_trace(&stage, "interner_main_b2b", INTERNER_MAIN_B2B, tier);
+        let want = strings(&[
+            "0", // init (setup replay)
+            "0", // intern ab ok (setup replay)
+            "0", // free rc (setup replay)
+            "0", // reinit same owner id ok (setup replay)
+            "0", // intern xy ok (new epoch)
+            "-116", // old StringHandle resolve: STALE (agree #287)
+            "0", // free rc
+        ]);
+        assert_eq!(got, want, "interner_main_b2b {tier:?}");
+        // Revision overflow (#287): -75 before any write; count,
+        // used and revision unchanged (agree C10).
+        let got = native_trace(&stage, "interner_main_c", INTERNER_MAIN_C, tier);
+        let want = strings(&[
+            "0", // init
+            "0", // intern one ok
+            "1", // count
+            "9", // used bytes (8 header + 1 payload)
             "-75", // intern at revision MAX: overflow, no write
             "1", // count unchanged
+            "9", // used unchanged
+            "9223372036854775807", // revision unchanged (MAX)
+            "0", // free rc (owner still usable)
         ]);
-        assert_eq!(got, want, "interner_main_b {tier:?}");
+        assert_eq!(got, want, "interner_main_c {tier:?}");
     }
 }
 
@@ -851,13 +1189,19 @@ fn main() -> int {
     let interner = flat_src(
         r#"
 fn main() -> int {
-    let mut storage: [u8; 16] = [u8(0); 16]
-    let mut state: [int; 12] = [0; 12]
-    let rc = init(&mut state, 7)
-    return rc + state[2]
+    let mut state: [int; 16] = [0; 16]
+    let initialized = init_with_capacity(&mut state, 7, 16)
+    let ab: [u8; 2] = [u8(97), u8(98)]
+    let root = root_handle(&state).unwrap_or(fallback_handle())
+    let a = intern(initialized.storage, &mut state, &ab, root)
+    let r = resolve_id(a.storage, &mut state, a.id)
+    let br = view_byte(r.storage, &mut state, r.view, 0)
+    let v = br.value + br.error + a.error + initialized.error
+    let rc = free_interner(br.storage, &mut state)
+    return v + rc
 }
 "#,
-        &["interner.gld"],
+        &["storage.gld", "byte_builder.gld", "interner.gld"],
     );
     let (r, v, _) = engine_main_outcomes(&interner);
     assert_eq!(r, "Err(Unsupported)", "reference interner");
