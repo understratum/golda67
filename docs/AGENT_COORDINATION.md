@@ -5163,3 +5163,20 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   -> #292 -> #291 -> сигнал A3 (#284),
   этап 2 A7 (шаг 0 regen inventory), шаг
   2b A5 (caller-owned миграция).
+- 2027-01-02: СМЕРЖЕНО по указанию владельца
+  пакетом: #292 `5ff95f5`, #291 `b56d8ae`,
+  #290 `f58f190` (resync A4 на #287 API
+  верифицирован coordinator по дельте 689
+  строк: interner-драйверы переписаны,
+  raw-view diverge закрыт #287, Id-ABA
+  жив и запинен), #282 `76339e3` (resync-2
+  A7 head 4863749, CI 23/23; merge-tree и
+  merged-partition coordinator чистые,
+  union без дублей на каждом шаге). Main
+  = 76339e35. В очереди остался только
+  #284: выдан СИГНАЛ A3 (resync на main +
+  регенерация + receipt refresh). Выданы
+  также: этап 2 A7 (шаг 0 - inventory
+  regen с учётом #290/#291/#292), шаг 2b
+  A5 (миграция caller-owned), срез A4
+  (design/probe поддержки u64 в движках).
