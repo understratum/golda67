@@ -1,6 +1,6 @@
 # R2 limits inventory (B0 core, generated)
 
-schema: `golda.r2.limits-inventory.v1`  fingerprint: `35d43dea7ac88c3a`  rows: mask 62 / table 340 / budget 87
+schema: `golda.r2.limits-inventory.v1`  fingerprint: `4ddd944f985d3fdd`  rows: mask 63 / table 341 / budget 89
 
 
 Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are fixed-width word sites (`1u128 << i`, `u64::MAX << i`, index shifts) recorded with the word width = the object domain and whether a bound was found within 3 lines; table rows are fixed-size arrays and usize consts = object capacity; budget rows are diagnostics whose text contains budget/limit + exceeded, recorded with every numeric guard on the site or the line above. Numbers are capacities and widths, not measurements of runtime cost. The runtime side is the contour harness selfhost/tools/r2_scale_contour.py (CI job r2-scale-contour), which turns these capacities into observed outcomes on the 127/1k/16k/64k ladder from selfhost/tools/r2_scale_gen.py; the gate of record for unproven fixed-width indices is selfhost/tools/r2_wrap_gates.py with selfhost/r2/wrap-gates.json.
@@ -9,10 +9,10 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 ## Headline
 
 - fixed mask word domains: **8, 32, 64, 128** (objects/bytes addressable per word); widest object domain **128**
-- mask sites 62, of which **38** have no bound within 3 lines (the ±6-line window used by `r2_wrap_gates.py` is the gate of record)
-- fixed capacity histogram (capacity: sites): 16: 63, 144: 32, 4096: 30, 64: 27, 32: 23, 512: 15, 256: 15, 128: 10
-- **63** fixed-size collections of 16 elements (the R1-GROW row: `ArrayList.items: [int; 16]` and friends)
-- named budget diagnostics (24 shown of 87): SIMD origin-transfer budget exceeded; aggregate field fact budget exceeded; aggregate field snapshot budget exceeded; aggregate snapshot memory budget exceeded; allocation payload-state budget exceeded; borrow-state memory budget exceeded; combined borrow/byte-state memory budget exceeded; compile-time resource budget exceeded; dynamic interprocedural heap-state budget exceeded; effect summary work limit exceeded; fresh allocation object budget exceeded; graph construction budget exceeded
+- mask sites 63, of which **38** have no bound within 3 lines (the ±6-line window used by `r2_wrap_gates.py` is the gate of record)
+- fixed capacity histogram (capacity: sites): 16: 62, 144: 32, 4096: 30, 64: 27, 32: 23, 512: 15, 256: 15, 128: 10
+- **62** fixed-size collections of 16 elements (the R1-GROW row: `ArrayList.items: [int; 16]` and friends)
+- named budget diagnostics (24 shown of 89): SIMD origin-transfer budget exceeded; aggregate field fact budget exceeded; aggregate field snapshot budget exceeded; aggregate snapshot memory budget exceeded; allocation payload-state budget exceeded; borrow-state memory budget exceeded; combined borrow/byte-state memory budget exceeded; compile-time resource budget exceeded; dynamic interprocedural heap-state budget exceeded; effect summary work limit exceeded; fresh allocation object budget exceeded; graph construction budget exceeded
 
 
 ## Mask sites without a nearby bound (silent-wrap candidates)
@@ -31,8 +31,8 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/hw_safety.rs` | 467 | 64 | `(1u64 << (64 - hi_u.leading_zeros())) - 1` |
 | `src/lexer.rs` | 1190 | 64 | `if idx == bytes.len() && digits > 0 && (0..=15).contains(&frac_digits) && mant <= (1u64 <<` |
 | `src/lir_x86_64.rs` | 317 | 8 | `let scale = 1u8 << (sib >> 6);` |
-| `src/memory_oracle.rs` | 320 | 64 | `SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid` |
-| `src/oracle_vm.rs` | 993 | 64 | `let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(u` |
+| `src/memory_oracle.rs` | 327 | 64 | `SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid` |
+| `src/oracle_vm.rs` | 998 | 64 | `let shift=(52-exp) as u32;let unit=1u64<<shift;let discarded=abs&(unit-1);let base=abs&!(u` |
 | `src/pgo_branch.rs` | 28 | 64 | `mask |= 1u64 << (v as u32);` |
 | `src/reference_eval.rs` | 150 | 64 | `let mask = if elem_size >= 8 { u64::MAX } else { (1u64 << (elem_size * 8)) - 1 };` |
 | `src/sir_byte_masks.rs` | 64 | 128 | `for (object,range) in self.ranges.iter().enumerate(){if objects&(1u128<<object)!=0{if let ` |
@@ -109,7 +109,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `runtime/std_os_linux.gld` | 4880 | `record` | 416 |
 | `runtime/std_os_linux.gld` | 4963 | `info` | 128 |
 | `runtime/std_os_linux.gld` | 5083 | `record` | 56 |
-| `selfhost/core/interner.gld` | 191 | `storage` | 16 |
+| `selfhost/core/interner.gld` | 480 | `input` | 300 |
 | `selfhost/core/native_tests.gld` | 214 | `expected` | 257 |
 | `selfhost/core/native_tests.gld` | 243 | `expected` | 65 |
 | `selfhost/driver/artifact_copy.gld` | 10 | `storage` | 8192 |
@@ -131,7 +131,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `selfhost/driver/project_bundle_diagnostic.gld` | 29 | `order` | 64 |
 | `selfhost/driver/project_bundle_diagnostic.gld` | 30 | `scratch` | 4096 |
 | `selfhost/driver/project_diagnostic.gld` | 3 | `digits` | 20 |
-| `selfhost/driver/project_driver.gld` | 55 | `arguments` | 65536 |
+| `selfhost/driver/project_driver.gld` | 59 | `arguments` | 65536 |
 | `selfhost/driver/project_driver_run.gld` | 48 | `scratch` | 8192 |
 | `selfhost/driver/project_loader.gld` | 16 | `metadata` | 144 |
 | `selfhost/driver/project_map_artifact.gld` | 117 | `bytes` | 24 |
@@ -171,7 +171,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/par_threads_x86.rs` | 37 | `PAR_RECORD_STRIDE` | 16 |
 | `src/pe64.rs` | 56 | `IMPORT_COUNT` | 34 |
 | `src/process_budget.rs` | 18 | `READ_BUFFER_SIZE` | 8192 |
-| `src/reference_eval.rs` | 754 | `POOL` | 22 |
+| `src/reference_eval.rs` | 772 | `POOL` | 22 |
 | `src/sir_param_contracts.rs` | 7 | `MAX_OPS` | 512 |
 | `src/std_catalog.rs` | 2120 | `items` | 16 |
 | `src/std_catalog.rs` | 2124 | `keys` | 16 |
@@ -360,6 +360,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `tests/project_driver_runtime_tests.rs` | 140 | `raw` | 512 |
 | `tests/project_driver_runtime_tests.rs` | 157 | `sraw` | 256 |
 | `tests/project_driver_runtime_tests.rs` | 159 | `table` | 16 |
+| `tests/project_driver_runtime_tests.rs` | 423 | `CODES` | 21 |
 | `tests/project_loader_runtime_tests.rs` | 110 | `paths` | 4096 |
 | `tests/project_loader_runtime_tests.rs` | 111 | `sources` | 4096 |
 | `tests/project_loader_runtime_tests.rs` | 112 | `nodes` | 64 |
@@ -492,5 +493,7 @@ Static scan of src/*.rs, runtime/**/*.gld and selfhost/**/*.gld. mask rows are f
 | `src/sir_verify.rs` | 517 | verification CFG body-count limit exceeded | - |
 | `src/sir_verify.rs` | 520 | verification CFG body-count limit exceeded | - |
 | `src/sir_verify.rs` | 528 | verification CFG work/depth limit exceeded | - |
+| `tests/r2_regions_param_width_tests.rs` | 10 | origin parameter budget exceeded | 64 |
+| `tests/r2_regions_param_width_tests.rs` | 51 | origin parameter budget exceeded | - |
 | `tests/r2_scale_gates_tests.rs` | 146 | memory-place budget exceeded | - |
 | `tests/r2_scale_gates_tests.rs` | 148 | memory-place budget exceeded | - |

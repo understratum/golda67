@@ -117,7 +117,7 @@
     {
       "site": "src/memory_oracle.rs#64#(8*usize::from(elem_#8e8e9396",
       "file": "src/memory_oracle.rs",
-      "line": 320,
+      "line": 327,
       "width": 64,
       "index": "(8*usize::from(elem_size))",
       "domain": 64,
@@ -139,7 +139,7 @@
     {
       "site": "src/oracle_vm.rs#64#shift#67994164",
       "file": "src/oracle_vm.rs",
-      "line": 993,
+      "line": 998,
       "width": 64,
       "index": "shift",
       "domain": 64,

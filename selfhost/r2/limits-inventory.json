@@ -1,14 +1,14 @@
 {
   "counts": {
-    "budget": 87,
-    "mask": 62,
+    "budget": 89,
+    "mask": 63,
     "mask_unbounded": 38,
-    "table": 340
+    "table": 341
   },
-  "fingerprint": "35d43dea7ac88c3a",
+  "fingerprint": "4ddd944f985d3fdd",
   "headline": {
     "capacity_hist": {
-      "16": 63,
+      "16": 62,
       "32": 23,
       "64": 27,
       "128": 10,
@@ -17,8 +17,8 @@
       "512": 15,
       "4096": 30
     },
-    "fixed_collections_at_16": 63,
-    "mask_sites": 62,
+    "fixed_collections_at_16": 62,
+    "mask_sites": 63,
     "mask_sites_unproven": 38,
     "mask_word_domains": [
       8,
@@ -213,7 +213,7 @@
       "family": "mask",
       "file": "src/memory_oracle.rs",
       "group": "rust",
-      "line": 320
+      "line": 327
     },
     {
       "bounded_evidence": false,
@@ -222,7 +222,7 @@
       "family": "mask",
       "file": "src/oracle_vm.rs",
       "group": "rust",
-      "line": 993
+      "line": 998
     },
     {
       "bounded_evidence": false,
@@ -619,6 +619,15 @@
       "file": "tests/magic_triple_verifier_tests.rs",
       "group": "rust",
       "line": 45
+    },
+    {
+      "bounded_evidence": true,
+      "code": "//! (`1u128 << (2*i+1)`, `1u128 << (2*i+2)`, `src/sir_regions.rs`). The measured",
+      "domain": 128,
+      "family": "mask",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 5
     },
     {
       "capacity": 8192,
@@ -1044,13 +1053,13 @@
       "name": "record"
     },
     {
-      "capacity": 16,
-      "code": "let mut storage: [u8; 16] = [u8(0); 16]",
+      "capacity": 300,
+      "code": "let mut input: [u8; 300] = [u8(0); 300]",
       "family": "table",
       "file": "selfhost/core/interner.gld",
       "group": "gld",
-      "line": 191,
-      "name": "storage"
+      "line": 480,
+      "name": "input"
     },
     {
       "capacity": 257,
@@ -1247,7 +1256,7 @@
       "family": "table",
       "file": "selfhost/driver/project_driver.gld",
       "group": "gld",
-      "line": 55,
+      "line": 59,
       "name": "arguments"
     },
     {
@@ -1607,7 +1616,7 @@
       "family": "table",
       "file": "src/reference_eval.rs",
       "group": "rust",
-      "line": 754,
+      "line": 772,
       "name": "POOL"
     },
     {
@@ -3303,6 +3312,15 @@
       "name": "table"
     },
     {
+      "capacity": 21,
+      "code": "const CODES: [i64; 21] = [0, 7, -7, 27, -27, 36, -36, 61, -61, 75, -75, 17, -17, 12, -12, 4095, -4095, 4096, -4096, 999999, -999999];",
+      "family": "table",
+      "file": "tests/project_driver_runtime_tests.rs",
+      "group": "rust",
+      "line": 423,
+      "name": "CODES"
+    },
+    {
       "capacity": 4096,
       "code": "let mut paths:[u8;4096]=[u8(0);4096]",
       "family": "table",
@@ -4501,6 +4519,26 @@
       "values": []
     },
     {
+      "code": "//!   (\"origin parameter budget exceeded (63)\"); no silent wrap, no panic.",
+      "diagnostic": "origin parameter budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 10,
+      "values": [
+        64
+      ]
+    },
+    {
+      "code": "return if e.contains(\"E0901\") && e.contains(\"origin parameter budget exceeded (63)\") {",
+      "diagnostic": "origin parameter budget exceeded",
+      "family": "budget",
+      "file": "tests/r2_regions_param_width_tests.rs",
+      "group": "rust",
+      "line": 51,
+      "values": []
+    },
+    {
       "code": "echo \\\"error[E0901]: resource lifetime in \\\\`ladder\\\\`: memory-place budget exceeded\\\" >&2; exit 1; fi ;;\\n\\",
       "diagnostic": "memory-place budget exceeded",
       "family": "budget",
@@ -4525,13 +4563,13 @@
     17,
     19,
     20,
+    21,
     22,
     24,
     26,
     28,
     29,
     30,
-    31,
-    32
+    31
   ]
 }
