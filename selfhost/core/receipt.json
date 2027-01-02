@@ -137,7 +137,7 @@
       "origin_main": "988c69b711f1db2748adaa2aae7f8813f25ebbfb",
       "local_merge": "21c898b3c30355aa5ff85b567ad07736d21a914e",
       "merge_only": true,
-      "limits_inventory_changed_by_slice_6": false,
+      "limits_inventory_changed_by_slice_6": true,
       "self_merge_of_pr_295": false
     },
     "native_epoch_overflow": {
