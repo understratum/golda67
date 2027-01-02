@@ -135,7 +135,7 @@ removed after the historical probes; it is not a current artifact location.
 ### Evidence head and scope
 
 - Measurement head: `94859a0f56d35498d2edcae238bcdb9f8de24fae`. This is the harness revision used for the table; the final PR head is reported separately in the PR body.
-- STEP 0 was a separate merge-only commit `ad1d52d52a6217461f313513e269b7626861580e` containing actual `origin/main` `1f4ced4f35c1e2f4662177de1198fcf0cdd64f08`; no rebase or force-push was used.
+- STEP 0 used separate merge-only commits: `ad1d52d52a6217461f313513e269b7626861580e` contained actual `origin/main` `1f4ced4f35c1e2f4662177de1198fcf0cdd64f08`, and `0a4e31831e5997f2deb501716de3d961cfdd1a7d` contains the newer actual `origin/main` `a6a54b586f6b3c9331eb8658a8c0623fc5fcd975`. No rebase or force-push was used.
 - Harness: `benchmarks/interner_scan_bench.py`. Reproduce with `python3 benchmarks/interner_scan_bench.py --golda /path/to/golda --json /tmp/interner-scan.json --markdown /tmp/interner-scan.md`; the local raw evidence is `/tmp/golda-slice8-verify-v2/interner-scan-final.json` and `/tmp/golda-slice8-verify-v2/interner-scan-final.md`.
 - This slice does not edit `selfhost/core/interner.gld` or `selfhost/core/receipt.json`, does not implement an index or a new interner API, and does not claim maps A3 convergence or a parity decision. The existing known limitation remains truthful.
 - Fixtures are not the discarded synthetic prototype: each N is built by N calls to the real public `intern` operation at O2, then its 17-word state and every packed byte are serialized and validated. Benchmark processes reload that fixture outside the timed region; setup is not repeated for each sample.
