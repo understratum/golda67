@@ -5098,3 +5098,18 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   миграция в форме caller-owned массивов
   (stack/order lanes), word 7 тень до
   миграции читателя в project_source_map.
+- 2027-01-01: #290 (A4 фаза B) прочитан
+  coordinator полностью (1571 строка), CI
+  21/21 на 651abd5; модель вынесена в
+  support дословно, vec/builder/arena/arith
+  ноги и engine-пины корректны. HOLD:
+  interner-драйверы написаны под до-#287
+  API (init->int, Result[StringView]/.data,
+  intern по &mut-slice) - тест стейджит
+  interner.gld с диска, на актуальном main
+  драйверы не скомпилируются. A4: resync
+  на текущий main + перемер interner-сценариев
+  на #287 API (descriptor view_byte, reinit
+  после free_interner, init на LIVE -22),
+  doc/пины обновить по факту; raw-view
+  diverge закрыт #287, ABA перепроверить.
