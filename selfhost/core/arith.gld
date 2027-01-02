@@ -60,3 +60,56 @@ fn chk_mod(a: int, b: int) -> Chk {
     }
     return new Chk { ok: false, value: 0 }
 }
+
+// ---- Slice 2: u64 and wide-128 (measured in PR #289) ----
+// Unsigned values are BitInt `u64`. Measured exact (native O0/O2 and
+// memory_oracle) for + - * & | ^ ~ ==, and for the flip compare below.
+// Raw `<` and `>>` on u64 are NOT unsigned (signed compare, arithmetic shift);
+// this file never uses them on u64 operands.
+// reference_eval and oracle_vm do not support u64 or struct returns (Unsupported).
+
+struct ChkU64 { ok: bool, value: u64 }
+struct Wide128 { hi: u64, lo: u64 }
+struct ChkWide { ok: bool, hi: u64, lo: u64 }
+
+// Unsigned a < b: flip the sign bit of both operands, then signed compare.
+fn u64_lt(a: u64, b: u64) -> bool {
+    return (@int_cast(int, a) ^ (-9223372036854775807 - 1)) < (@int_cast(int, b) ^ (-9223372036854775807 - 1))
+}
+
+// Unsigned addition. Overflow iff the wrapped sum is below an operand.
+fn chk_add_u64(a: u64, b: u64) -> ChkU64 {
+    let s = a + b
+    return new ChkU64 { ok: not u64_lt(s, a), value: s }
+}
+
+// Unsigned subtraction. Borrow (overflow) iff a < b.
+fn chk_sub_u64(a: u64, b: u64) -> ChkU64 {
+    return new ChkU64 { ok: not u64_lt(a, b), value: a - b }
+}
+
+// Unsigned multiplication. Overflow iff the high 64 bits of the 128-bit product are non-zero.
+fn chk_mul_u64(a: u64, b: u64) -> ChkU64 {
+    let hi = @umul_hi64(@int_cast(int, a), @int_cast(int, b))
+    return new ChkU64 { ok: hi == 0, value: a * b }
+}
+
+// Exact 128-bit unsigned product of two u64 values (cannot overflow).
+fn wide_mul_u64(a: u64, b: u64) -> Wide128 {
+    let hi = @int_cast(u64, @umul_hi64(@int_cast(int, a), @int_cast(int, b)))
+    return new Wide128 { hi: hi, lo: a * b }
+}
+
+// 128-bit unsigned addition of (ah:al) + (bh:bl). ok = false iff the 128-bit sum overflows.
+fn wide_add_u128(ah: u64, al: u64, bh: u64, bl: u64) -> ChkWide {
+    let lo = al + bl
+    let c = u64_lt(lo, al)
+    let hi1 = ah + bh
+    let ov1 = u64_lt(hi1, ah)
+    if c {
+        let hi = hi1 + 1
+        let ov2 = hi1 == 0xFFFFFFFFFFFFFFFF
+        return new ChkWide { ok: (not ov1) and (not ov2), hi: hi, lo: lo }
+    }
+    return new ChkWide { ok: not ov1, hi: hi1, lo: lo }
+}

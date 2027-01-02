@@ -44,10 +44,63 @@ Status: срез 1 (checked i64 div/mod + receipts). Остальное — см
   (PR #278). Поддержка — отдельный одобренный пакет A4 (прецедент #274 mulhi).
   Пины `Unsupported` в тесте ссылаются на этот пакет и должны быть сняты при его мерже.
 
+## Срез 2: замер (PR #289, probe, не в финальном тесте)
+
+Методика: для каждой формы — SIR-компиляция; native O0/O2 (печать f(a, b) по сетке
+16×16 граничных значений u64); `reference_eval`, `oracle_vm`, `memory_oracle` (`main(a, b)`
+по той же сетке). Эталон — Rust-спецификация. Класс: spec-exact / Unsupported / расхождение.
+
+| форма | native O0/O2 | reference_eval | oracle_vm | memory_oracle | класс |
+|---|---|---|---|---|---|
+| `@mul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
+| `@umul_hi64(a, b)` (int) | 256/256 exact | 256 exact | 256 exact | 256 exact | spec-exact |
+| `mul_hi64(a, b)` без `@` | E0012 unknown function | — | — | — | пробел вызова (каталог `@`) |
+| `@overflow_add(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
+| `@overflow_sub(a, b)` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
+| `@overflow_mul(a, b)` (int) | 256/256 exact | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | 17 exact, 239 Unsupported | частично Unsupported (движки) |
+| `@wrap_add`, `@wrap_mul` (int) | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 Unsupported | Unsupported (движки) |
+| `u64` identity `a` | 256/256 exact | 256 Unsupported | 256 Unsupported | 256 exact | Unsupported (тип u64 в движках) |
+| `u64` `a + b`, `a * b` (wrap) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (wrap, тихий) |
+| `u64` `a & b`, `a \| b`, `a ^ b`, `~a`, `a == b` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `u64` `a < b` (сырой) | 110/256 расхождение | Unsupported | Unsupported | 110/256 расхождение | **расхождение: знаковое сравнение** |
+| `u64` `a >> 63` (сырой) | 80/256 расхождение | Unsupported | Unsupported | 80/256 расхождение | **расхождение: арифметический сдвиг** |
+| `u64` `(a >> 63) == 1` | 80/256 расхождение | Unsupported | Unsupported | 80/256 расхождение | следствие сдвига |
+| `u64` `(a >> 63) & 1` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `u64` флип знака + signed `<` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (используется как `u64_lt`) |
+| `u64` перенос `a + b` (флип) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `u64` заём `a < b` (флип) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `u64` переполнение `a * b` (`@umul_hi64 != 0`) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `u64` `a * b` через int (`@int_cast`) | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact |
+| `@int_cast(u64, @umul_hi64(...))` | 256/256 exact | Unsupported | Unsupported | 256 exact | spec-exact (Unsupported в движках) |
+| `u128`, `i128` (тип) | E0012 unsupported bit-width `128` | — | — | — | **нет типа** |
+| `u64` деление `/`, `%` | не замерено | — | — | — | пробел: intrinsics только для int |
+
+Причины `Unsupported` (измерено): тип `u64` (BitInt) не поддержан в `reference_eval` и
+`oracle_vm` (`u64 identity`); функции, возвращающие struct, тоже `Unsupported`
+(`struct_new_return_field`, PR #289); `@overflow_*`/`@wrap_*` — в движках не поддержаны (A4).
+
+### Расхождения (не исправляются в R2: определение языка / src вне среза)
+
+- Сырые `<` и `>>` на `u64` дают знаковый результат (native и memory_oracle
+  согласованы между собой, но не со spec unsigned). В `selfhost/core/` не используются;
+  вместо `<` — флип знакового бита (`u64_lt`), вместо `>>` — маска.
+- Сырые `+` и `*` на `u64` молча оборачиваются. Это не соответствует требованию
+  «overflow — явная ошибка»; для core обязательны квитанции `chk_*_u64`.
+
+## Срез 2: квитанции (`selfhost/core/arith.gld`)
+
+- `chk_add_u64`, `chk_sub_u64`, `chk_mul_u64` → `ChkU64 { ok, value: u64 }`.
+  Перенос при сложении и заём при вычитании — через `u64_lt` (флип + signed `<`).
+  Переполнение умножения — `@umul_hi64(int a, int b) != 0`.
+- `wide_mul_u64(a, b)` → `Wide128 { hi, lo }` (точное 128-битное произведение).
+- `wide_add_u128(ah, al, bh, bl)` → `ChkWide { ok, hi, lo }` (перенос из lo в hi;
+  `ok = false` при переполнении 128 бит).
+- Пины (`tests/r2_arith_u64_tests.rs`): native O0/O2 по сетке 16×16 (для `wide_add` —
+  256 кортежей); reference_eval и oracle_vm — `Unsupported` с измеренной причиной.
+
 ## Не входит в срез (остаётся R2)
 
-- `u64`, `i128`, `u128` checked-API и квитанции для них.
-- Wide 128-bit поверх `mul_hi64`/`umul_hi64` (представление, сложение, умножение).
-- Замер `mul_hi64`/`umul_hi64` native против engines.
-- Пины E0101/E0105 как негатив (на сырые `/` с неизвестным делителем) — уже
-  существующие диагностики, в PR перечислены.
+- Деление и остаток для `u64` (не замерено; intrinsics только для int).
+- Checked-API для `i128`/`u128`: типов нет (E0012), пробел зафиксирован.
+- Снятие пинов `Unsupported` в `reference_eval`/`oracle_vm` — после A4 (#285) и поддержки u64/struct.
+- Квитанции для `@overflow_*` на u64 через движки — зона A4.
