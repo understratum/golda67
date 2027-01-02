@@ -5899,3 +5899,30 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   показать НОЛЬ изменений src/ - прове-
   рит coordinator по diff'у. Конвенции
   конвергенции 2027-01-01 без изменений.
+- 2027-01-02: #306 (A4 struct-return)
+  СМЕРЖЕН coordinator как 95a7aa5.
+  Resync проверен лично: merge 580f78a
+  (merge-only на b7da90b), regen cd32290
+  только docs/GOLDA_R2_LIMITS.md (JSON
+  автомержа уже был точен, что доказал
+  --check); код/пины old-vs-new по diff'у
+  пусты. Новый head cd32290: API checks
+  23/23 SUCCESS. Merge-tree vs b7da90b
+  чист (tree b77d478 = head tree);
+  inventory --check current (mask 63/
+  table 358/budget 89/mask_unbounded
+  38), partition OK 170 - лично на
+  merged worktree. Дифф PR ровно 8
+  файлов. A4 выдан следующий срез:
+  оставшиеся первые неподдерживаемые
+  формы P8-контура - OwnedBuf lifecycle
+  (EmptyBuf/TryResizeBuf при уже поддер-
+  жанных AllocBuf/BufRead/BufWrite/
+  BufLen/FreeBuf) и &mut [int] пара-
+  метр; сначала раздельная бисекция
+  минимальных форм на ref/vm/replay,
+  реализация exact там, где форма ложится
+  в существующую heap-модель; остаток -
+  пины с причинами, без фабрикации
+  семантики. Контейнерные ноги после
+  этого перемерить по факту.
