@@ -6037,3 +6037,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Fallback (б) staged+CI остаётся
   последним резервом. Промпт A5
   переиздан.
+- 2027-01-02: #307 (A7 этап 4) СМЕРЖЕН
+  coordinator как d370222. Resync
+  e2fea01 проверен лично: merge 5e91438
+  (95a7aa5), regen ac4cd05 (wrap-пин
+  oracle_vm 998->1071), §2 только
+  строки 67-219 + сноска §4; API checks
+  23/23. Merge-tree vs актуальный
+  64cd438 (#308 вклинился во время
+  resync) чист; merged inventory
+  current 528 (fp dbeea261), partition
+  170, gen/contour selftest'ы зелёны -
+  лично. §2 в main на ОДИН шаг позади
+  (510/b5a911 против merged 528/dbeea261)
+  - прецедент #302: §2 чинит step-0
+  следующего этапа; DEBT этапа 5 step-0:
+  §2 на дерево d370222 (row-diff
+  95a7aa5->64cd438: +18 table worklist-
+  suites #308 и сдвиги). A7 выдан ЭТАП 5:
+  M1 тонкая локализация (53k/54k/55k
+  внутри (52k,56k], repeats=3x2, spread);
+  M2 fan1 фактическое число (бюджет
+  ячейки поднят, два глагола раздельными
+  run'ами) + вариант эмиссии front-to-back
+  на fan8 для дискриминанта механизма;
+  M3 A3-образная форма (helper round-
+  trips, два owners в main) бисекцией по
+  тирам - где именно owner-fact (128)
+  против memory-place (127). Только
+  замер, src/ не трогать.
